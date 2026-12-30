@@ -92,7 +92,7 @@ let
     CACERT = "__CACERT__"
     CLEANUP = 2.0
     SLOT_POLL = 0.5
-    # ECA abandons a tool call after 120s without a response or progress notification.
+    # gakode abandons a tool call after 120s without a response or progress notification.
     HEARTBEAT = 15.0
     MAX_JOBS = 64
     MAX_TIMEOUT = 1800
@@ -135,7 +135,7 @@ let
             if jobs is not None and (isinstance(jobs, bool) or not isinstance(jobs, int) or not 1 <= jobs <= MAX_JOBS):
                 raise ValueError("invalid maxConcurrentJobs")
             self.jobs = jobs
-            # Lock files live in the per-user cache so every ECA session's server shares the same slots.
+            # Lock files live in the per-user cache so every gakode session's server shares the same slots.
             self.slots = Path(cache) / "jobs"
             slice_name = config.get("slice")
             if slice_name is not None and (not isinstance(slice_name, str) or not SLICE.fullmatch(slice_name) or ".." in slice_name):

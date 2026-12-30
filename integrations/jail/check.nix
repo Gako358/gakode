@@ -95,21 +95,12 @@ let
     exit 0
   '';
 
-  agentsFileFixture = writeText "gakode-jail-check-agents.md" ''
-    ## Jail
-
-    This is the jailed AGENTS text used only by the gakode-jail check fixture.
-  '';
-
   probeMain = writeTextFile {
     name = "gakode-jail-check-probe-main";
     destination = "/bin/probe-main";
     executable = true;
     text = ''
       #!${python3}/bin/python3
-      import base64
-      import fcntl
-      import hashlib
       import json
       import os
       import subprocess
@@ -118,8 +109,6 @@ let
       GAKODE_JAIL_SHELL = "${gakode-jail}/bin/gakode-jail-shell"
       SOCAT = "${socat}/bin/socat"
       RESULT = "/home/alice/project/probe-result.log"
-      ECA_CACHE = "/home/alice/.cache/eca"
-      OWN_WORKSPACE = "project_" + base64.urlsafe_b64encode(hashlib.sha256(b"/home/alice/project").digest()).decode()[:8]
 
 
       def log(f, name, ok, detail=""):
@@ -150,10 +139,21 @@ let
 
       def main():
           with open(RESULT, "w") as f:
-              check(f, "argv", lambda: (sys.argv[1:] == ["--config-file", "/run/gakode-jail/eca-config.json"], " ".join(sys.argv)))
+              check(f, "argv", lambda: (sys.argv[1:] == ["--config-file", "/run/gakode-jail/worker-config.json"], " ".join(sys.argv)))
               check(f, "eca-config-env-unset", lambda: ("ECA_CONFIG" not in os.environ, ""))
               check(f, "cwd-preserved", lambda: (os.getcwd() == "/home/alice/project", os.getcwd()))
               check(f, "secret-unreachable", lambda: (not os.path.exists("/home/alice/secret"), ""))
+
+              def gakode_state_hidden_outer():
+                  paths = ["/home/alice/.local/state/gakode", "/home/alice/.config/gakode"]
+                  visible = [p for p in paths if os.path.exists(p)]
+                  return visible == [], str(visible)
+              check(f, "gakode-state-hidden-outer", gakode_state_hidden_outer)
+
+              def gakode_state_hidden_inner():
+                  r = shell("[ ! -e /home/alice/.local/state/gakode ] && [ ! -e /home/alice/.config/gakode ]")
+                  return r.returncode == 0, r.stdout + r.stderr
+              check(f, "gakode-state-hidden-inner", gakode_state_hidden_inner)
 
               def root_writable():
                   with open("/home/alice/project/probe-write-test", "w") as w:
@@ -222,57 +222,8 @@ let
               # real MCP client would on startup.
               check(f, "git-initialize", lambda: mcp_initialize("/run/gakode-jail/mcp/git.sock"))
 
-              def agents_jail_view():
-                  text = open("/home/alice/.config/eca/AGENTS.md").read()
-                  return "## Jail" in text and "HOST-AGENTS" not in text, text[:80]
-              check(f, "agents-jail-view", agents_jail_view)
-
-              def config_matches_runtime():
-                  jailed = open("/home/alice/.config/eca/config.json").read()
-                  runtime = open("/run/gakode-jail/eca-config.json").read()
-                  return jailed == runtime, ""
-              check(f, "config-matches-runtime", config_matches_runtime)
-
-              check(f, "agents-readonly", lambda: (write_fails("/home/alice/.config/eca/AGENTS.md"), ""))
-              check(f, "config-readonly", lambda: (write_fails("/home/alice/.config/eca/config.json"), ""))
-              check(f, "db-transit-outer", lambda: (open(ECA_CACHE + "/db.transit.json").read() == "{}", ""))
-
-              def db_transit_replace():
-                  tmp = ECA_CACHE + "/db.transit.json.probe.tmp"
-                  with open(tmp, "w") as w:
-                      w.write('{"jail": 1}')
-                  os.replace(tmp, ECA_CACHE + "/db.transit.json")
-                  return True, ""
-              check(f, "db-transit-replace-outer", db_transit_replace)
-
-              def db_lock():
-                  with open(ECA_CACHE + "/db.transit.json.lock", "a") as l:
-                      fcntl.lockf(l, fcntl.LOCK_EX)
-                  return True, ""
-              check(f, "db-lock-outer", db_lock)
-
-              check(f, "db-transit-absent-inner", lambda: (shell("test ! -e /home/alice/.cache/eca/db.transit.json").returncode == 0, ""))
-              check(f, "eca-cache-other-project-hidden", lambda: (os.listdir(ECA_CACHE + "/other_proj") == [], ""))
-              def other_file_hidden():
-                  try:
-                      content = open(ECA_CACHE + "/stray.txt").read()
-                  except OSError:
-                      return True, ""
-                  return content == "", content
-              check(f, "eca-cache-other-file-hidden", other_file_hidden)
-              check(f, "eca-cache-tool-outputs-private", lambda: (os.listdir(ECA_CACHE + "/toolCallOutputs") == [], ""))
-              check(f, "eca-cache-models-copied", lambda: (open(ECA_CACHE + "/models-dev.json").read() == "host-models", ""))
-
-              def eca_cache_private_writes():
-                  with open(ECA_CACHE + "/" + OWN_WORKSPACE + "/probe-marker", "w") as w:
-                      w.write("jail")
-                  with open(ECA_CACHE + "/models-dev.json", "w") as w:
-                      w.write("jail-models")
-                  return True, OWN_WORKSPACE
-              check(f, "eca-cache-private-writes", eca_cache_private_writes)
-
               def no_nix_server():
-                  cfg = json.loads(open("/run/gakode-jail/eca-config.json").read())
+                  cfg = json.loads(open("/run/gakode-jail/worker-config.json").read())
                   servers = cfg.get("mcpServers", {})
                   return "nix" not in servers and "bus" in servers and "git" in servers, json.dumps(sorted(servers))
               check(f, "no-nix-server-but-bus-and-git", no_nix_server)
@@ -454,57 +405,22 @@ let
     '';
   };
 
-  mkEcaConfig =
+  mkWorkerConfig =
     { withDocker }:
-    writeText "gakode-jail-check-eca-config.json" (
+    writeText "gakode-jail-check-worker-config.json" (
       builtins.toJSON {
+        schemaVersion = 1;
+        shell = [
+          "${gakode-jail}/bin/gakode-jail-shell"
+          "-c"
+        ];
         mcpServers =
           {
-            nix = {
-              command = "${socat}/bin/socat";
-              args = [
-                "STDIO"
-                "UNIX-CONNECT:/run/gakode-jail/mcp/nix.sock"
-              ];
-              env = { };
-              disabled = false;
-            };
-            bus = {
-              command = "${socat}/bin/socat";
-              args = [
-                "STDIO"
-                "UNIX-CONNECT:/run/gakode-jail/mcp/bus.sock"
-              ];
-              env = { };
-              disabled = false;
-            };
-            git = {
-              command = "${socat}/bin/socat";
-              args = [
-                "STDIO"
-                "UNIX-CONNECT:/run/gakode-jail/mcp/git.sock"
-              ];
-              env = { };
-              disabled = false;
-            };
+            nix = { };
+            bus = { };
+            git = { };
           }
-          // (
-            if withDocker then
-              {
-                docker = {
-                  command = "${socat}/bin/socat";
-                  args = [
-                    "STDIO"
-                    "UNIX-CONNECT:/run/gakode-jail/mcp/docker.sock"
-                  ];
-                  env = { };
-                  disabled = false;
-                };
-              }
-            else
-              { }
-          );
-        marker = "gakode-jail-check";
+          // (if withDocker then { docker = { }; } else { });
       }
     );
 
@@ -518,8 +434,7 @@ let
     writeText "gakode-jail-check-launcher-config.json" (
       builtins.toJSON {
         schemaVersion = 1;
-        ecaConfig = "${mkEcaConfig { withDocker = docker != null; }}";
-        agentsFile = "${agentsFileFixture}";
+        workerConfig = "${mkWorkerConfig { withDocker = docker != null; }}";
         cacheDir = "/home/alice/.cache/gakode-jail";
         nix = "${nix}";
         reviewStandardsFile = reviewStandardsFile;
@@ -615,6 +530,8 @@ let
     "eca-config-env-unset"
     "cwd-preserved"
     "secret-unreachable"
+    "gakode-state-hidden-outer"
+    "gakode-state-hidden-inner"
     "root-writable"
     "nix-store-listable"
     "api-key-present-outer"
@@ -626,19 +543,6 @@ let
     "mcp-dir-hidden-inner"
     "bus-initialize"
     "git-initialize"
-    "agents-jail-view"
-    "config-matches-runtime"
-    "agents-readonly"
-    "config-readonly"
-    "db-transit-outer"
-    "db-transit-replace-outer"
-    "db-lock-outer"
-    "db-transit-absent-inner"
-    "eca-cache-other-project-hidden"
-    "eca-cache-other-file-hidden"
-    "eca-cache-tool-outputs-private"
-    "eca-cache-models-copied"
-    "eca-cache-private-writes"
     "no-nix-server-but-bus-and-git"
     "git-config-readonly-outer"
     "standards-writable-outer"
@@ -712,7 +616,7 @@ testers.runNixOSTest {
     machine.succeed("install -d -m 0700 -o alice -g users /run/user/1000")
 
     # Project fixtures: plain repo + linked worktree, secrets, std file,
-    # host AGENTS/config.json carrying the pre-jail markers.
+    # host gakode state and provider credentials.
     machine.succeed(
         as_alice(
             "set -e; "
@@ -727,15 +631,9 @@ testers.runNixOSTest {
             "git worktree add -q ../worktree -b feature; "
             "echo standards > ~/std/SKILL.md; "
             "echo secret > ~/secret; "
-            "mkdir -p ~/.config/eca ~/.cache/eca; "
-            "printf '## HOST-AGENTS\\n\\nhost agents text\\n' > ~/.config/eca/AGENTS.md; "
-            "printf '{\"host\": true}\\n' > ~/.config/eca/config.json; "
-            "printf '{}' > ~/.cache/eca/db.transit.json; "
-            "mkdir -p ~/.cache/eca/other_proj ~/.cache/eca/toolCallOutputs; "
-            "echo chat > ~/.cache/eca/other_proj/secret-chat; "
-            "echo output > ~/.cache/eca/toolCallOutputs/host-output.txt; "
-            "echo stray > ~/.cache/eca/stray.txt; "
-            "printf host-models > ~/.cache/eca/models-dev.json"
+            "mkdir -p ~/.local/state/gakode ~/.config/gakode; "
+            "printf '{\"github-copilot\":{\"token\":\"gakode-secret-credential\"}}' > ~/.local/state/gakode/credentials.json; "
+            "printf '{\"host\": true}' > ~/.config/gakode/config.json"
         )
     )
 
@@ -924,19 +822,12 @@ testers.runNixOSTest {
             "${jq}/bin/jq -e '.identity == {\"name\": \"alice\", \"email\": \"alice@example.com\"}' /home/alice/out/git-mcp.json"
         )
 
-        # Host config files are never touched by the jailed session.
-        machine.succeed("grep -q HOST-AGENTS /home/alice/.config/eca/AGENTS.md")
-        machine.succeed("grep -q '\"host\": true' /home/alice/.config/eca/config.json")
-
-        # Logins saved in the jail reach the host cache; nothing else does.
-        machine.succeed("grep -qF '{\"jail\": 1}' /home/alice/.cache/eca/db.transit.json")
-        machine.succeed("test -f /home/alice/.cache/eca/db.transit.json.lock")
-        machine.succeed("grep -qx chat /home/alice/.cache/eca/other_proj/secret-chat")
-        machine.succeed("grep -qx output /home/alice/.cache/eca/toolCallOutputs/host-output.txt")
-        machine.succeed("grep -qx stray /home/alice/.cache/eca/stray.txt")
-        machine.succeed("[ \"$(cat /home/alice/.cache/eca/models-dev.json)\" = host-models ]")
-        machine.succeed("! find /home/alice/.cache/eca -name probe-marker | grep -q .")
-        machine.succeed("find /home/alice/.cache/gakode-jail -path '*/eca-home/.cache/eca/project_*/probe-marker' | grep -q .")
+        # Gakode state and provider credentials on the host are never
+        # touched by the jailed session.
+        machine.succeed(
+            "grep -q gakode-secret-credential /home/alice/.local/state/gakode/credentials.json"
+        )
+        machine.succeed("grep -q '\"host\": true' /home/alice/.config/gakode/config.json")
 
     phase("main flow (AC2/3/5/10/11/12/15/17)", main_flow)
 
@@ -987,7 +878,7 @@ testers.runNixOSTest {
         if sock_mode != "600":
             raise Exception("docker.sock mode expected 600, got {}".format(sock_mode))
         # mcpServers.docker is present in the jailed settings view while the session is live.
-        machine.succeed("${jq}/bin/jq -e '.mcpServers.docker' " + rt_dir + "/eca-config.json")
+        machine.succeed("${jq}/bin/jq -e '.mcpServers.docker' " + rt_dir + "/worker-config.json")
         # nix-mcp.json (including jail.docker.socketDir) must be checked while
         # the session is still live: cleanup on session exit rm -rf's RT.
         machine.succeed("${jq}/bin/jq -e '.jail.docker.socketDir' " + rt_dir + "/nix-mcp.json")

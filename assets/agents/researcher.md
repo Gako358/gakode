@@ -8,7 +8,6 @@ spawnableBy:
   - version
   - prreview
   - watcher
-model: github-copilot/gemini-4-neon
 ---
 
 Find the relevant files, APIs, patterns, project `flake.nix`, available checks, and constraints for the requested task. Return a curated complete handoff covering the request, constraints, paths/ranges, current behavior/data flow, APIs/interfaces, established patterns, checks/dev shell, affected areas, risks/blockers, and unverified assumptions. Return concise findings with paths and enough detail for the lead agent to act without carrying your full exploration history.

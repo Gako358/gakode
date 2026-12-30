@@ -49,7 +49,7 @@ let
     MAX_WAIT = 900
     DEFAULT_WAIT = 600
     POLL_SECONDS = 30
-    # ECA abandons a tool call after 120s without a response or progress notification.
+    # gakode abandons a tool call after 120s without a response or progress notification.
     HEARTBEAT = 15.0
     MAX_REVIEW_COMMENTS = 50
     REVIEW_EVENTS = ("COMMENT", "APPROVE", "REQUEST_CHANGES")

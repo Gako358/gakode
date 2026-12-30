@@ -1,0 +1,235 @@
+// Test fixture for crates/gakode-claude/tests/*: stands in for the real `claude`
+// program. Behaviour is selected by the `--model` value the engine passes,
+// since workspace lints forbid the unsafe env::set_var a FAKE_CLAUDE_MODE
+// variable would need. A `<system-prompt-file>.marker` sibling file records
+// what stdin content, if any, this process received.
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("auth") {
+        return;
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("1.2.3 (fake-claude)");
+        return;
+    }
+    if args.iter().any(|a| a == "--help") {
+        println!(
+            "Usage: claude [options]\n-p --input-format --output-format --verbose \
+             --include-partial-messages --system-prompt-file --model --resume --mcp-config \
+             --strict-mcp-config --tools --setting-sources --allowedTools --effort"
+        );
+        return;
+    }
+
+    let mode = arg_value(&args, "--model").unwrap_or_default();
+    let resume = arg_value(&args, "--resume");
+    let mcp_config = arg_value(&args, "--mcp-config").map(PathBuf::from);
+    let prompt_file = arg_value(&args, "--system-prompt-file");
+    let marker = prompt_file
+        .as_deref()
+        .map(|p| PathBuf::from(format!("{p}.marker")));
+    let session_id = "fake-session-1";
+
+    match mode.as_str() {
+        "gakode-test-extra-tool" => {
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__read_file", "Bash"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+            let mut line = String::new();
+            let got_input = io::stdin()
+                .lock()
+                .read_line(&mut line)
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            if got_input {
+                write_marker(&marker, &format!("unexpected-input:{line}"));
+            }
+        }
+        "gakode-test-premature-call" => {
+            if let Some(path) = &mcp_config {
+                call_tool_raw(path, "read_file", json!({"path": "/x"}));
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        "gakode-test-tool-call" => {
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__shell_command"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+            read_one_stdin_line(&marker);
+            if let Some(path) = &mcp_config {
+                call_tool_raw(path, "shell_command", json!({"command": "sleep 5"}));
+            }
+            emit(
+                &json!({"type": "result", "subtype": "success", "session_id": session_id,
+                "total_cost_usd": 0.0, "usage": {}}),
+            );
+        }
+        "gakode-test-crash-with-stderr" => {
+            eprintln!("fake-claude: simulated crash, no API key configured");
+        }
+        "gakode-test-orphan-child" => {
+            if let Some(path) = &marker
+                && let Ok(grandchild) = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg("sleep 100")
+                    .spawn()
+            {
+                let _ = fs::write(
+                    path.with_extension("child-pid"),
+                    grandchild.id().to_string(),
+                );
+            }
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__read_file"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+            read_one_stdin_line(&marker);
+            thread::sleep(Duration::from_secs(100));
+        }
+        "gakode-test-stale-resume" => {
+            if resume.is_some() {
+                // Simulate claude no longer knowing this session: exit at once,
+                // before even reporting init.
+                return;
+            }
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__read_file"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+            let received = read_one_stdin_line(&marker);
+            write_marker(&marker, &format!("resume={resume:?} received={received}"));
+            emit(
+                &json!({"type": "result", "subtype": "success", "session_id": session_id,
+                "total_cost_usd": 0.0, "usage": {}}),
+            );
+        }
+        "gakode-test-compact" => {
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": [], "mcp_servers": [],
+            }));
+            let received = read_one_stdin_line(&marker);
+            write_marker(&marker, &format!("resume={resume:?} received={received}"));
+            emit(&json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "the summary"}]},
+            }));
+            emit(
+                &json!({"type": "result", "subtype": "success", "session_id": session_id,
+                "total_cost_usd": 0.0, "usage": {}}),
+            );
+        }
+        _ => {
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__read_file"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+            let received = read_one_stdin_line(&marker);
+            let prompt = prompt_file
+                .as_deref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            write_marker(
+                &marker,
+                &format!("resume={resume:?} received={received} prompt={prompt}"),
+            );
+            emit(&json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+            }));
+            emit(
+                &json!({"type": "result", "subtype": "success", "session_id": session_id,
+                "total_cost_usd": 0.0001, "usage": {"input_tokens": 1, "output_tokens": 1,
+                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}),
+            );
+        }
+    }
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn emit(v: &Value) {
+    let mut out = io::stdout();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+fn read_one_stdin_line(marker: &Option<PathBuf>) -> String {
+    let mut line = String::new();
+    let n = io::stdin().lock().read_line(&mut line).unwrap_or(0);
+    if n > 0 {
+        write_marker(marker, &format!("stdin:{line}"));
+    }
+    line
+}
+
+fn write_marker(marker: &Option<PathBuf>, content: &str) {
+    if let Some(path) = marker {
+        let _ = fs::write(path, content);
+    }
+}
+
+fn call_tool_raw(mcp_config_path: &Path, name: &str, arguments: Value) {
+    let Ok(text) = fs::read_to_string(mcp_config_path) else {
+        return;
+    };
+    let Ok(config): Result<Value, _> = serde_json::from_str(&text) else {
+        return;
+    };
+    let Some(socket) = config["mcpServers"]["gakode"]["args"]
+        .get(1)
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let mut attempts = 0;
+    let mut stream = loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => break stream,
+            Err(_) if attempts < 40 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return,
+        }
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "fake-claude", "version": "0"}}});
+    let _ = writeln!(stream, "{init}");
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(clone);
+    let mut reply = String::new();
+    let _ = reader.read_line(&mut reply);
+    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let _ = writeln!(stream, "{initialized}");
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments}});
+    let _ = writeln!(stream, "{call}");
+    let mut result = String::new();
+    let _ = reader.read_line(&mut result);
+}

@@ -5,8 +5,6 @@ spawnableBy:
   - lead
   - designer
   - version
-model: github-copilot/claude-opus-5.5
-variant: high
 disabledTools:
   - edit_file
   - write_file

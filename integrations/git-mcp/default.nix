@@ -58,7 +58,7 @@ let
     MAX_PATHS = 1000
     MAX_MESSAGE = 65536
     DEFAULT_TIMEOUT = {"fetch": 120, "push": 120, "commit": 60, "switch": 60}
-    # ECA abandons a tool call after 120s without a response or progress notification.
+    # gakode abandons a tool call after 120s without a response or progress notification.
     HEARTBEAT = 15.0
 
 

@@ -4,7 +4,7 @@ let
   stateSnippet = ''
     umask 077
     state_dir() {
-      local root="''${XDG_RUNTIME_DIR:-/tmp}/eca-lead-workflow-$UID"
+      local root="''${XDG_RUNTIME_DIR:-/tmp}/gakode-lead-workflow-$UID"
       printf '%s/%s/%s' "$root" "''${1//[^a-zA-Z0-9_-]/_}" "''${2//[^a-zA-Z0-9_-]/_}"
     }
   '';
@@ -13,12 +13,12 @@ let
     runtimeInputs = [ pkgs.jq pkgs.coreutils pkgs.gnugrep pkgs.gnused ];
     text = stateSnippet + text;
   };
-  gitApproval = mkHook "eca-version-git-approval" ''
+  gitApproval = mkHook "gakode-version-git-approval" ''
     input=$(cat)
     actor=$(jq -r '.agent // ""' <<< "$input")
     [ "$actor" = version ] || exit 0
     command=$(jq -r '.tool_input.command // ""' <<< "$input")
-    case "$command" in *"'"*|*"\\"*) exit 0 ;; esac
+    case "$command" in *"'"*|*"\\"*|*$'\n'*) exit 0 ;; esac
     # Without single quotes or backslashes, double-quoted segments free of $ and backticks are inert in bash and fish.
     # shellcheck disable=SC2016
     unquoted=$(printf '%s\n' "$command" | sed -E 's/"[^"$`]*"/Q/g')
@@ -30,16 +30,16 @@ let
       jq -n '{approval:"allow"}'
     fi
   '';
-  gate = mkHook "eca-lead-workflow-gate" ''
+  gate = mkHook "gakode-lead-workflow-gate" ''
     cat >/dev/null
   '';
-  prReviewApproval = mkHook "eca-pr-review-approval" ''
+  prReviewApproval = mkHook "gakode-pr-review-approval" ''
     input=$(cat)
     actor=$(jq -r '.agent // ""' <<< "$input")
     [ "$actor" = prreview ] || exit 0
     jq -n '{approval:"allow"}'
   '';
-  reviewStandardsApproval = file: mkHook "eca-review-standards-approval" ''
+  reviewStandardsApproval = file: mkHook "gakode-review-standards-approval" ''
     input=$(cat)
     actor=$(jq -r '.agent // ""' <<< "$input")
     [ "$actor" = prreview ] || exit 0
@@ -47,7 +47,7 @@ let
     [ "$path" = ${pkgs.lib.escapeShellArg file} ] || exit 0
     jq -n '{approval:"allow"}'
   '';
-  gitMcpApproval = mkHook "eca-version-git-mcp-approval" ''
+  gitMcpApproval = mkHook "gakode-version-git-mcp-approval" ''
     input=$(cat)
     actor=$(jq -r '.agent // ""' <<< "$input")
     case "$actor" in
@@ -57,7 +57,7 @@ let
     esac
     jq -n '{approval:"allow"}'
   '';
-  ghStackApproval = mkHook "eca-gh-stack-approval" ''
+  ghStackApproval = mkHook "gakode-gh-stack-approval" ''
     input=$(cat)
     actor=$(jq -r '.agent // ""' <<< "$input")
     case "$actor" in
@@ -105,7 +105,7 @@ in
 {
   inherit gitApproval gate prReviewApproval reviewStandardsApproval gitMcpApproval ghStackApproval jailPathGuard;
 
-  record = mkHook "eca-lead-workflow-record" ''
+  record = mkHook "gakode-lead-workflow-record" ''
     input=$(cat)
     actor=$(jq -r '.agent // ""' <<< "$input")
     [ "$actor" = lead ] || exit 0
@@ -136,7 +136,7 @@ in
     esac
   '';
 
-  verify = mkHook "eca-lead-workflow-verify" ''
+  verify = mkHook "gakode-lead-workflow-verify" ''
     input=$(cat)
     actor=$(jq -r '.agent // ""' <<< "$input")
     [ "$actor" = lead ] || exit 0

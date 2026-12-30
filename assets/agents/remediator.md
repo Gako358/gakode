@@ -2,8 +2,6 @@
 mode: subagent
 description: Apply one bounded remediation batch for evidenced implementation failures
 spawnableBy: lead
-model: github-copilot/gpt-6.3-astra
-variant: high
 disabledTools:
   - git
   - spawn_agent

@@ -196,7 +196,7 @@ let
       while [ "$#" -gt 0 ]; do
         case "$1" in
           --config)
-            [ "$#" -ge 2 ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- ECA_CMD...]"
+            [ "$#" -ge 2 ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- CMD...]"
             CONFIG=$2
             shift 2
             ;;
@@ -205,7 +205,7 @@ let
             shift
             ;;
           --root)
-            [ "$#" -ge 2 ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- ECA_CMD...]"
+            [ "$#" -ge 2 ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- CMD...]"
             printf '%s\n' "$2" >> "$ROOTSRAW"
             shift 2
             ;;
@@ -214,38 +214,36 @@ let
             break
             ;;
           *)
-            die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- ECA_CMD...]"
+            die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- CMD...]"
             ;;
         esac
       done
 
-      [ -n "$CONFIG" ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- ECA_CMD...]"
-      [ -s "$ROOTSRAW" ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- ECA_CMD...]"
+      [ -n "$CONFIG" ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- CMD...]"
+      [ -s "$ROOTSRAW" ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- CMD...]"
 
       if [ "$CHECK" -eq 0 ]; then
-        [ "$#" -ge 1 ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- ECA_CMD...]"
+        [ "$#" -ge 1 ] || die2 "usage: gakode-jail-launch --config FILE [--check] --root R [--root R]... [-- CMD...]"
         case "$1" in
           /nix/store/*) ;;
-          *) die2 "ECA_CMD must start with an absolute /nix/store path" ;;
+          *) die2 "CMD must start with an absolute /nix/store path" ;;
         esac
         for a in "$@"; do
           case "$a" in
-            --config-file) die2 "ECA_CMD must not contain --config-file" ;;
+            --config-file) die2 "CMD must not contain --config-file" ;;
           esac
         done
       fi
 
       [ -f "$CONFIG" ] || die2 "invalid config"
-      jq -e 'type=="object" and .schemaVersion==1 and (.ecaConfig|type)=="string" and (.agentsFile|type)=="string" and (.cacheDir|type)=="string" and (.nix|type)=="string" and (.mcp|type)=="object"' "$CONFIG" >/dev/null 2>&1 || die2 "invalid config"
+      jq -e 'type=="object" and .schemaVersion==1 and (.workerConfig|type)=="string" and (.cacheDir|type)=="string" and (.nix|type)=="string" and (.mcp|type)=="object"' "$CONFIG" >/dev/null 2>&1 || die2 "invalid config"
 
-      ECACONFIGFILE=$(jq -r '.ecaConfig' "$CONFIG")
-      AGENTSFILE=$(jq -r '.agentsFile' "$CONFIG")
+      WORKERCONFIGFILE=$(jq -r '.workerConfig' "$CONFIG")
       CACHEDIR=$(jq -r '.cacheDir' "$CONFIG")
       NIXBIN=$(jq -r '.nix' "$CONFIG")
       REVIEWFILE=$(jq -r 'if .reviewStandardsFile == null then "" else .reviewStandardsFile end' "$CONFIG")
 
-      [ -f "$ECACONFIGFILE" ] || die2 "invalid config"
-      [ -f "$AGENTSFILE" ] || die2 "invalid config"
+      [ -f "$WORKERCONFIGFILE" ] || die2 "invalid config"
       case "$CACHEDIR" in /*) ;; *) die2 "invalid config" ;; esac
       [ -x "$NIXBIN" ] || die2 "invalid config"
       if [ -n "$REVIEWFILE" ] && [ ! -e "$REVIEWFILE" ]; then
@@ -537,79 +535,8 @@ let
       hostcache=$(printenv XDG_CACHE_HOME || true)
       [ -n "$hostcache" ] || hostcache=$H/.cache
 
-      # ECA's global cache holds the logins every ECA process shares and
-      # rotates under db.transit.json.lock; its saves rename a sibling temp
-      # file over db.transit.json, so the whole directory must be the host's.
-      # Everything else in it stays private to this project.
-      hostecacache=$hostcache/eca
-      privecacache=$S/eca-home/.cache/eca
-      mkdir -p "$hostecacache" "$privecacache"
-      if [ ! -f "$privecacache/models-dev.json" ] && [ -f "$hostecacache/models-dev.json" ]; then
-        cp -- "$hostecacache/models-dev.json" "$privecacache/models-dev.json"
-      fi
-
-      ecawspaths=$TMPD/eca-workspace-paths
-      : > "$ecawspaths"
-      while IFS= read -r rc; do
-        git_info "$rc"
-        if [ "$ISLINKED" -eq 1 ] && [ "''${COMMONDIR##*/}" = .git ]; then
-          printf '%s\n' "''${COMMONDIR%/*}" >> "$ecawspaths"
-        else
-          printf '%s\n' "$rc" >> "$ecawspaths"
-        fi
-      done < "$ROOTSCANON"
-      LC_ALL=C sort -u "$ecawspaths" -o "$ecawspaths"
-      wshash=$(paste -sd: "$ecawspaths" | tr -d '\n' | sha256sum | cut -c1-64 | tr a-f A-F | basenc --base16 -d | basenc --base64url -w0 | cut -c1-8)
-      wsfirst=$(head -n1 "$ecawspaths")
-      wsprefix=$(printf '%s' "''${wsfirst##*/}" | LC_ALL=C sed 's/[^a-zA-Z0-9._-]/_/g' | cut -c1-30)
-      privnames=$TMPD/eca-private-names
-      printf '%s\n' toolCallOutputs plugins "''${wsprefix:+''${wsprefix}_}$wshash" > "$privnames"
-
       emit_base_etc "$OUTERARGS"
       emit "$OUTERARGS" --bind "$S/eca-home" "$H"
-      emit "$OUTERARGS" --bind "$hostecacache" "$H/.cache/eca"
-      (
-        shopt -s dotglob nullglob
-        for entry in "$hostecacache"/*; do
-          name=''${entry##*/}
-          case "$name" in db.transit.json | db.transit.json.*) continue ;; esac
-          grep -qxF -- "$name" "$privnames" && continue
-          if [ "$name" = models-dev.json ] && [ -f "$privecacache/models-dev.json" ]; then
-            continue
-          fi
-          if [ -L "$entry" ]; then
-            die4 "unexpected symlink in ECA cache: $entry"
-          elif [ -d "$entry" ]; then
-            emit "$OUTERARGS" --tmpfs "$H/.cache/eca/$name"
-          else
-            emit "$OUTERARGS" --ro-bind /dev/null "$H/.cache/eca/$name"
-          fi
-        done
-      )
-      while IFS= read -r name; do
-        mkdir -p "$privecacache/$name"
-        emit "$OUTERARGS" --bind "$privecacache/$name" "$H/.cache/eca/$name"
-      done < "$privnames"
-      if [ -f "$privecacache/models-dev.json" ]; then
-        emit "$OUTERARGS" --bind "$privecacache/models-dev.json" "$H/.cache/eca/models-dev.json"
-      fi
-      eca_config_dir=$H/.config/eca
-      emit "$OUTERARGS" --tmpfs "$eca_config_dir"
-      (
-        shopt -s dotglob nullglob
-        for entry in "$eca_config_dir"/*; do
-          case "''${entry##*/}" in AGENTS.md|config.json) continue ;; esac
-          if [ -L "$entry" ]; then
-            target=$(readlink -- "$entry") || die4 "cannot read ECA config symlink: $entry"
-            emit "$OUTERARGS" --symlink "$target" "$entry"
-          else
-            emit "$OUTERARGS" --ro-bind "$entry" "$entry"
-          fi
-        done
-      )
-      emit "$OUTERARGS" --ro-bind "$AGENTSFILE" "$eca_config_dir/AGENTS.md"
-      emit "$OUTERARGS" --ro-bind "$RT/eca-config.json" "$eca_config_dir/config.json"
-      emit "$OUTERARGS" --remount-ro "$eca_config_dir"
       while IFS= read -r r; do emit "$OUTERARGS" --bind "$r" "$r"; done < "$ROOTSCANON"
       while IFS= read -r c; do emit "$OUTERARGS" --bind "$c" "$c"; done < "$EXTRACOMMON"
       while IFS= read -r d; do emit_gitro "$OUTERARGS" "$d"; done < "$ALLGITDIRS"
@@ -617,7 +544,7 @@ let
       [ -n "$REVIEWFILE" ] && emit "$OUTERARGS" --bind "$REVIEWFILE" "$REVIEWFILE"
       emit "$OUTERARGS" --bind "$S/tmp/$PID" /tmp
       emit "$OUTERARGS" --ro-bind "$RT/mcp" /run/gakode-jail/mcp
-      emit "$OUTERARGS" --ro-bind "$RT/eca-config.json" /run/gakode-jail/eca-config.json
+      emit "$OUTERARGS" --ro-bind "$RT/worker-config.json" /run/gakode-jail/worker-config.json
       emit "$OUTERARGS" --ro-bind "$RT/session.json" /run/gakode-jail/session.json
       emit "$OUTERARGS" --ro-bind "$RT/inner.args" /run/gakode-jail/inner.args
       emit "$OUTERARGS" --ro-bind "$RT/gitconfig" /run/gakode-jail/gitconfig
@@ -818,8 +745,8 @@ let
       [ "$BUSMCP" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.bus)"
       [ "$GITACTIVE" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.git)"
       [ "$DOCKERACTIVE" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.docker)"
-      jq "$delfilter" "$ECACONFIGFILE" > "$RT/eca-config.json"
-      chmod 600 "$RT/eca-config.json"
+      jq "$delfilter" "$WORKERCONFIGFILE" > "$RT/worker-config.json"
+      chmod 600 "$RT/worker-config.json"
 
       mkfifoscript() {
         name=$1
@@ -917,7 +844,7 @@ let
       [ "$GITACTIVE" -eq 1 ] && start_listener git
 
       exec 8< "$OUTERARGS"
-      "${bwrapBin}" --args 8 -- "$@" --config-file /run/gakode-jail/eca-config.json <&0 &
+      "${bwrapBin}" --args 8 -- "$@" --config-file /run/gakode-jail/worker-config.json <&0 &
       outerpid=$!
       exec 8<&-
       wait "$outerpid"

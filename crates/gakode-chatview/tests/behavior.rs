@@ -1,0 +1,1526 @@
+use gakode_chatview::ChatView;
+use gakode_contracts::testing::chat_summary;
+use gakode_contracts::{
+    AgentInfo, AgentMode, AttentionBody, AttentionItem, Catalog, ChatChange, ChatPush,
+    ChatSnapshot, ChatState, ChatSummary, ClientRequest, ClientResponse, ClientResult, CommandInfo,
+    Decision, FinishKind, LiveEvent, LogBody, LogRecord, Message, Overview, Part, Push,
+    QuestionOption, Role, ServiceError, ToolCall, ToolDisplay, ToolResult, ToolStatus, Usage,
+};
+use gakode_core::{AttentionId, CallId, ChatId, ProjectId, TermId, TurnId};
+use gakode_tui::{Action, Harness, Place};
+
+fn empty_snapshot(summary: ChatSummary) -> ChatSnapshot {
+    ChatSnapshot {
+        summary,
+        records: Vec::new(),
+        more_before: None,
+        live_text: String::new(),
+        live_reasoning: String::new(),
+    }
+}
+
+fn approval_item(chat: &ChatId, tool: &str) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId::new(),
+        project: ProjectId::from("p-test"),
+        chat: chat.clone(),
+        root_chat: chat.clone(),
+        agent: "lead".into(),
+        call: CallId::new(),
+        at: 1,
+        body: AttentionBody::Approval {
+            tool: tool.into(),
+            args: serde_json::json!({}),
+            preview: None,
+            reason: None,
+        },
+    }
+}
+
+fn tool_call_message(path: &str) -> Message {
+    let call = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "read_file".into(),
+        args: serde_json::json!({"path": path}),
+    };
+    Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall { call }],
+    }
+}
+
+fn record(message: Message) -> LogRecord {
+    LogRecord {
+        v: 1,
+        seq: 1,
+        at: 1,
+        body: LogBody::Message {
+            turn: TurnId::new(),
+            message,
+        },
+    }
+}
+
+/// `open()` always sends a `ChatWatch` request through `Cx::request`, visible here too; keep
+/// only the `Decide` requests the test actually cares about.
+fn decide_requests(requests: Vec<(u64, ClientRequest)>) -> Vec<(AttentionId, Decision)> {
+    requests
+        .into_iter()
+        .filter_map(|(_, req)| match req {
+            ClientRequest::Decide { id, decision } => Some((id, decision)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn question_item(
+    chat: &ChatId,
+    question: &str,
+    options: Vec<QuestionOption>,
+    allow_freeform: bool,
+) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId::new(),
+        project: ProjectId::from("p-test"),
+        chat: chat.clone(),
+        root_chat: chat.clone(),
+        agent: "lead".into(),
+        call: CallId::new(),
+        at: 1,
+        body: AttentionBody::Question {
+            question: question.into(),
+            options,
+            allow_freeform,
+        },
+    }
+}
+
+/// Extracts the first queued `Action::Pick`'s items, consuming `actions`.
+fn pick_items(actions: Vec<Action>) -> Option<Vec<gakode_tui::PickItem>> {
+    for action in actions {
+        if let Action::Pick { items, .. } = action {
+            return Some(items);
+        }
+    }
+    None
+}
+
+/// Extracts the first queued `Action::Prompt`'s `run` closure, consuming `actions`.
+fn prompt_run(actions: Vec<Action>) -> Option<Box<dyn FnOnce(String) -> Vec<Action> + Send>> {
+    for action in actions {
+        if let Action::Prompt { run, .. } = action {
+            return Some(run);
+        }
+    }
+    None
+}
+
+#[test]
+fn streamed_text_is_replaced_by_the_committed_message() {
+    let chat = ChatId::from("c-stream");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(chat_summary("c-stream", ChatState::Responding)),
+        },
+    });
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Live {
+            event: LiveEvent::TextDelta {
+                text: "partial reply".into(),
+            },
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("partial reply"));
+
+    let message = Message {
+        role: Role::Assistant,
+        parts: vec![Part::Text {
+            text: "final reply".into(),
+        }],
+    };
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Record {
+            record: record(message),
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("final reply"));
+    assert!(!screen.contains("partial reply"));
+}
+
+#[test]
+fn tool_calls_fold_and_unfold_with_tab() {
+    let chat = ChatId::from("c-fold");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-fold", ChatState::Idle));
+    snapshot.records.push(record(tool_call_message("a.rs")));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("▶"));
+    assert!(!screen.contains("args:"));
+
+    harness.key("TAB");
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("▼"));
+    assert!(screen.contains("args:"));
+}
+
+#[test]
+fn gx_then_j_moves_the_cursor_down_exactly_one_line() {
+    let chat = ChatId::from("c-gx");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-gx", ChatState::Idle));
+    snapshot.records.push(record(tool_call_message("a.rs")));
+    snapshot.records.push(record(tool_call_message("b.rs")));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    // "gx" must not leave a stray "g" pending in the (read-only) transcript buffer; if it did,
+    // the following "j" would be misinterpreted as completing a "g" sequence instead of moving.
+    harness.key("g x j TAB");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("▶ read_file a.rs"));
+    assert!(screen.contains("▼ read_file b.rs"));
+}
+
+#[test]
+fn bracket_navigation_jumps_between_messages() {
+    let chat = ChatId::from("c-brackets");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-brackets", ChatState::Idle));
+    snapshot.records.push(record(tool_call_message("a.rs")));
+    snapshot.records.push(record(tool_call_message("b.rs")));
+    snapshot.records.push(record(tool_call_message("c.rs")));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    harness.key("] ] ] ] [ [ TAB");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("▶ read_file a.rs"));
+    assert!(screen.contains("▼ read_file b.rs"));
+    assert!(screen.contains("▶ read_file c.rs"));
+}
+
+#[test]
+fn diff_preview_renders_in_an_approval() {
+    let chat = ChatId::from("c-diff");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let item = AttentionItem {
+        body: AttentionBody::Approval {
+            tool: "edit_file".into(),
+            args: serde_json::json!({"path": "a.rs"}),
+            preview: Some(ToolDisplay::Diff {
+                path: "a.rs".into(),
+                unified: "+added\n-removed\n".into(),
+            }),
+            reason: None,
+        },
+        ..approval_item(&chat, "edit_file")
+    };
+    harness.overview(Overview {
+        attention: vec![item],
+        ..Default::default()
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("diff: a.rs"));
+    assert!(screen.contains("+added"));
+    assert!(screen.contains("-removed"));
+}
+
+#[test]
+fn question_option_selection_answers_with_the_label() {
+    let chat = ChatId::from("c-question");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let item = AttentionItem {
+        id: AttentionId::new(),
+        project: ProjectId::from("p-test"),
+        chat: chat.clone(),
+        root_chat: chat.clone(),
+        agent: "lead".into(),
+        call: CallId::new(),
+        at: 1,
+        body: AttentionBody::Question {
+            question: "Proceed?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Yes".into(),
+                    description: None,
+                },
+                QuestionOption {
+                    label: "No".into(),
+                    description: None,
+                },
+            ],
+            allow_freeform: true,
+        },
+    };
+    harness.overview(Overview {
+        attention: vec![item],
+        ..Default::default()
+    });
+
+    harness.key("j");
+    harness.key("RET");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    match &decides[0].1 {
+        Decision::Answer { text } => assert_eq!(text, "No"),
+        other => panic!("unexpected decision: {other:?}"),
+    }
+}
+
+#[test]
+fn question_freeform_answer_is_sent_verbatim() {
+    let chat = ChatId::from("c-question-free");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let item = AttentionItem {
+        id: AttentionId::new(),
+        project: ProjectId::from("p-test"),
+        chat: chat.clone(),
+        root_chat: chat.clone(),
+        agent: "lead".into(),
+        call: CallId::new(),
+        at: 1,
+        body: AttentionBody::Question {
+            question: "Which file?".into(),
+            options: vec![QuestionOption {
+                label: "a.rs".into(),
+                description: None,
+            }],
+            allow_freeform: true,
+        },
+    };
+    harness.overview(Overview {
+        attention: vec![item],
+        ..Default::default()
+    });
+
+    harness.key("/ o k RET");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    match &decides[0].1 {
+        Decision::Answer { text } => assert_eq!(text, "ok"),
+        other => panic!("unexpected decision: {other:?}"),
+    }
+}
+
+#[test]
+fn approve_all_decides_every_pending_approval() {
+    let chat = ChatId::from("c-approve");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let item1 = approval_item(&chat, "edit_file");
+    let item2 = approval_item(&chat, "write_file");
+    harness.overview(Overview {
+        attention: vec![item1, item2],
+        ..Default::default()
+    });
+
+    harness.key("A");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 2);
+    for (_, decision) in &decides {
+        assert!(
+            matches!(decision, Decision::Allow),
+            "unexpected decision: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn approve_and_remember_only_decides_the_oldest_pending_item() {
+    let chat = ChatId::from("c-remember-oldest");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let older = approval_item(&chat, "edit_file");
+    let older_id = older.id.clone();
+    let newer = AttentionItem {
+        at: 2,
+        ..approval_item(&chat, "write_file")
+    };
+    harness.overview(Overview {
+        attention: vec![older, newer],
+        ..Default::default()
+    });
+
+    harness.key("Y");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    assert_eq!(decides[0].0, older_id);
+    assert!(matches!(decides[0].1, Decision::AllowAndRemember));
+}
+
+#[test]
+fn reject_next_only_decides_the_oldest_pending_item() {
+    let chat = ChatId::from("c-reject-oldest");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let older = approval_item(&chat, "edit_file");
+    let older_id = older.id.clone();
+    let newer = AttentionItem {
+        at: 2,
+        ..approval_item(&chat, "write_file")
+    };
+    harness.overview(Overview {
+        attention: vec![older, newer],
+        ..Default::default()
+    });
+
+    harness.key("n");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    assert_eq!(decides[0].0, older_id);
+    assert!(matches!(decides[0].1, Decision::Deny { reason: None }));
+}
+
+#[test]
+fn edits_badge_shows_when_auto_edit_is_on() {
+    let chat = ChatId::from("c-edits");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = ChatSummary {
+        auto_edit: true,
+        ..chat_summary("c-edits", ChatState::Idle)
+    };
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("EDITS"));
+}
+
+#[test]
+fn control_characters_are_not_drawn_in_the_transcript() {
+    let chat = ChatId::from("c-ctrl");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let message = Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "hi\u{1b}[31mthere".into(),
+        }],
+    };
+    let mut snapshot = empty_snapshot(chat_summary("c-ctrl", ChatState::Idle));
+    snapshot.records.push(record(message));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(!screen.chars().any(|c| c.is_control() && c != '\n'));
+}
+
+#[test]
+fn reset_push_replaces_the_whole_transcript() {
+    let chat = ChatId::from("c-reset-replace");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    let first = Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "first batch".into(),
+        }],
+    };
+    let mut snapshot1 = empty_snapshot(chat_summary("c-reset-replace", ChatState::Idle));
+    snapshot1.records.push(record(first));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset {
+            snapshot: snapshot1,
+        },
+    });
+    assert!(harness.screen().join("\n").contains("first batch"));
+
+    let second = Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "second batch".into(),
+        }],
+    };
+    let mut snapshot2 = empty_snapshot(chat_summary("c-reset-replace", ChatState::Idle));
+    snapshot2.records.push(record(second));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: snapshot2,
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("second batch"));
+    assert!(!screen.contains("first batch"));
+}
+
+#[test]
+fn scrolling_above_more_before_loads_older_history() {
+    let chat = ChatId::from("c-history");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    let newest = Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "newest line".into(),
+        }],
+    };
+    let mut snapshot = empty_snapshot(chat_summary("c-history", ChatState::Idle));
+    snapshot.more_before = Some(100);
+    snapshot.records.push(record(newest));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+
+    // The cursor is already at line 0 (top); trying to move further up triggers the fetch.
+    harness.key("k");
+
+    let requests = harness.requests();
+    let history = requests
+        .iter()
+        .find(|(_, req)| matches!(req, ClientRequest::ChatHistory { before: 100, .. }));
+    let (tag, _) = history.expect("expected a ChatHistory request with before=100");
+    let tag = *tag;
+
+    let older = Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "older line".into(),
+        }],
+    };
+    let mut older_record = record(older);
+    older_record.at = 1;
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Records {
+                records: vec![older_record],
+            },
+        },
+    );
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("older line"));
+    assert!(screen.contains("newest line"));
+}
+
+/// `send_prompt` queues a `ChatSend` through `Action::Request` (so a failure becomes a Notice),
+/// not through `Cx::request`, so it shows up in `harness.actions()`, not `harness.requests()`.
+fn sent_chat_input(actions: &[Action]) -> Option<Vec<Part>> {
+    actions.iter().find_map(|a| match a {
+        Action::Request {
+            req: ClientRequest::ChatSend { input, .. },
+            ..
+        } => Some(input.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn enter_in_normal_mode_sends_the_prompt() {
+    let chat = ChatId::from("c-send-normal");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.key("i h i ESC RET");
+
+    let actions = harness.actions();
+    let input = sent_chat_input(&actions).expect("expected a ChatSend request");
+    assert!(matches!(&input[0], Part::Text { text } if text == "hi"));
+}
+
+#[test]
+fn ctrl_enter_sends_from_insert_mode() {
+    let chat = ChatId::from("c-send-insert");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.key("i h i C-RET");
+
+    let actions = harness.actions();
+    let input = sent_chat_input(&actions).expect("expected a ChatSend request");
+    assert!(matches!(&input[0], Part::Text { text } if text == "hi"));
+}
+
+#[test]
+fn ctrl_c_twice_stops_the_turn() {
+    let chat = ChatId::from("c-stop");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.key("i C-c C-c");
+
+    let actions = harness.actions();
+    let stopped = actions.iter().any(|a| {
+        matches!(
+            a,
+            Action::Request {
+                req: ClientRequest::ChatCancel { chat: c },
+                ..
+            } if *c == chat
+        )
+    });
+    assert!(stopped, "expected a ChatCancel request");
+}
+
+#[test]
+fn ctrl_x_ctrl_e_opens_an_editor_and_reloads_on_close() {
+    let chat = ChatId::from("c-neovim-edit");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.key("i h i C-x C-e");
+
+    let requests = harness.requests();
+    let opened = requests
+        .iter()
+        .find(|(_, req)| matches!(req, ClientRequest::TermOpen { .. }));
+    let (tag, _) = opened.expect("expected a TermOpen request");
+    let tag = *tag;
+
+    let path = std::env::temp_dir().join(format!("gakode-prompt-{}.md", chat.as_str()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hi");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the prompt temp file must be private");
+    }
+
+    let term = TermId::new();
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Term { id: term.clone() },
+        },
+    );
+    let did_open = harness
+        .actions()
+        .iter()
+        .any(|a| matches!(a, Action::Open { spec, .. } if spec.kind == "term"));
+    assert!(did_open, "expected the editor's terminal to be opened");
+
+    std::fs::write(&path, "edited externally").unwrap();
+    harness.push(Push::TermExited {
+        term,
+        code: Some(0),
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("edited externally"));
+    assert!(!path.exists());
+}
+
+// --- 1. commands that could not be tested before Harness::command()/message() existed ---
+
+#[test]
+fn toggle_auto_edit_command_in_a_jailed_project_applies_at_once() {
+    let chat = ChatId::from("c-auto-edit-jailed");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = chat_summary("c-auto-edit-jailed", ChatState::Idle);
+    let project = summary.project.clone();
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+    harness.overview(Overview {
+        projects: vec![gakode_contracts::ProjectSummary {
+            id: project.clone(),
+            ..gakode_contracts::testing::project_summary(
+                project.as_str(),
+                gakode_contracts::ProjectState::Ready,
+            )
+        }],
+        ..Default::default()
+    });
+
+    harness.command("chat.toggle-auto-edit");
+
+    let actions = harness.actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Request {
+            req: ClientRequest::ChatUpdate {
+                change: ChatChange::AutoEdit { on: true },
+                ..
+            },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn toggle_auto_edit_command_in_an_unjailed_project_asks_first() {
+    let chat = ChatId::from("c-auto-edit-unjailed");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = chat_summary("c-auto-edit-unjailed", ChatState::Idle);
+    let project = summary.project.clone();
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+    let unjailed = gakode_contracts::ProjectSummary {
+        id: project.clone(),
+        jailed: false,
+        ..gakode_contracts::testing::project_summary(
+            project.as_str(),
+            gakode_contracts::ProjectState::Ready,
+        )
+    };
+    harness.overview(Overview {
+        projects: vec![unjailed],
+        ..Default::default()
+    });
+
+    harness.command("chat.toggle-auto-edit");
+
+    let actions = harness.actions();
+    assert!(actions.iter().any(|a| matches!(a, Action::Confirm { .. })));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Request { .. })));
+}
+
+#[test]
+fn approve_all_command_decides_every_pending_approval() {
+    let chat = ChatId::from("c-approve-all-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.overview(Overview {
+        attention: vec![
+            approval_item(&chat, "edit_file"),
+            approval_item(&chat, "write_file"),
+        ],
+        ..Default::default()
+    });
+
+    harness.command("chat.approve-all");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 2);
+}
+
+#[test]
+fn approve_and_remember_command_decides_only_the_oldest() {
+    let chat = ChatId::from("c-remember-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let older = approval_item(&chat, "edit_file");
+    let older_id = older.id.clone();
+    let newer = AttentionItem {
+        at: 2,
+        ..approval_item(&chat, "write_file")
+    };
+    harness.overview(Overview {
+        attention: vec![older, newer],
+        ..Default::default()
+    });
+
+    harness.command("chat.approve-and-remember");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    assert_eq!(decides[0].0, older_id);
+    assert!(matches!(decides[0].1, Decision::AllowAndRemember));
+}
+
+#[test]
+fn reject_next_command_decides_only_the_oldest() {
+    let chat = ChatId::from("c-reject-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let older = approval_item(&chat, "edit_file");
+    let older_id = older.id.clone();
+    let newer = AttentionItem {
+        at: 2,
+        ..approval_item(&chat, "write_file")
+    };
+    harness.overview(Overview {
+        attention: vec![older, newer],
+        ..Default::default()
+    });
+
+    harness.command("chat.reject-next");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    assert_eq!(decides[0].0, older_id);
+    assert!(matches!(decides[0].1, Decision::Deny { reason: None }));
+}
+
+#[test]
+fn delete_command_confirms_without_creating_a_new_chat() {
+    let chat = ChatId::from("c-delete-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.command("chat.delete");
+
+    let mut actions = harness.actions().into_iter();
+    let Some(Action::Confirm { yes, .. }) = actions.next() else {
+        panic!("expected a confirm action")
+    };
+    assert!(!yes.iter().any(|a| matches!(
+        a,
+        Action::Request {
+            req: ClientRequest::ChatCreate { .. },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn delete_and_new_command_confirms_with_a_new_chat_in_the_same_project() {
+    let chat = ChatId::from("c-delete-new-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = chat_summary("c-delete-new-cmd", ChatState::Idle);
+    let project = summary.project.clone();
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+
+    harness.command("chat.delete-and-new");
+
+    let mut actions = harness.actions().into_iter();
+    let Some(Action::Confirm { yes, .. }) = actions.next() else {
+        panic!("expected a confirm action")
+    };
+    assert!(yes.iter().any(|a| matches!(
+        a,
+        Action::Request { req: ClientRequest::ChatCreate { new }, .. } if new.project == project
+    )));
+}
+
+#[test]
+fn profile_command_offers_a_new_chat_on_engine_change() {
+    let chat = ChatId::from("c-profile-engine-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = chat_summary("c-profile-engine-cmd", ChatState::Idle);
+    let project = summary.project.clone();
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+    harness.catalog(Catalog {
+        profiles: vec!["private".into()],
+        ..Default::default()
+    });
+
+    harness.command("chat.profile");
+    let items = pick_items(harness.actions()).expect("expected a Pick action");
+    assert_eq!(items.len(), 1);
+    let Action::Message { value } = &items[0].actions[0] else {
+        panic!("expected a message action")
+    };
+    harness.message(value.clone());
+
+    let requests = harness.requests();
+    let (tag, _) = requests
+        .iter()
+        .find(|(_, req)| matches!(req, ClientRequest::ChatUpdate { .. }))
+        .expect("expected a ChatUpdate request");
+    let tag = *tag;
+    harness.respond(
+        tag,
+        ClientResult::Err {
+            error: ServiceError::EngineChange,
+        },
+    );
+
+    let actions = harness.actions();
+    let offered = actions.iter().any(|a| {
+        matches!(a, Action::Confirm { yes, .. } if yes.iter().any(|y| matches!(
+            y,
+            Action::Request { req: ClientRequest::ChatCreate { new }, .. }
+                if new.project == project && new.profile.as_deref() == Some("private")
+        )))
+    });
+    assert!(
+        offered,
+        "expected an offer to start a new chat on engine change"
+    );
+}
+
+#[test]
+fn agent_command_lists_only_primary_agents() {
+    let chat = ChatId::from("c-agent-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.catalog(Catalog {
+        agents: vec![
+            AgentInfo {
+                name: "lead".into(),
+                mode: AgentMode::Primary,
+                description: "Lead agent".into(),
+            },
+            AgentInfo {
+                name: "helper".into(),
+                mode: AgentMode::Subagent,
+                description: "".into(),
+            },
+        ],
+        ..Default::default()
+    });
+
+    harness.command("chat.agent");
+
+    let items = pick_items(harness.actions()).expect("expected a Pick action");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "lead");
+    let Action::Request {
+        req: ClientRequest::ChatUpdate { change, .. },
+        ..
+    } = &items[0].actions[0]
+    else {
+        panic!("expected a ChatUpdate request")
+    };
+    assert!(matches!(change, ChatChange::Agent { agent } if agent == "lead"));
+}
+
+#[test]
+fn next_agent_command_cycles_to_the_following_primary_agent() {
+    let chat = ChatId::from("c-next-agent-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = ChatSummary {
+        agent: "lead".into(),
+        ..chat_summary("c-next-agent-cmd", ChatState::Idle)
+    };
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+    harness.catalog(Catalog {
+        agents: vec![
+            AgentInfo {
+                name: "lead".into(),
+                mode: AgentMode::Primary,
+                description: "".into(),
+            },
+            AgentInfo {
+                name: "solo".into(),
+                mode: AgentMode::Primary,
+                description: "".into(),
+            },
+        ],
+        ..Default::default()
+    });
+
+    harness.command("chat.next-agent");
+
+    let actions = harness.actions();
+    let next = actions.iter().find_map(|a| match a {
+        Action::Request {
+            req:
+                ClientRequest::ChatUpdate {
+                    change: ChatChange::Agent { agent },
+                    ..
+                },
+            ..
+        } => Some(agent.clone()),
+        _ => None,
+    });
+    assert_eq!(next.as_deref(), Some("solo"));
+}
+
+#[test]
+fn rename_command_updates_the_title_once_typed() {
+    let chat = ChatId::from("c-rename-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.command("chat.rename");
+    let run = prompt_run(harness.actions()).expect("expected a prompt action");
+    let followups = run("New title".to_string());
+
+    assert!(followups.iter().any(|a| matches!(
+        a,
+        Action::Request {
+            req: ClientRequest::ChatUpdate {
+                change: ChatChange::Title { title },
+                ..
+            },
+            ..
+        } if title == "New title"
+    )));
+}
+
+#[test]
+fn compact_command_sends_a_chat_compact_request() {
+    let chat = ChatId::from("c-compact-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.command("chat.compact");
+
+    let actions = harness.actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Request { req: ClientRequest::ChatCompact { chat: c }, .. } if *c == chat
+    )));
+}
+
+#[test]
+fn add_file_command_reads_through_the_worker_not_the_filesystem() {
+    let chat = ChatId::from("c-add-file-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = chat_summary("c-add-file-cmd", ChatState::Idle);
+    let project = summary.project.clone();
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+
+    harness.command("chat.add-file");
+    let run = prompt_run(harness.actions()).expect("expected a prompt action");
+    let followups = run("src/a.rs".to_string());
+    let mut value = None;
+    for action in followups {
+        if let Action::Message { value: v } = action {
+            value = Some(v);
+            break;
+        }
+    }
+    harness.message(value.expect("expected a message action"));
+
+    let requests = harness.requests();
+    let (tag, _) = requests
+        .iter()
+        .find(|(_, req)| {
+            matches!(
+                req,
+                ClientRequest::ProjectTool { tool, project: p, .. }
+                    if tool == "gakode__read_file" && *p == project
+            )
+        })
+        .expect("expected a ProjectTool read_file request");
+    let tag = *tag;
+
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Tool {
+                result: ToolResult::text("fn main() {}"),
+            },
+        },
+    );
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("src/a.rs"));
+    assert!(screen.contains("fn main"));
+}
+
+#[test]
+fn stop_command_sends_a_chat_cancel_request() {
+    let chat = ChatId::from("c-stop-cmd");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.command("chat.stop");
+
+    let actions = harness.actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Request { req: ClientRequest::ChatCancel { chat: c }, .. } if *c == chat
+    )));
+}
+
+// --- 2/3. area message (width/page size) and scroll-follow ---
+
+#[test]
+fn scrolling_keeps_the_cursor_visible_and_hides_lines_above_it() {
+    let chat = ChatId::from("c-scroll");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 10);
+    let mut snapshot = empty_snapshot(chat_summary("c-scroll", ChatState::Idle));
+    for i in 0..10 {
+        snapshot
+            .records
+            .push(record(tool_call_message(&format!("file{i}.rs"))));
+    }
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(
+        !screen.contains("file0.rs"),
+        "the earliest call should be scrolled out of view"
+    );
+    assert!(
+        screen.contains("file9.rs"),
+        "the latest call should be visible"
+    );
+}
+
+#[test]
+fn transcript_follows_new_content_when_already_at_the_end() {
+    let chat = ChatId::from("c-follow-end");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-follow-end", ChatState::Idle));
+    snapshot.records.push(record(tool_call_message("a.rs")));
+    snapshot.records.push(record(tool_call_message("b.rs")));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+    // Right after Reset the cursor already follows to the bottom (the last message).
+
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Record {
+            record: record(tool_call_message("c.rs")),
+        },
+    });
+    harness.key("TAB");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("▶ read_file a.rs"));
+    assert!(screen.contains("▶ read_file b.rs"));
+    assert!(screen.contains("▼ read_file c.rs"));
+}
+
+#[test]
+fn transcript_does_not_jump_when_scrolled_away_from_the_end() {
+    let chat = ChatId::from("c-stay-put");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-stay-put", ChatState::Idle));
+    snapshot.records.push(record(tool_call_message("a.rs")));
+    snapshot.records.push(record(tool_call_message("b.rs")));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+
+    harness.key("g g");
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Record {
+            record: record(tool_call_message("c.rs")),
+        },
+    });
+    harness.key("TAB");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("▼ read_file a.rs"));
+    assert!(screen.contains("▶ read_file b.rs"));
+    assert!(screen.contains("▶ read_file c.rs"));
+}
+
+// --- 5. remaining gaps ---
+
+#[test]
+fn long_lines_wrap_across_screen_rows() {
+    let chat = ChatId::from("c-wrap");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 20, 24);
+    let long_text = "word ".repeat(10);
+    let message = Message {
+        role: Role::User,
+        parts: vec![Part::Text { text: long_text }],
+    };
+    let mut snapshot = empty_snapshot(chat_summary("c-wrap", ChatState::Idle));
+    snapshot.records.push(record(message));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    let screen = harness.screen();
+    let rows_with_word = screen.iter().filter(|l| l.contains("word")).count();
+    assert!(
+        rows_with_word > 1,
+        "expected the long line to wrap across multiple rows, got: {screen:?}"
+    );
+}
+
+#[test]
+fn wide_characters_render_without_losing_content() {
+    let chat = ChatId::from("c-wide");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let message = Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "你好世界".into(),
+        }],
+    };
+    let mut snapshot = empty_snapshot(chat_summary("c-wide", ChatState::Idle));
+    snapshot.records.push(record(message));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    // ratatui marks the trailing cell of each double-width glyph with a padding space, so
+    // strip whitespace before checking the characters survived in order.
+    let screen: String = harness
+        .screen()
+        .join("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(screen.contains("你好世界"));
+}
+
+#[test]
+fn running_tools_and_progress_are_visible_until_the_result_arrives() {
+    let chat = ChatId::from("c-running");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(chat_summary("c-running", ChatState::Tool)),
+        },
+    });
+    let call = CallId::new();
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Live {
+            event: LiveEvent::ToolRunning {
+                call: call.clone(),
+                name: "shell_command".into(),
+                detail: "npm test".into(),
+            },
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("shell_command"));
+    assert!(screen.contains("npm test"));
+
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Live {
+            event: LiveEvent::ToolProgress {
+                call: call.clone(),
+                text: "50%".into(),
+            },
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("50%"));
+
+    let output = Message {
+        role: Role::User,
+        parts: vec![Part::ToolOutput {
+            call_id: call,
+            provider_id: "1".into(),
+            result: ToolResult::text("done"),
+        }],
+    };
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Record {
+            record: record(output),
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(!screen.contains("50%"));
+}
+
+#[test]
+fn live_reasoning_is_shown_while_streaming() {
+    let chat = ChatId::from("c-reasoning");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(chat_summary("c-reasoning", ChatState::Thinking)),
+        },
+    });
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Live {
+            event: LiveEvent::ReasoningDelta {
+                text: "thinking about it".into(),
+            },
+        },
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("thinking about it"));
+}
+
+#[test]
+fn header_shows_rate_limit_queue_tokens_context_and_cost() {
+    let chat = ChatId::from("c-header");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut summary = chat_summary("c-header", ChatState::RateLimited { until: Some(123) });
+    summary.queued = 2;
+    summary.usage = Usage {
+        input: 100,
+        output: 50,
+        cache_read: 0,
+        cache_write: 0,
+    };
+    summary.context_percent = Some(42);
+    summary.cost_usd = Some(0.5);
+    summary.cost_estimated = true;
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("rate limited until 123"));
+    assert!(screen.contains("queued 2"));
+    assert!(screen.contains("150tok"));
+    assert!(screen.contains("ctx42%"));
+    assert!(screen.contains("~$0.5000"));
+}
+
+#[test]
+fn a_failed_turn_shows_its_error_in_the_transcript_and_header() {
+    let chat = ChatId::from("c-failed");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let summary = ChatSummary {
+        state: ChatState::Failed {
+            message: "boom".into(),
+        },
+        ..chat_summary("c-failed", ChatState::Idle)
+    };
+    let mut snapshot = empty_snapshot(summary);
+    snapshot.records.push(LogRecord {
+        v: 1,
+        seq: 1,
+        at: 1,
+        body: LogBody::TurnFinished {
+            turn: TurnId::new(),
+            outcome: FinishKind::Failed,
+            error: Some("boom".into()),
+        },
+    });
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("failed: boom"));
+    assert!(screen.contains("turn Failed failed: boom"));
+}
+
+#[test]
+fn an_interrupted_turn_without_an_error_still_shows_a_notice() {
+    let chat = ChatId::from("c-interrupted");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-interrupted", ChatState::Interrupted));
+    snapshot.records.push(LogRecord {
+        v: 1,
+        seq: 1,
+        at: 1,
+        body: LogBody::TurnFinished {
+            turn: TurnId::new(),
+            outcome: FinishKind::Interrupted,
+            error: None,
+        },
+    });
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("turn interrupted"));
+    assert!(screen.contains("interrupted"));
+}
+
+#[test]
+fn notices_are_shown_in_the_transcript() {
+    let chat = ChatId::from("c-notice");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-notice", ChatState::Idle));
+    snapshot.records.push(LogRecord {
+        v: 1,
+        seq: 1,
+        at: 1,
+        body: LogBody::Notice {
+            text: "hook ran".into(),
+        },
+    });
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+    assert!(harness.screen().join("\n").contains("hook ran"));
+}
+
+#[test]
+fn a_question_without_options_starts_in_freeform_directly() {
+    let chat = ChatId::from("c-no-options");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let item = question_item(&chat, "What should it be called?", Vec::new(), true);
+    harness.overview(Overview {
+        attention: vec![item],
+        ..Default::default()
+    });
+
+    harness.key("h i RET");
+
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    match &decides[0].1 {
+        Decision::Answer { text } => assert_eq!(text, "hi"),
+        other => panic!("unexpected decision: {other:?}"),
+    }
+}
+
+#[test]
+fn several_pending_approvals_show_a_count() {
+    let chat = ChatId::from("c-several");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.overview(Overview {
+        attention: vec![
+            approval_item(&chat, "edit_file"),
+            approval_item(&chat, "write_file"),
+            approval_item(&chat, "shell_command"),
+        ],
+        ..Default::default()
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("1 of 3 pending"));
+}
+
+#[test]
+fn pressing_enter_on_a_sub_agent_tool_call_opens_its_chat() {
+    let chat = ChatId::from("c-subagent-open");
+    let sub_chat = ChatId::from("c-sub");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let call = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "spawn_agent".into(),
+        args: serde_json::json!({}),
+    };
+    let call_id = call.id.clone();
+    let assistant = Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall { call }],
+    };
+    let output = Message {
+        role: Role::User,
+        parts: vec![Part::ToolOutput {
+            call_id,
+            provider_id: "1".into(),
+            result: ToolResult {
+                status: ToolStatus::Ok,
+                content: Vec::new(),
+                display: Some(ToolDisplay::Agent {
+                    chat: sub_chat.clone(),
+                }),
+            },
+        }],
+    };
+    let mut snapshot = empty_snapshot(chat_summary("c-subagent-open", ChatState::Idle));
+    snapshot.records.push(record(assistant));
+    snapshot.records.push(record(output));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    harness.key("RET");
+
+    let actions = harness.actions();
+    let opened = actions.iter().any(|a| {
+        matches!(a, Action::Open { spec, place: Place::Split }
+            if spec.kind == "chat"
+                && spec.arg.get("chat").and_then(|v| v.as_str()) == Some(sub_chat.as_str()))
+    });
+    assert!(opened, "expected the sub-agent's chat to be opened");
+}
+
+#[test]
+fn typed_prompt_survives_an_incoming_approval() {
+    let chat = ChatId::from("c-survive");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    harness.key("i h i");
+    harness.overview(Overview {
+        attention: vec![approval_item(&chat, "edit_file")],
+        ..Default::default()
+    });
+    harness.key("!");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("hi!"));
+}
+
+#[test]
+fn tab_completes_a_slash_command_from_the_catalog() {
+    let chat = ChatId::from("c-slash");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.catalog(Catalog {
+        commands: vec![
+            CommandInfo {
+                name: "help".into(),
+                description: "Show help".into(),
+            },
+            CommandInfo {
+                name: "other".into(),
+                description: "".into(),
+            },
+        ],
+        ..Default::default()
+    });
+
+    harness.key("i / h");
+    harness.key("TAB");
+
+    let items = pick_items(harness.actions()).expect("expected a Pick action");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "/help");
+    let Action::Message { value } = &items[0].actions[0] else {
+        panic!("expected a message action")
+    };
+    harness.message(value.clone());
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("/help"));
+}
+
+#[test]
+fn an_approval_for_a_sub_agent_chat_is_shown_and_decided_from_the_root_chat() {
+    let root = ChatId::from("c-root");
+    let sub = ChatId::from("c-sub-approval");
+    let mut harness = Harness::new(Box::new(ChatView::new(root.clone())), 80, 24);
+    let item = AttentionItem {
+        id: AttentionId::new(),
+        project: ProjectId::from("p-test"),
+        chat: sub,
+        root_chat: root,
+        agent: "lead".into(),
+        call: CallId::new(),
+        at: 1,
+        body: AttentionBody::Approval {
+            tool: "edit_file".into(),
+            args: serde_json::json!({}),
+            preview: None,
+            reason: None,
+        },
+    };
+    let item_id = item.id.clone();
+    harness.overview(Overview {
+        attention: vec![item],
+        ..Default::default()
+    });
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("approval: edit_file"));
+
+    harness.key("A");
+    let decides = decide_requests(harness.requests());
+    assert_eq!(decides.len(), 1);
+    assert_eq!(decides[0].0, item_id);
+}

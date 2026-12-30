@@ -1,8 +1,6 @@
 ---
 mode: primary
 description: Strong lead agent that plans, delegates, supervises, verifies, and integrates specialist work
-model: github-copilot/gpt-6.3-astra
-variant: high
 disabledTools:
   - write_file
   - move_file

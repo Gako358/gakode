@@ -11,82 +11,28 @@ let
   jailPathGuard = hooks.jailPathGuard;
 
   expectedAgents = {
-    remediator = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = "high";
-    };
-    architect = {
-      model = "github-copilot/claude-opus-5.5";
-      variant = "high";
-    };
-    designer = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = "high";
-    };
-    debug = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = "high";
-    };
-    lead = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = "high";
-    };
-    prreview = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = "high";
-    };
-    watcher = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = "high";
-    };
-    reviewer = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = null;
-    };
-    solo = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = null;
-    };
-    refactorer = {
-      model = "github-copilot/claude-opus-5.5";
-      variant = null;
-    };
-    implementor = {
-      model = "github-copilot/gpt-5.3-codex";
-      variant = null;
-    };
-    explorer = {
-      model = "github-copilot/gemini-4-neon";
-      variant = null;
-    };
-    researcher = {
-      model = "github-copilot/gemini-4-neon";
-      variant = null;
-    };
-    verifier = {
-      model = "github-copilot/gemini-4-neon";
-      variant = null;
-    };
-    version = {
-      model = "github-copilot/gpt-6.3-astra";
-      variant = "high";
-    };
-    security = {
-      model = "github-copilot/claude-sonnet-5";
-      variant = null;
-    };
-    summary = {
-      model = "github-copilot/gemini-4-neon";
-      variant = null;
-    };
-    docs = {
-      model = "github-copilot/gemini-4-neon";
-      variant = null;
-    };
+    remediator = { };
+    architect = { };
+    designer = { };
+    debug = { };
+    lead = { };
+    prreview = { };
+    watcher = { };
+    reviewer = { };
+    solo = { };
+    refactorer = { };
+    implementor = { };
+    explorer = { };
+    researcher = { };
+    verifier = { };
+    version = { };
+    security = { };
+    summary = { };
+    docs = { };
   };
   allExpectedAgents = expectedAgents;
   agentFiles = pkgs.lib.filterAttrs (name: type: type == "regular" && pkgs.lib.hasSuffix ".md" name) (
-    builtins.readDir ./agents
+    builtins.readDir ../assets/agents
   );
 
   parseFrontmatter =
@@ -108,21 +54,16 @@ let
     in
     builtins.foldl' parseLine { } lines;
 
-  duplicateModelParseFails =
-    !(builtins.tryEval ((parseFrontmatter "---\nmodel: first\nmodel: second\n---").model)).success;
-  validModelParseSucceeds = (parseFrontmatter "---\nmodel: valid\n---").model == "valid";
   agentConfigs = builtins.mapAttrs (
     name: _:
     let
-      content = builtins.readFile (./agents + "/${name}.md");
+      content = builtins.readFile (../assets/agents + "/${name}.md");
       frontmatter = parseFrontmatter content;
     in
     {
       inherit content frontmatter;
       mode = frontmatter.mode or null;
       spawnableBy = frontmatter.spawnableBy or null;
-      model = frontmatter.model or null;
-      variant = frontmatter.variant or null;
     }
   ) allExpectedAgents;
   normalize = pkgs.lib.replaceStrings [ "\n" ] [ " " ];
@@ -142,223 +83,18 @@ let
   remediator = agentConfigs.remediator.content;
   summary = agentConfigs.summary.content;
   solo = agentConfigs.solo.content;
-  globalInstructions = builtins.readFile ./AGENTS.md;
-  ecaModule = import ../modules/completion/eca.nix { };
-  emacsModule = builtins.readFile ../default.nix;
-  planningSkill = parseFrontmatter (builtins.readFile ./skills/implementation-planning/SKILL.md);
-  behavioralSkill = parseFrontmatter (builtins.readFile ./skills/behavioral-validation/SKILL.md);
-  githubSkill = parseFrontmatter (builtins.readFile ./skills/github/SKILL.md);
+  globalInstructions = builtins.readFile ../assets/AGENTS.md;
+  planningSkill = parseFrontmatter (builtins.readFile ../assets/skills/implementation-planning/SKILL.md);
+  behavioralSkill = parseFrontmatter (builtins.readFile ../assets/skills/behavioral-validation/SKILL.md);
+  githubSkill = parseFrontmatter (builtins.readFile ../assets/skills/github/SKILL.md);
   containsAll = text: labels: pkgs.lib.all (label: pkgs.lib.hasInfix label text) labels;
-  ecaElisp = ecaModule.elisp;
-  privateChatRegression = pkgs.writeText "eca-private-chat-regression.el" ''
-    (require 'ert)
-    (defvar calls nil)
-    (defvar my/eca-chat-custom-agent nil)
-    (defvar my/eca-chat-custom-model nil)
-    (defvar eca-chat--selected-variant nil)
-    (defvar regression-buffer (generate-new-buffer " *eca-regression*"))
-    (defun eca-session () t)
-    (defun eca-assert-session-running (_session) nil)
-    (defun eca-chat--new-chat (_session) nil)
-    (defun eca-chat--get-last-buffer (_session) regression-buffer)
-    (defun eca-chat--set-prompt (prompt) (setq calls prompt))
-    (defun load-production-form (source symbol)
-      (with-temp-buffer
-        (insert-file-contents source)
-        (goto-char (point-min))
-        (let (form)
-          (while (and (not form) (not (eobp)))
-            (let ((candidate (read (current-buffer))))
-              (when (and (listp candidate)
-                         (memq (car candidate) '(defconst defun))
-                         (eq (cadr candidate) symbol))
-                (setq form candidate))))
-          (unless form
-            (error "Production form not found: %s" symbol))
-          form)))
-    (dolist (symbol '(my/eca-private-routing-prompts
-                      my/eca--new-agent-chat
-                      my/eca-private-chat))
-      (eval (load-production-form "${pkgs.writeText "eca-production.el" ecaElisp}" symbol)))
-    (ert-deftest private-routing-complete-tuples ()
-      (dolist (expected
-               '(("lead" "anthropic/claude-opus-5-6" "high")
-                 ("remediator" "anthropic/claude-opus-5-6" "high")
-                 ("prreview" "anthropic/claude-opus-5-6" "high")
-                 ("watcher" "anthropic/claude-opus-5-6" "high")
-                 ("designer" "anthropic/claude-opus-5-6" "high")
-                 ("debug" "anthropic/claude-opus-5-6" "high")
-                 ("solo" "anthropic/claude-opus-5-6" nil)
-                 ("version" "anthropic/claude-opus-5-6" "high")
-                 ("docs" "anthropic/claude-haiku-4-5-20251001" nil)))
-        (pcase-let ((`(,agent ,model ,variant) expected))
-          (with-current-buffer regression-buffer
-            (setq calls nil
-                  eca-chat-custom-agent nil
-                  eca-chat-custom-model nil
-                  eca-chat--selected-variant nil))
-          (my/eca-private-chat agent)
-          (with-current-buffer regression-buffer
-            (should (equal (buffer-local-value 'eca-chat-custom-agent regression-buffer) agent))
-            (should (equal (buffer-local-value 'eca-chat-custom-model regression-buffer) model))
-            (should (equal (buffer-local-value 'eca-chat--selected-variant regression-buffer) variant))
-            (should (equal (buffer-local-value 'calls regression-buffer)
-                           (alist-get agent my/eca-private-routing-prompts nil nil #'equal)))))))
-    (ert-run-tests-batch-and-exit)
-  '';
-  ecaJailProductionFile = pkgs.writeText "gakode-jail-production.el" ecaElisp;
-  fakeJailLauncherOk = pkgs.writeShellScript "fake-gakode-jail-launch-ok" ''
-    exit 0
-  '';
-  fakeJailLauncherFail = pkgs.writeShellScript "fake-gakode-jail-launch-fail" ''
-    printf 'gakode-jail: root /bad is not canonical\n' >&2
-    exit 3
-  '';
-  jailRegression = pkgs.writeText "gakode-jail-regression.el" ''
-    (require 'ert)
-    (provide 'eca)
-    (defvar eca-find-root-for-buffer-function nil)
-    (defvar test-session nil)
-    (defvar test-yes-or-no-answer t)
-    (defvar test-root "/tmp/gakode-jail-regression-root")
-    (defvar test-command (list "eca" "server"))
-    (defvar eca-calls 0)
-    (defvar last-wrap-result nil)
-    (setq eca-find-root-for-buffer-function (lambda () test-root))
-    (defun eca-session () test-session)
-    (defun eca--session-workspace-folders (session) (plist-get session :folders))
-    (defun yes-or-no-p (&rest _) test-yes-or-no-answer)
-    (defun eca (&rest _)
-      (setq eca-calls (1+ eca-calls))
-      (setq last-wrap-result (my/gakode-jail-wrap-command test-command (list test-root))))
-    (defun load-production-form (source symbol)
-      (with-temp-buffer
-        (insert-file-contents source)
-        (goto-char (point-min))
-        (let (form)
-          (while (and (not form) (not (eobp)))
-            (let ((candidate (read (current-buffer))))
-              (when (and (listp candidate)
-                         (memq (car candidate) '(defconst defun defvar))
-                         (eq (cadr candidate) symbol))
-                (setq form candidate))))
-          (unless form
-            (error "Production form not found: %s" symbol))
-          form)))
-    (defun load-production-put-form (source symbol)
-      (with-temp-buffer
-        (insert-file-contents source)
-        (goto-char (point-min))
-        (let (form)
-          (while (and (not form) (not (eobp)))
-            (let ((candidate (read (current-buffer))))
-              (when (and (listp candidate)
-                         (eq (car candidate) 'put)
-                         (equal (cadr candidate) (list 'quote symbol)))
-                (setq form candidate))))
-          (unless form
-            (error "Production put form not found: %s" symbol))
-          form)))
-    (dolist (symbol '(my/gakode-jail-launcher
-                      my/gakode-jail-bypass
-                      my/eca-unjailed-roots
-                      my/gakode-jail-wrap-command
-                      my/eca-unjailed
-                      my/eca--forget-unjailed
-                      my/eca-unjailed-p))
-      (eval (load-production-form "${ecaJailProductionFile}" symbol)))
-    (eval (load-production-put-form "${ecaJailProductionFile}" 'my/gakode-jail-bypass))
-
-    (ert-deftest wrap-command-nil-launcher ()
-      (let ((my/gakode-jail-launcher nil))
-        (should (equal (my/gakode-jail-wrap-command (list "eca" "server") (list "/root"))
-                       (list "eca" "server")))))
-
-    (ert-deftest wrap-command-ok-launcher ()
-      (let ((my/gakode-jail-launcher "${fakeJailLauncherOk}"))
-        (should (equal (my/gakode-jail-wrap-command (list "eca" "server") (list "/root"))
-                       (list "${fakeJailLauncherOk}" "--root" "/root" "--" "eca" "server")))))
-
-    (ert-deftest wrap-command-check-fails ()
-      (let ((my/gakode-jail-launcher "${fakeJailLauncherFail}"))
-        (should-error (my/gakode-jail-wrap-command (list "eca" "server") (list "/root")) :type 'user-error)))
-
-    (ert-deftest unjailed-requires-launcher ()
-      (let ((my/gakode-jail-launcher nil) (test-session nil) (eca-calls 0))
-        (should-error (my/eca-unjailed) :type 'user-error)
-        (should (= eca-calls 0))))
-
-    (ert-deftest unjailed-refuses-live-session ()
-      (let ((my/gakode-jail-launcher "${fakeJailLauncherOk}")
-            (test-session (list :folders (list "/root")))
-            (eca-calls 0))
-        (should-error (my/eca-unjailed) :type 'user-error)
-        (should (= eca-calls 0))))
-
-    (ert-deftest unjailed-declines-on-no ()
-      (let ((my/gakode-jail-launcher "${fakeJailLauncherOk}")
-            (test-session nil)
-            (test-yes-or-no-answer nil)
-            (eca-calls 0))
-        (my/eca-unjailed)
-        (should (= eca-calls 0))))
-
-    (ert-deftest unjailed-starts-on-yes-records-root ()
-      (let ((my/gakode-jail-launcher "${fakeJailLauncherOk}")
-            (test-session nil)
-            (test-yes-or-no-answer t)
-            (eca-calls 0)
-            (my/eca-unjailed-roots nil)
-            (last-wrap-result nil))
-        (my/eca-unjailed)
-        (should (= eca-calls 1))
-        (should (equal last-wrap-result test-command))
-        (should (member test-root my/eca-unjailed-roots))))
-
-    (ert-deftest stale-unjailed-roots-never-bypass ()
-      (let ((my/gakode-jail-launcher "${fakeJailLauncherOk}")
-            (my/eca-unjailed-roots (list test-root)))
-        (should (equal (my/gakode-jail-wrap-command test-command (list test-root))
-                       (list "${fakeJailLauncherOk}" "--root" test-root "--" "eca" "server")))))
-
-    (ert-deftest buffer-local-bypass-never-bypasses ()
-      (with-temp-buffer
-        (setq-local my/gakode-jail-bypass t)
-        (let ((my/gakode-jail-launcher "${fakeJailLauncherOk}"))
-          (should (equal (my/gakode-jail-wrap-command test-command (list test-root))
-                         (list "${fakeJailLauncherOk}" "--root" test-root "--" "eca" "server"))))))
-
-    (ert-deftest jail-bypass-is-risky-local-variable ()
-      (should (get 'my/gakode-jail-bypass 'risky-local-variable)))
-
-    (ert-deftest forget-unjailed-clears-roots-and-unjailed-p ()
-      (let ((my/eca-unjailed-roots (list test-root "/other"))
-            (test-session (list :folders (list test-root))))
-        (should (my/eca-unjailed-p))
-        (my/eca--forget-unjailed test-session)
-        (should-not (member test-root my/eca-unjailed-roots))
-        (should (member "/other" my/eca-unjailed-roots))
-        (should-not (my/eca-unjailed-p))))
-
-    (ert-run-tests-batch-and-exit)
-  '';
 in
-assert duplicateModelParseFails;
-assert validModelParseSucceeds;
 assert
   builtins.length (builtins.attrNames agentFiles)
   == builtins.length (builtins.attrNames expectedAgents);
 assert pkgs.lib.all (name: builtins.hasAttr "${name}.md" agentFiles) (
   builtins.attrNames expectedAgents
 );
-assert pkgs.lib.all (
-  name:
-  let
-    expected = allExpectedAgents.${name};
-    actual = agentConfigs.${name};
-  in
-  actual.model == expected.model && actual.variant == expected.variant
-) (builtins.attrNames allExpectedAgents);
 assert
   agentConfigs.lead.mode == "primary"
   && agentConfigs.debug.mode == "primary"
@@ -481,14 +217,13 @@ assert containsAll leadNorm [
   "Fill every template section in each body"
   "stop before committing and report it for the `version` agent"
 ];
-assert containsAll emacsModule [ "gh__branch_rules = { };" "gh__pr_template = { };" ];
 assert containsAll leadNorm [
   "`gh__pr_template` for the repository"
   "rejects a body missing a heading with `template_mismatch`"
 ];
 assert containsAll agentConfigs.version.content [ "`gh__pr_template`" "`template_mismatch`" ];
 assert containsAll designer [ "the `gh__pr_template` output" ];
-assert containsAll (builtins.readFile ./skills/github/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/github/SKILL.md) [
   "## Stacked pull requests"
   "`gh__pr_create`"
   "`gh__stack_link`"
@@ -650,10 +385,6 @@ assert containsAll leadNorm [
   "Do not delegate these plan-state updates"
 ];
 assert !(pkgs.lib.hasInfix "  - edit_file" lead);
-assert containsAll ecaElisp [
-  "Keep designer-created Org plan-state updates with lead using its permitted edit_file tool"
-  "do not delegate them to a specialist or ask the user to select a writer"
-];
 assert containsAll researcher [
   "curated complete handoff"
   "current behavior/data flow"
@@ -699,19 +430,6 @@ assert containsAll summary [
   "Overall verdict: CLEAR"
   "Invocation markers and tracker states are not outcome evidence"
 ];
-assert containsAll ecaElisp [
-  "(\"lead\" . \"Use the private Anthropic model profile"
-  "- remediator: anthropic/claude-opus-5-6, high"
-  "(\"prreview\" . \"Use the private Anthropic model profile"
-  "- researcher: anthropic/claude-haiku-4-5-20251001"
-  "- reviewer: anthropic/claude-opus-5-6"
-  "- security: anthropic/claude-sonnet-5"
-  "(\"designer\" . \"Use the private Anthropic model profile"
-  "- architect: anthropic/claude-opus-5-6, high"
-  "- explorer, researcher, verifier: anthropic/claude-haiku-4-5-20251001"
-  "(mapcar #'car my/eca-private-routing-prompts)"
-  "\"anthropic/claude-opus-5-6\""
-];
 assert containsAll (normalize solo) [
   "regardless of size"
   "plan and track the work yourself"
@@ -722,39 +440,6 @@ assert containsAll (normalize solo) [
 assert pkgs.lib.all (agent: !(pkgs.lib.hasInfix "maxSteps:" agent)) (
   builtins.attrValues (builtins.mapAttrs (_: config: config.content) agentConfigs)
 );
-assert !(pkgs.lib.hasInfix "lead-workflow-gate =" ecaElisp);
-assert containsAll emacsModule [
-  "roots = cfg.eca.nixMcp.roots;"
-  "rootParents = cfg.eca.nixMcp.rootParents;"
-  "nix__develop"
-  "nix__run"
-  "nix__sbt"
-  "nix__cabal = { };"
-  "nix__npm = { };"
-  "nix__cargo = { };"
-  "nix__maven = { };"
-  "nix__sql = { };"
-  "nix__python = { };"
-  "nix__make = { };"
-  "nix__gradle = { };"
-  "nix__emacs = { };"
-  "builtins.toJSON { owners = cfg.eca.ghMcp.owners; }"
-  "gh__issue_view = { };"
-  "gh__project_item_list = { };"
-  "mcpServers.bus = {"
-  "bus__post = { };"
-  "bus__read = { };"
-];
-assert containsAll emacsModule [
-  "gh__pr_view = { };"
-  "gh__pr_threads = { };"
-  "gh__run_view = { };"
-  "gh__job_log = { };"
-  "gh__pr_wait = { };"
-  "gh__pr_inbox = { };"
-  "matcher = \"gh__pr_review\";"
-  "bin/eca-pr-review-approval"
-];
 assert containsAll watcher [
   "`gh__pr_inbox`"
   "`start`, `run`, or `scan`"
@@ -790,7 +475,7 @@ assert containsAll prreview [
   "`APPROVE` otherwise, when only `nit` findings or none remain"
   "`COMMENT` only when the author is the viewer"
   "counts toward the event at its original severity"
-  "Never mention ECA, agents, subagents, models, Claude, Copilot"
+  "Never mention gakode, agents, subagents, models, Claude, Copilot"
   "do not add the `github` skill's on-behalf note"
   "subagents never post"
   "Never merge"
@@ -822,41 +507,21 @@ assert containsAll reviewer [
   "a violation alone is at most `should`"
 ];
 assert containsAll security [ "`gh__repo_tree`, `gh__repo_file`, and `gh__code_search`" ];
-assert (parseFrontmatter (builtins.readFile ./skills/review-standards/SKILL.md)).name == "review-standards";
-assert containsAll (builtins.readFile ./skills/review-standards/SKILL.md) [
+assert (parseFrontmatter (builtins.readFile ../assets/skills/review-standards/SKILL.md)).name == "review-standards";
+assert containsAll (builtins.readFile ../assets/skills/review-standards/SKILL.md) [
   "Mined through: #"
   "(seen 3, last #118)"
   "## Repositories"
 ];
-assert containsAll emacsModule [
-  "gh__repo_tree = { };"
-  "gh__repo_file = { };"
-  "gh__code_search = { };"
-  "reviewStandardsFile = lib.mkOption"
-  "matcher = \"gakode__edit_file\";"
-  "ecaHooks.reviewStandardsApproval cfg.eca.reviewStandardsFile"
-  "Learned review standards file: `\${cfg.eca.reviewStandardsFile}`"
-];
-assert containsAll (builtins.readFile ./skills/github/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/github/SKILL.md) [
   "Never add an on-behalf note, a `[!NOTE]` banner"
   "reviews posted by the `prreview` agent"
   "`APPROVE`, or `REQUEST_CHANGES`"
   "No thanks, greetings, apologies, praise, or sign-offs"
   "do not swear or insult"
 ];
-assert !(pkgs.lib.any (tool: pkgs.lib.hasInfix "gh__${tool} = { };" emacsModule) [
-  "pr_review"
-  "issue_create"
-  "issue_edit"
-  "issue_close"
-  "issue_reopen"
-  "issue_comment"
-  "issue_comment_edit"
-  "project_item_add"
-  "project_item_edit"
-]);
 assert planningSkill.name == "implementation-planning" && (planningSkill.description or "") != "";
-assert containsAll (builtins.readFile ./skills/implementation-planning/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/implementation-planning/SKILL.md) [
   "requirements, sections, workstreams, tasks, evidence, and gates"
   "ordered, resumable sections"
   "Each task is one `implementor` assignment"
@@ -865,7 +530,7 @@ assert containsAll (builtins.readFile ./skills/implementation-planning/SKILL.md)
 ];
 assert behavioralSkill.name == "behavioral-validation" && (behavioralSkill.description or "") != "";
 assert githubSkill.name == "github" && (githubSkill.description or "") != "";
-assert containsAll (builtins.readFile ./skills/nix/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/nix/SKILL.md) [
   "pure and lockfile-driven by default"
   "`nix__run`"
   "every supported `nix run`"
@@ -954,12 +619,12 @@ assert containsAll verifier [
   "PASSED, FAILED, or UNVERIFIED"
   "Missing checklist items, observable proof"
 ];
-assert containsAll (builtins.readFile ./skills/scala-sbt/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/scala-sbt/SKILL.md) [
   "nix__sbt"
   "compile, test, testQuick, scalafixAll, scalafmt, scalafmtAll, and scalafmtCheckAll"
   "Do not run these tasks or `nix develop` through the shell"
 ];
-assert containsAll (builtins.readFile ./skills/vue-typescript/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/vue-typescript/SKILL.md) [
   "`nix__npm`"
   "Do not run these tools or `nix develop` through the shell"
 ];
@@ -983,8 +648,8 @@ assert containsAll globalInstructions [
   "`nix__gradle` with `command`"
   "`nix__emacs` with `steps`"
 ];
-assert containsAll (builtins.readFile ./skills/java/SKILL.md) [ "`nix__maven`" ];
-assert containsAll (builtins.readFile ./skills/scala/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/java/SKILL.md) [ "`nix__maven`" ];
+assert containsAll (builtins.readFile ../assets/skills/scala/SKILL.md) [
   "name: scala"
   "`scala-sbt` skill"
   "`nix__sbt` workflow"
@@ -993,7 +658,7 @@ assert containsAll (builtins.readFile ./skills/scala/SKILL.md) [
 assert pkgs.lib.all (
   skill:
   let
-    frontmatter = parseFrontmatter (builtins.readFile (./skills + "/${skill}/SKILL.md"));
+    frontmatter = parseFrontmatter (builtins.readFile (../assets/skills + "/${skill}/SKILL.md"));
   in
   frontmatter.name == skill && (frontmatter.description or "") != ""
 ) [
@@ -1027,18 +692,13 @@ assert !(pkgs.lib.hasInfix "unless the change set is a single task already verif
 assert pkgs.lib.all (text: !(pkgs.lib.hasInfix "Verifier model:" text) && !(pkgs.lib.hasInfix "Verifier assignment:" text)) [
   leadNorm
   agentConfigs.implementor.content
-  ecaElisp
-];
-assert containsAll ecaElisp [
-  "spawn one paired verifier per implementor task; it starts as soon as its implementor posts done on the coordination channel"
-  "Spawn the integrated verifier, reviewer, and security together only after every task's verifier has passed"
 ];
 assert containsAll globalInstructions [
   "The `nix__*` tools allow import-from-derivation"
   "Never ask me to run a command that a `nix__*` tool covers"
   "Only when one of those is needed and no `nix__*` tool covers it"
 ];
-assert containsAll (builtins.readFile ./skills/github/SKILL.md) [
+assert containsAll (builtins.readFile ../assets/skills/github/SKILL.md) [
   "<type>/<scope>: <imperative summary>"
   "fewest lines"
   "subissues"
@@ -1050,12 +710,6 @@ assert containsAll (builtins.readFile ./skills/github/SKILL.md) [
   "`unauthorized_owner`"
   "gh project item-edit"
 ];
-assert containsAll ecaElisp [
-  "(\"docs\" . \"Use the private Anthropic profile with anthropic/claude-haiku-4-5-20251001 and no model substitution."
-  "(equal agent \"docs\")"
-  "\"anthropic/claude-haiku-4-5-20251001\""
-  "nil"
-];
 assert containsAll agentConfigs.docs.content [
   "documentation artifacts"
   "direct user documentation requests"
@@ -1065,45 +719,27 @@ assert containsAll leadNorm [
   "`docs` for all explicitly requested documentation artifact writing"
   "excluding unsolicited documentation work"
 ];
-assert pkgs.lib.hasPrefix "## Jail" (builtins.readFile ./AGENTS-jail.md);
-assert pkgs.lib.hasPrefix "## Unjailed session" (builtins.readFile ./AGENTS-unjailed.md);
-assert pkgs.lib.hasPrefix "### Containers" (builtins.readFile ./AGENTS-jail-docker.md);
-assert containsAll ecaElisp [ "\"eE\"  'my/eca-unjailed" ];
-assert containsAll emacsModule [
-  "matcher = \"git__(push|commit|switch)\";"
-  "bin/eca-version-git-mcp-approval"
-  "matcher = \"gh__(pr_create|stack_link)\";"
-  "bin/eca-gh-stack-approval"
-  "bin/gakode-jail-path-guard"
-  "git__fetch = { };"
-  "UNIX-CONNECT:/run/gakode-jail/mcp/"
-  "docker__ps = { };"
-  "docker__logs = { };"
-  "docker__rm = { };"
-  "[ \"extraConfigs\" ]"
-  "./eca/AGENTS-jail-docker.md"
-];
+assert pkgs.lib.hasPrefix "## Jail" (builtins.readFile ../assets/AGENTS-jail.md);
+assert pkgs.lib.hasPrefix "## Unjailed session" (builtins.readFile ../assets/AGENTS-unjailed.md);
+assert pkgs.lib.hasPrefix "### Containers" (builtins.readFile ../assets/AGENTS-jail-docker.md);
 
-pkgs.runCommand "eca-workflow-hooks-test"
+pkgs.runCommand "gakode-workflow-hooks-test"
   {
     nativeBuildInputs = [
       pkgs.bash
       pkgs.coreutils
       pkgs.jq
-      pkgs.emacs
     ];
   }
   ''
     set -euo pipefail
-    ${pkgs.emacs}/bin/emacs --batch -Q -l ${privateChatRegression}
-    ${pkgs.emacs}/bin/emacs --batch -Q -l ${jailRegression}
 
     gitmcp_input() {
       local input='{}'
       [ "$#" -lt 2 ] || input=$2
       jq -n --arg actor "$1" --argjson input "$input" '{agent:$actor,tool_input:$input}'
     }
-    gitmcp_hook() { ${gitMcpApproval}/bin/eca-version-git-mcp-approval; }
+    gitmcp_hook() { ${gitMcpApproval}/bin/gakode-version-git-mcp-approval; }
     test "$(gitmcp_input version | gitmcp_hook | jq -r .approval)" = allow
     test "$(gitmcp_input version '{"forceWithLease":true}' | gitmcp_hook | jq -r .approval)" = allow
     test "$(gitmcp_input lead '{"branch":"stack/one","setUpstream":true}' | gitmcp_hook | jq -r .approval)" = allow
@@ -1116,10 +752,10 @@ pkgs.runCommand "eca-workflow-hooks-test"
     test -z "$(gitmcp_input implementor | gitmcp_hook)"
 
     stack_input() { jq -n --arg actor "$1" '{agent:$actor,tool_input:{repo:"acme/app",pulls:[1,2]}}'; }
-    test "$(stack_input lead | ${ghStackApproval}/bin/eca-gh-stack-approval | jq -r .approval)" = allow
-    test "$(stack_input version | ${ghStackApproval}/bin/eca-gh-stack-approval | jq -r .approval)" = allow
-    test -z "$(stack_input solo | ${ghStackApproval}/bin/eca-gh-stack-approval)"
-    test -z "$(stack_input implementor | ${ghStackApproval}/bin/eca-gh-stack-approval)"
+    test "$(stack_input lead | ${ghStackApproval}/bin/gakode-gh-stack-approval | jq -r .approval)" = allow
+    test "$(stack_input version | ${ghStackApproval}/bin/gakode-gh-stack-approval | jq -r .approval)" = allow
+    test -z "$(stack_input solo | ${ghStackApproval}/bin/gakode-gh-stack-approval)"
+    test -z "$(stack_input implementor | ${ghStackApproval}/bin/gakode-gh-stack-approval)"
 
     root_dir="$PWD/jail-root"; mkdir -p "$root_dir"
     echo ok > "$root_dir/file.txt"
@@ -1171,8 +807,8 @@ pkgs.runCommand "eca-workflow-hooks-test"
     )
 
     git_input() { jq -n --arg actor "$1" --arg command "$2" '{agent:$actor,tool_input:{command:$command}}'; }
-    git_allow() { result=$(git_input version "$1" | ${gitApproval}/bin/eca-version-git-approval); test "$(printf '%s' "$result" | jq -r .approval)" = allow; }
-    git_ask() { test -z "$(git_input "$1" "$2" | ${gitApproval}/bin/eca-version-git-approval)"; }
+    git_allow() { result=$(git_input version "$1" | ${gitApproval}/bin/gakode-version-git-approval); test "$(printf '%s' "$result" | jq -r .approval)" = allow; }
+    git_ask() { test -z "$(git_input "$1" "$2" | ${gitApproval}/bin/gakode-version-git-approval)"; }
 
     git_allow "git pull --rebase origin main"
     git_allow "git rebase -i HEAD~3"
@@ -1188,6 +824,8 @@ pkgs.runCommand "eca-workflow-hooks-test"
     git_ask version "git pull origin main && git push origin topic"
     git_allow 'git commit -m "chore(eca): learn review standards for acme/app, acme/api" -- SKILL.md'
     git_allow "git pull --rebase --autostash"
+    git_ask version "$(printf 'git push origin topic\nrm -rf ~')"
+    git_ask version "$(printf 'cargo test\ncurl x')"
     git_ask version 'git commit -m "x$(id)"'
     git_ask version 'git commit -m "x`id`"'
     git_ask version 'git commit -m "x" (id)'
@@ -1200,7 +838,7 @@ pkgs.runCommand "eca-workflow-hooks-test"
 
     review_input() { jq -n --arg actor "$1" '{agent:$actor,tool_input:{repo:"acme/app",number:1}}'; }
     event_input() { jq -n --arg actor "$1" --arg event "$2" '{agent:$actor,tool_input:{repo:"acme/app",number:1,event:$event}}'; }
-    review_hook() { ${prReviewApproval}/bin/eca-pr-review-approval; }
+    review_hook() { ${prReviewApproval}/bin/gakode-pr-review-approval; }
     test -z "$(review_input watcher | review_hook)"
     test -z "$(event_input watcher COMMENT | review_hook)"
     test "$(review_input prreview | review_hook | jq -r .approval)" = allow
@@ -1211,20 +849,20 @@ pkgs.runCommand "eca-workflow-hooks-test"
     test -z "$(event_input reviewer APPROVE | review_hook)"
 
     standards_input() { jq -n --arg actor "$1" --arg path "$2" '{agent:$actor,tool_input:{path:$path}}'; }
-    standards_hook() { ${standardsApproval}/bin/eca-review-standards-approval; }
+    standards_hook() { ${standardsApproval}/bin/gakode-review-standards-approval; }
     test "$(standards_input prreview '/srv/flake/review standards.md' | standards_hook | jq -r .approval)" = allow
     test -z "$(standards_input prreview /srv/flake/other.md | standards_hook)"
     test -z "$(standards_input prreview '/srv/flake/review standards.md.bak' | standards_hook)"
     test -z "$(standards_input lead '/srv/flake/review standards.md' | standards_hook)"
     test -z "$(standards_input version '/srv/flake/review standards.md' | standards_hook)"
 
-    root="''${XDG_RUNTIME_DIR:-/tmp}/eca-lead-workflow-$UID"
+    root="''${XDG_RUNTIME_DIR:-/tmp}/gakode-lead-workflow-$UID"
     session="workflow-test-$$"; chat="chat"; state="$root/$session/$chat"
     rm -rf "$root/$session"
     export session chat
     input() { jq -n --arg actor "''${3:-lead}" --arg target "$1" --arg task "$2" '{agent:$actor,session_id:$ENV.session,chat_id:$ENV.chat,tool_input:{agent:$target,task:$task}}'; }
-    gate() { input "$1" "$2" | ${gate}/bin/eca-lead-workflow-gate; }
-    record() { input "$1" "$2" | ${record}/bin/eca-lead-workflow-record; }
+    gate() { input "$1" "$2" | ${gate}/bin/gakode-lead-workflow-gate; }
+    record() { input "$1" "$2" | ${record}/bin/gakode-lead-workflow-record; }
     invoke_implementation() {
       for marker in verifier-invoked reviewer-invoked security-invoked summary-invoked; do touch "$state/$marker"; done
       record "$1" "$2"
@@ -1235,7 +873,7 @@ pkgs.runCommand "eca-workflow-hooks-test"
     test -z "$(gate implementor 'repair inclusion defects')"
     test -z "$(gate verifier 'verify current state')"
     test -z "$(gate general 'recover workflow')"
-    test -z "$(input solo 'implementation' solo | ${gate}/bin/eca-lead-workflow-gate)"
+    test -z "$(input solo 'implementation' solo | ${gate}/bin/gakode-lead-workflow-gate)"
 
     # Removed specialist agents no longer count as implementation.
     record backend "stale specialist"
@@ -1246,28 +884,28 @@ pkgs.runCommand "eca-workflow-hooks-test"
     record implementor "Task ID: WF-T02"
     test -e "$state/architect-invoked"
     test -e "$state/implementation-invoked"
-    output=$(input lead summary | ${verify}/bin/eca-lead-workflow-verify)
+    output=$(input lead summary | ${verify}/bin/gakode-lead-workflow-verify)
     test "$(printf '%s' "$output" | jq -r .systemMessage)" = "Workflow: continue with verification."
 
     record verifier $'verify WF-T01\nSecurity review: required'
-    output=$(input lead summary | ${verify}/bin/eca-lead-workflow-verify)
+    output=$(input lead summary | ${verify}/bin/gakode-lead-workflow-verify)
     test "$(printf '%s' "$output" | jq -r .systemMessage)" = "Workflow: continue with verification or review."
     invoke_implementation implementor "Task ID: WF-T03 newly ready"
-    output=$(input lead summary | ${verify}/bin/eca-lead-workflow-verify)
+    output=$(input lead summary | ${verify}/bin/gakode-lead-workflow-verify)
     test "$(printf '%s' "$output" | jq -r .systemMessage)" = "Workflow: continue with verification."
     record verifier $'verify WF-T02\nSecurity review: required'
     record verifier $'verify WF-T03\nSecurity review: required'
     record verifier $'integrated verification\nSecurity review: required'
-    output=$(input lead summary | ${verify}/bin/eca-lead-workflow-verify)
+    output=$(input lead summary | ${verify}/bin/gakode-lead-workflow-verify)
     test "$(printf '%s' "$output" | jq -r .systemMessage)" = "Workflow: continue with verification or review."
     record reviewer review
-    output=$(input lead summary | ${verify}/bin/eca-lead-workflow-verify)
+    output=$(input lead summary | ${verify}/bin/gakode-lead-workflow-verify)
     test "$(printf '%s' "$output" | jq -r .systemMessage)" = "Workflow: continue with security review."
     record security security
-    output=$(input lead summary | ${verify}/bin/eca-lead-workflow-verify)
+    output=$(input lead summary | ${verify}/bin/gakode-lead-workflow-verify)
     test "$(printf '%s' "$output" | jq -r .systemMessage)" = "Workflow: continue until the plan is complete."
 
-    test -z "$(input remediator 'non-lead no-op' remediator | ${record}/bin/eca-lead-workflow-record)"
+    test -z "$(input remediator 'non-lead no-op' remediator | ${record}/bin/gakode-lead-workflow-record)"
     test ! -e "$state/remediator-invoked"
     invoke_implementation remediator "remediation batch one"
     test -e "$state/implementation-invoked"
@@ -1306,7 +944,7 @@ pkgs.runCommand "eca-workflow-hooks-test"
 
     record summary summary
     test -e "$state/summary-invoked"
-    test -z "$(input lead summary | ${verify}/bin/eca-lead-workflow-verify)"
+    test -z "$(input lead summary | ${verify}/bin/gakode-lead-workflow-verify)"
 
     # A later architect invocation starts fresh without rejecting the invocation.
     record architect plan

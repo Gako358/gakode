@@ -1,0 +1,46 @@
+[package]
+name = "gakode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gakode-core = { workspace = true }
+gakode-contracts = { workspace = true }
+gakode-vim = { workspace = true }
+gakode-policy = { workspace = true }
+gakode-wire = { workspace = true }
+gakode-openai = { workspace = true }
+gakode-accounts = { workspace = true }
+gakode-engine = { workspace = true }
+gakode-claude = { workspace = true }
+gakode-tools = { workspace = true }
+gakode-exec = { workspace = true }
+gakode-term = { workspace = true }
+gakode-store = { workspace = true }
+gakode-gateway = { workspace = true }
+gakode-chats = { workspace = true }
+gakode-projects = { workspace = true }
+gakode-daemon = { workspace = true }
+gakode-tui = { workspace = true }
+gakode-views = { workspace = true }
+gakode-chatview = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+gakode-contracts = { workspace = true, features = ["testing"] }
+gakode-tui = { workspace = true, features = ["testing"] }

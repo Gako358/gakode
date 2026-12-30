@@ -1,0 +1,1499 @@
+use std::collections::HashMap;
+use std::io;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use gakode_contracts::{
+    Catalog, ClientRequest, ClientResponse, ClientResult, NoticeLevel, Overview, Push,
+};
+use gakode_core::{InputEvent, Key, Mods, MouseButton, MouseKind, ProjectId};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Direction, Rect};
+use ratatui::style::Style;
+use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::client::{Client, ClientError};
+use crate::floats::{ConfirmView, PickerView, PromptView};
+use crate::screen::buffer_to_lines;
+use crate::theme::Theme;
+use crate::view::{Action, Cx, Handled, Match, Place, Registry, RenderCx, View, ViewSpec};
+use crate::windows::{FocusDir, PaneId, Windows, pane_project};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Exit {
+    Detached,
+    Disconnected,
+}
+
+#[derive(Debug)]
+pub enum TuiError {
+    Client(ClientError),
+    UnknownView(String),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for TuiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TuiError::Client(e) => write!(f, "{e}"),
+            TuiError::UnknownView(kind) => write!(f, "unknown view kind: {kind}"),
+            TuiError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+impl std::error::Error for TuiError {}
+impl From<ClientError> for TuiError {
+    fn from(e: ClientError) -> Self {
+        TuiError::Client(e)
+    }
+}
+impl From<io::Error> for TuiError {
+    fn from(e: io::Error) -> Self {
+        TuiError::Io(e)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActionSource {
+    Pane(PaneId),
+    Float(usize),
+}
+
+#[derive(Clone, Copy)]
+enum ReqTarget {
+    Pane(PaneId),
+    Float,
+    Then(crate::view::Then),
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn response_spec(value: &ClientResponse) -> Option<ViewSpec> {
+    match value {
+        ClientResponse::Chat { id } => Some(ViewSpec::chat(id)),
+        ClientResponse::Project { id } => Some(ViewSpec::project(id)),
+        ClientResponse::Term { id } => Some(ViewSpec::term(id)),
+        _ => None,
+    }
+}
+
+const NOTICE_DURATION_MS: u64 = 4000;
+
+/// Multi-window application state: leader keys, the window tree and floating overlays.
+/// `run` drives a real `Client` and terminal over it; `App` itself is plain and testable
+/// with a `ratatui::backend::TestBackend` through `screen`.
+pub struct App {
+    registry: Registry,
+    windows: Windows,
+    floats: Vec<Box<dyn View>>,
+    overview: Overview,
+    catalog: Catalog,
+    theme: Theme,
+    next_tag: u64,
+    leader: bool,
+    pending: Vec<Key>,
+    space_key: Key,
+    terminal_leader: Key,
+    c_w_key: Key,
+    window_pending: bool,
+    outbox: Vec<(u64, ClientRequest)>,
+    pending_requests: HashMap<u64, ReqTarget>,
+    notice: Option<(NoticeLevel, String, u64)>,
+    notice_duration_ms: u64,
+    clipboard: Vec<String>,
+    exit: Option<Exit>,
+    area: Rect,
+    pane_sizes: HashMap<PaneId, (u16, u16)>,
+    float_sizes: Vec<(u16, u16)>,
+}
+
+impl App {
+    pub fn new(
+        registry: Registry,
+        start: ViewSpec,
+        cols: u16,
+        rows: u16,
+        terminal_leader: Key,
+    ) -> Result<Self, TuiError> {
+        let view = registry
+            .create(&start)
+            .ok_or_else(|| TuiError::UnknownView(start.kind.clone()))?;
+        let mut app = App {
+            registry,
+            windows: Windows::new(view),
+            floats: Vec::new(),
+            overview: Overview::default(),
+            catalog: Catalog::default(),
+            theme: Theme::default(),
+            next_tag: 1,
+            leader: false,
+            pending: Vec::new(),
+            space_key: Key::from_str("SPC").expect("SPC parses"),
+            terminal_leader,
+            c_w_key: Key::from_str("C-w").expect("C-w parses"),
+            window_pending: false,
+            outbox: Vec::new(),
+            pending_requests: HashMap::new(),
+            notice: None,
+            notice_duration_ms: NOTICE_DURATION_MS,
+            clipboard: Vec::new(),
+            exit: None,
+            area: Rect::new(0, 0, cols, rows),
+            pane_sizes: HashMap::new(),
+            float_sizes: Vec::new(),
+        };
+        app.open_pane(app.windows.focused_id());
+        app.sync_sizes();
+        Ok(app)
+    }
+
+    /// Call on every outer terminal resize; re-sends `{"area":...}` to every pane and
+    /// float whose inner size actually changed.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.area = Rect::new(0, 0, cols, rows);
+        self.sync_sizes();
+    }
+
+    fn sync_sizes(&mut self) {
+        let rects = self.windows.layout_rects(self.area);
+        let mut seen = std::collections::HashSet::new();
+        for (pid, rect) in rects {
+            let inner = Block::default().borders(Borders::ALL).inner(rect);
+            let size = (inner.width, inner.height);
+            seen.insert(pid);
+            if self.pane_sizes.get(&pid) != Some(&size) {
+                self.pane_sizes.insert(pid, size);
+                self.send_area(ActionSource::Pane(pid), size);
+            }
+        }
+        self.pane_sizes.retain(|pid, _| seen.contains(pid));
+
+        let float_area = centered_rect(self.area, 60, 50);
+        let float_size = (float_area.width, float_area.height);
+        for idx in 0..self.floats.len() {
+            if self.float_sizes.get(idx).copied() != Some(float_size) {
+                if idx < self.float_sizes.len() {
+                    self.float_sizes[idx] = float_size;
+                } else {
+                    self.float_sizes.push(float_size);
+                }
+                self.send_area(ActionSource::Float(idx), float_size);
+            }
+        }
+        self.float_sizes.truncate(self.floats.len());
+    }
+
+    fn send_area(&mut self, source: ActionSource, size: (u16, u16)) {
+        let value = serde_json::json!({ "area": { "cols": size.0, "rows": size.1 } });
+        match source {
+            ActionSource::Pane(pid) => {
+                let (_, actions, requests) = {
+                    let Some(pane) = self.windows.pane_mut(pid) else {
+                        return;
+                    };
+                    let project = pane_project(&pane.view.spec(), &self.overview);
+                    Self::run_in_cx(
+                        &self.overview,
+                        &self.catalog,
+                        project.as_ref(),
+                        &mut self.next_tag,
+                        |cx| pane.view.message(value, cx),
+                    )
+                };
+                self.drain(
+                    ActionSource::Pane(pid),
+                    actions,
+                    requests,
+                    ReqTarget::Pane(pid),
+                );
+            }
+            ActionSource::Float(idx) => {
+                let (_, actions, requests) = {
+                    let Some(view) = self.floats.get_mut(idx) else {
+                        return;
+                    };
+                    Self::run_in_cx(
+                        &self.overview,
+                        &self.catalog,
+                        None,
+                        &mut self.next_tag,
+                        |cx| view.message(value, cx),
+                    )
+                };
+                self.drain(
+                    ActionSource::Float(idx),
+                    actions,
+                    requests,
+                    ReqTarget::Float,
+                );
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_notice_duration_ms(&mut self, ms: u64) {
+        self.notice_duration_ms = ms;
+    }
+
+    pub fn overview(&mut self, o: Overview) {
+        self.overview = o;
+    }
+
+    pub fn catalog(&mut self, c: Catalog) {
+        self.catalog = c;
+    }
+
+    pub fn exit(&self) -> Option<&Exit> {
+        self.exit.as_ref()
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.windows.pane_count()
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        self.windows.is_maximized()
+    }
+
+    pub fn has_float(&self) -> bool {
+        !self.floats.is_empty()
+    }
+
+    pub fn take_outbox(&mut self) -> Vec<(u64, ClientRequest)> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn take_clipboard(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.clipboard)
+    }
+
+    pub fn screen(&mut self, cols: u16, rows: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, cols, rows);
+        let mut buf = Buffer::empty(area);
+        self.render_into(area, &mut buf);
+        buffer_to_lines(&buf, area)
+    }
+
+    fn run_in_cx<R>(
+        overview: &Overview,
+        catalog: &Catalog,
+        project: Option<&ProjectId>,
+        next_tag: &mut u64,
+        body: impl FnOnce(&mut Cx) -> R,
+    ) -> (R, Vec<Action>, Vec<(u64, ClientRequest)>) {
+        let mut cx = Cx::new(overview, catalog, project, next_tag);
+        let result = body(&mut cx);
+        (result, cx.actions, cx.requests)
+    }
+
+    fn open_pane(&mut self, pid: PaneId) {
+        let (actions, requests) = {
+            let Some(pane) = self.windows.pane_mut(pid) else {
+                return;
+            };
+            let project = pane_project(&pane.view.spec(), &self.overview);
+            let (_, a, r) = Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                project.as_ref(),
+                &mut self.next_tag,
+                |cx| pane.view.open(cx),
+            );
+            (a, r)
+        };
+        self.drain(
+            ActionSource::Pane(pid),
+            actions,
+            requests,
+            ReqTarget::Pane(pid),
+        );
+    }
+
+    fn open_float(&mut self, idx: usize) {
+        let (actions, requests) = {
+            let Some(view) = self.floats.get_mut(idx) else {
+                return;
+            };
+            let (_, a, r) = Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                None,
+                &mut self.next_tag,
+                |cx| view.open(cx),
+            );
+            (a, r)
+        };
+        self.drain(
+            ActionSource::Float(idx),
+            actions,
+            requests,
+            ReqTarget::Float,
+        );
+    }
+
+    fn push_float(&mut self, view: Box<dyn View>) {
+        self.floats.push(view);
+        self.open_float(self.floats.len() - 1);
+        self.sync_sizes();
+    }
+
+    fn pop_float(&mut self) {
+        let Some(mut view) = self.floats.pop() else {
+            return;
+        };
+        let (_, actions, requests) = Self::run_in_cx(
+            &self.overview,
+            &self.catalog,
+            None,
+            &mut self.next_tag,
+            |cx| view.close(cx),
+        );
+        let pid = self.windows.focused_id();
+        self.drain(
+            ActionSource::Pane(pid),
+            actions,
+            requests,
+            ReqTarget::Pane(pid),
+        );
+    }
+
+    fn drain(
+        &mut self,
+        source: ActionSource,
+        actions: Vec<Action>,
+        requests: Vec<(u64, ClientRequest)>,
+        target: ReqTarget,
+    ) {
+        for (tag, req) in requests {
+            self.outbox.push((tag, req));
+            self.pending_requests.insert(tag, target);
+        }
+        for action in actions {
+            self.apply_action(source, action);
+        }
+    }
+
+    pub fn handle_input(&mut self, ev: InputEvent) {
+        if let InputEvent::Mouse {
+            kind,
+            button,
+            row,
+            col,
+            mods,
+        } = &ev
+        {
+            self.handle_mouse(*kind, *button, *row, *col, *mods);
+            return;
+        }
+        if !self.floats.is_empty() {
+            self.dispatch_float(&ev);
+            return;
+        }
+        if let InputEvent::Key { key } = &ev {
+            self.handle_key(*key);
+        } else {
+            self.dispatch_focused(ev);
+        }
+    }
+
+    /// Routes a mouse event to the pane (or float) under it, translating the coordinates
+    /// to be relative to that pane's own drawing area, and focuses that pane.
+    fn handle_mouse(
+        &mut self,
+        kind: MouseKind,
+        button: MouseButton,
+        row: u16,
+        col: u16,
+        mods: Mods,
+    ) {
+        if !self.floats.is_empty() {
+            let float_area = centered_rect(self.area, 60, 50);
+            let ev = InputEvent::Mouse {
+                kind,
+                button,
+                row: row.saturating_sub(float_area.y),
+                col: col.saturating_sub(float_area.x),
+                mods,
+            };
+            self.dispatch_float(&ev);
+            return;
+        }
+        let Some((pid, rect)) = self.pane_at(row, col) else {
+            return;
+        };
+        let inner = Block::default().borders(Borders::ALL).inner(rect);
+        let ev = InputEvent::Mouse {
+            kind,
+            button,
+            row: row.saturating_sub(inner.y),
+            col: col.saturating_sub(inner.x),
+            mods,
+        };
+        self.windows.set_focus(pid);
+        self.dispatch_to_pane(pid, ev);
+    }
+
+    fn pane_at(&self, row: u16, col: u16) -> Option<(PaneId, Rect)> {
+        self.windows
+            .layout_rects(self.area)
+            .into_iter()
+            .find(|(_, rect)| {
+                row >= rect.y
+                    && row < rect.y + rect.height
+                    && col >= rect.x
+                    && col < rect.x + rect.width
+            })
+    }
+
+    fn focused_capture(&self) -> crate::view::Capture {
+        self.windows
+            .pane(self.windows.focused_id())
+            .expect("focused pane exists")
+            .view
+            .capture()
+    }
+
+    /// `C-w` is a separate, always-active two-key prefix (outside Raw and Text panes,
+    /// where it must reach the pane itself, e.g. a shell's readline binding). It never
+    /// goes through the leader/`Registry` machinery and never reaches a view.
+    fn handle_key(&mut self, key: Key) {
+        if self.window_pending {
+            self.window_pending = false;
+            self.handle_c_w_key(key);
+            return;
+        }
+        let capture = self.focused_capture();
+        if !self.leader
+            && self.pending.is_empty()
+            && capture == crate::view::Capture::Normal
+            && key == self.c_w_key
+        {
+            self.window_pending = true;
+            return;
+        }
+
+        if !self.leader {
+            // SPC (outside Text, i.e. insert mode) and terminalLeader (in a Raw pane)
+            // both start the same leader sequence; `Binding.keys` is relative to it.
+            let is_trigger = match capture {
+                crate::view::Capture::Normal => key == self.space_key,
+                crate::view::Capture::Raw => key == self.terminal_leader,
+                crate::view::Capture::Text => false,
+            };
+            if is_trigger {
+                self.leader = true;
+                self.pending.clear();
+            } else {
+                self.dispatch_focused(InputEvent::Key { key });
+            }
+            return;
+        }
+
+        // Pressing the Raw pane's own terminalLeader again, right after opening the
+        // leader, sends it literally instead of matching a binding (D-18).
+        if self.pending.is_empty()
+            && capture == crate::view::Capture::Raw
+            && key == self.terminal_leader
+        {
+            self.leader = false;
+            self.dispatch_focused(InputEvent::Key { key });
+            return;
+        }
+
+        let mut seq = self.pending.clone();
+        seq.push(key);
+        match self.registry.matches(&seq) {
+            Match::Exact(b) => {
+                let command = b.command.to_string();
+                self.leader = false;
+                self.pending.clear();
+                self.dispatch_command(&command);
+            }
+            Match::Partial(_) => {
+                self.pending = seq;
+            }
+            Match::None => {
+                self.leader = false;
+                self.pending.clear();
+            }
+        }
+    }
+
+    fn handle_c_w_key(&mut self, key: Key) {
+        let id = match key.code {
+            gakode_core::KeyCode::Char('s') => "window.split-h",
+            gakode_core::KeyCode::Char('v') => "window.split-v",
+            gakode_core::KeyCode::Char('c') => "window.close",
+            gakode_core::KeyCode::Char('o') => "window.only",
+            gakode_core::KeyCode::Char('h') => "window.focus-left",
+            gakode_core::KeyCode::Char('j') => "window.focus-down",
+            gakode_core::KeyCode::Char('k') => "window.focus-up",
+            gakode_core::KeyCode::Char('l') => "window.focus-right",
+            gakode_core::KeyCode::Char('w') => "window.focus-next",
+            gakode_core::KeyCode::Char('m') => "window.maximize",
+            _ => return,
+        };
+        self.dispatch_command(id);
+    }
+
+    fn dispatch_focused(&mut self, ev: InputEvent) {
+        let pid = self.windows.focused_id();
+        self.dispatch_to_pane(pid, ev);
+    }
+
+    fn dispatch_to_pane(&mut self, pid: PaneId, ev: InputEvent) {
+        let (_, actions, requests) = {
+            let Some(pane) = self.windows.pane_mut(pid) else {
+                return;
+            };
+            let project = pane_project(&pane.view.spec(), &self.overview);
+            Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                project.as_ref(),
+                &mut self.next_tag,
+                |cx| pane.view.input(&ev, cx),
+            )
+        };
+        self.drain(
+            ActionSource::Pane(pid),
+            actions,
+            requests,
+            ReqTarget::Pane(pid),
+        );
+    }
+
+    /// Floats always see every key; an `Esc` they do not handle themselves still closes
+    /// the float, so a custom `Place::Float` view does not have to implement that itself.
+    fn dispatch_float(&mut self, ev: &InputEvent) {
+        let idx = self.floats.len() - 1;
+        let (handled, actions, requests) = {
+            let view = self.floats.last_mut().expect("non-empty floats");
+            Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                None,
+                &mut self.next_tag,
+                |cx| view.input(ev, cx),
+            )
+        };
+        self.drain(
+            ActionSource::Float(idx),
+            actions,
+            requests,
+            ReqTarget::Float,
+        );
+        if handled == Handled::No
+            && let InputEvent::Key { key } = ev
+            && key.code == gakode_core::KeyCode::Esc
+            && key.mods == Mods::default()
+        {
+            self.pop_float();
+        }
+    }
+
+    fn dispatch_command(&mut self, id: &str) {
+        let pid = self.windows.focused_id();
+        let (handled, actions, requests) = {
+            let pane = self.windows.focused_pane_mut();
+            let project = pane_project(&pane.view.spec(), &self.overview);
+            Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                project.as_ref(),
+                &mut self.next_tag,
+                |cx| pane.view.command(id, cx),
+            )
+        };
+        self.drain(
+            ActionSource::Pane(pid),
+            actions,
+            requests,
+            ReqTarget::Pane(pid),
+        );
+        if handled == Handled::Yes {
+            return;
+        }
+        if self.handle_window_command(id) {
+            return;
+        }
+        if let Some(f) = self.registry.global_fn(id) {
+            let pane = self.windows.pane(pid).expect("focused pane exists");
+            let project = pane_project(&pane.view.spec(), &self.overview);
+            let (_, actions, requests) = Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                project.as_ref(),
+                &mut self.next_tag,
+                f,
+            );
+            self.drain(
+                ActionSource::Pane(pid),
+                actions,
+                requests,
+                ReqTarget::Pane(pid),
+            );
+        }
+    }
+
+    fn handle_window_command(&mut self, id: &str) -> bool {
+        match id {
+            "window.maximize" => self.windows.toggle_maximize(),
+            "window.rotate" => self.windows.rotate(),
+            "window.transpose" => self.windows.transpose(),
+            "window.flip-v" => self.windows.flip(Direction::Vertical),
+            "window.flip-h" => self.windows.flip(Direction::Horizontal),
+            "window.grow-width" => self.windows.resize(Direction::Horizontal, true),
+            "window.shrink-width" => self.windows.resize(Direction::Horizontal, false),
+            "window.grow-height" => self.windows.resize(Direction::Vertical, true),
+            "window.shrink-height" => self.windows.resize(Direction::Vertical, false),
+            "window.split-h" => self.split_like_focused(Direction::Vertical),
+            "window.split-v" => self.split_like_focused(Direction::Horizontal),
+            "window.close" => {
+                let removed = self.windows.close_focused();
+                self.close_views(removed.into_iter().collect());
+            }
+            "window.only" => {
+                let removed = self.windows.only();
+                self.close_views(removed);
+            }
+            "window.focus-left" => self.windows.focus_move(FocusDir::Left),
+            "window.focus-right" => self.windows.focus_move(FocusDir::Right),
+            "window.focus-up" => self.windows.focus_move(FocusDir::Up),
+            "window.focus-down" => self.windows.focus_move(FocusDir::Down),
+            "window.focus-next" => self.windows.focus_next(),
+            "window.close-others-in-project" => {
+                let pid = self.windows.focused_id();
+                if let Some(project) = self
+                    .windows
+                    .pane(pid)
+                    .and_then(|p| pane_project(&p.view.spec(), &self.overview))
+                {
+                    let removed = self
+                        .windows
+                        .close_others_in_project(&self.overview, &project);
+                    self.close_views(removed);
+                }
+            }
+            "window.detach" => self.exit = Some(Exit::Detached),
+            _ => return false,
+        }
+        self.sync_sizes();
+        true
+    }
+
+    fn show_notice(&mut self, level: NoticeLevel, text: String) {
+        self.notice = Some((level, text, now_ms() + self.notice_duration_ms));
+    }
+
+    /// Calls `close(cx)` on every view removed from the window tree, per IF-16.
+    fn close_views(&mut self, views: Vec<Box<dyn View>>) {
+        for mut view in views {
+            let project = pane_project(&view.spec(), &self.overview);
+            let (_, actions, requests) = Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                project.as_ref(),
+                &mut self.next_tag,
+                |cx| view.close(cx),
+            );
+            let pid = self.windows.focused_id();
+            self.drain(
+                ActionSource::Pane(pid),
+                actions,
+                requests,
+                ReqTarget::Pane(pid),
+            );
+        }
+    }
+
+    fn split_like_focused(&mut self, dir: Direction) {
+        let pid = self.windows.focused_id();
+        let Some(spec) = self.windows.pane(pid).map(|p| p.view.spec()) else {
+            return;
+        };
+        let Some(view) = self.registry.create(&spec) else {
+            return;
+        };
+        let new_id = self.windows.open_split(dir, view);
+        self.open_pane(new_id);
+    }
+
+    fn apply_action(&mut self, source: ActionSource, action: Action) {
+        match action {
+            Action::Open { spec, place } => self.open_action(source, spec, place),
+            Action::CloseWindow => self.close_window_action(),
+            Action::Notice { level, text } => self.show_notice(level, text),
+            Action::Pick { title, items } => {
+                self.push_float(Box::new(PickerView::new(title, items)))
+            }
+            Action::Prompt {
+                label,
+                initial,
+                run,
+            } => self.push_float(Box::new(PromptView::new(label, initial, run))),
+            Action::Confirm { text, yes } => self.push_float(Box::new(ConfirmView::new(text, yes))),
+            Action::Request { req, then } => {
+                let tag = self.next_tag;
+                self.next_tag += 1;
+                self.outbox.push((tag, req));
+                self.pending_requests.insert(tag, ReqTarget::Then(then));
+            }
+            Action::Message { value } => self.message_action(value),
+            Action::Clipboard { text } => self.clipboard.push(text),
+            Action::Command { id } => self.dispatch_command(&id),
+            Action::Detach => self.exit = Some(Exit::Detached),
+            Action::Redraw => {}
+        }
+    }
+
+    fn open_action(&mut self, source: ActionSource, spec: ViewSpec, place: Place) {
+        let Some(view) = self.registry.create(&spec) else {
+            self.show_notice(NoticeLevel::Warn, format!("unknown view: {}", spec.kind));
+            return;
+        };
+        match place {
+            Place::Current => match source {
+                ActionSource::Pane(pid) => {
+                    if let Some(pane) = self.windows.pane_mut(pid) {
+                        let old = std::mem::replace(&mut pane.view, view);
+                        self.close_views(vec![old]);
+                    }
+                    self.windows.set_focus(pid);
+                    // The new view's rect is the same size as the old one's, so
+                    // `sync_sizes` below would otherwise think nothing changed and
+                    // skip sending it the area message it needs to start watching.
+                    self.pane_sizes.remove(&pid);
+                    self.open_pane(pid);
+                }
+                ActionSource::Float(idx) => {
+                    if let Some(slot) = self.floats.get_mut(idx) {
+                        let old = std::mem::replace(slot, view);
+                        self.close_views(vec![old]);
+                        self.float_sizes.truncate(idx);
+                        self.open_float(idx);
+                    }
+                }
+            },
+            Place::Split => {
+                let pid = self.windows.open_split(Direction::Vertical, view);
+                self.open_pane(pid);
+            }
+            Place::VSplit => {
+                let pid = self.windows.open_split(Direction::Horizontal, view);
+                self.open_pane(pid);
+            }
+            Place::Float => self.push_float(view),
+        }
+        self.sync_sizes();
+    }
+
+    fn close_window_action(&mut self) {
+        if !self.floats.is_empty() {
+            self.pop_float();
+        } else {
+            let removed = self.windows.close_focused();
+            self.close_views(removed.into_iter().collect());
+            self.sync_sizes();
+        }
+    }
+
+    fn message_action(&mut self, value: Value) {
+        if !self.floats.is_empty() {
+            let idx = self.floats.len() - 1;
+            let (_, actions, requests) = {
+                let view = self.floats.last_mut().expect("non-empty floats");
+                Self::run_in_cx(
+                    &self.overview,
+                    &self.catalog,
+                    None,
+                    &mut self.next_tag,
+                    |cx| view.message(value, cx),
+                )
+            };
+            self.drain(
+                ActionSource::Float(idx),
+                actions,
+                requests,
+                ReqTarget::Float,
+            );
+            return;
+        }
+        let pid = self.windows.focused_id();
+        let (_, actions, requests) = {
+            let pane = self.windows.focused_pane_mut();
+            let project = pane_project(&pane.view.spec(), &self.overview);
+            Self::run_in_cx(
+                &self.overview,
+                &self.catalog,
+                project.as_ref(),
+                &mut self.next_tag,
+                |cx| pane.view.message(value, cx),
+            )
+        };
+        self.drain(
+            ActionSource::Pane(pid),
+            actions,
+            requests,
+            ReqTarget::Pane(pid),
+        );
+    }
+
+    pub fn push(&mut self, p: Push) {
+        if let Push::Overview { overview } = &p {
+            self.overview = overview.clone();
+        }
+        let pane_ids: Vec<PaneId> = self.windows.panes().map(|(id, _)| id).collect();
+        for pid in pane_ids {
+            let (_, actions, requests) = {
+                let Some(pane) = self.windows.pane_mut(pid) else {
+                    continue;
+                };
+                let project = pane_project(&pane.view.spec(), &self.overview);
+                Self::run_in_cx(
+                    &self.overview,
+                    &self.catalog,
+                    project.as_ref(),
+                    &mut self.next_tag,
+                    |cx| pane.view.push(&p, cx),
+                )
+            };
+            self.drain(
+                ActionSource::Pane(pid),
+                actions,
+                requests,
+                ReqTarget::Pane(pid),
+            );
+        }
+        for idx in 0..self.floats.len() {
+            let (_, actions, requests) = {
+                let view = &mut self.floats[idx];
+                Self::run_in_cx(
+                    &self.overview,
+                    &self.catalog,
+                    None,
+                    &mut self.next_tag,
+                    |cx| view.push(&p, cx),
+                )
+            };
+            self.drain(
+                ActionSource::Float(idx),
+                actions,
+                requests,
+                ReqTarget::Float,
+            );
+        }
+    }
+
+    pub fn complete(&mut self, tag: u64, result: ClientResult) {
+        let Some(target) = self.pending_requests.remove(&tag) else {
+            return;
+        };
+        match target {
+            ReqTarget::Pane(pid) => {
+                let (_, actions, requests) = {
+                    let Some(pane) = self.windows.pane_mut(pid) else {
+                        return;
+                    };
+                    let project = pane_project(&pane.view.spec(), &self.overview);
+                    Self::run_in_cx(
+                        &self.overview,
+                        &self.catalog,
+                        project.as_ref(),
+                        &mut self.next_tag,
+                        |cx| pane.view.response(tag, &result, cx),
+                    )
+                };
+                self.drain(
+                    ActionSource::Pane(pid),
+                    actions,
+                    requests,
+                    ReqTarget::Pane(pid),
+                );
+            }
+            ReqTarget::Float => {
+                if self.floats.is_empty() {
+                    return;
+                }
+                let idx = self.floats.len() - 1;
+                let (_, actions, requests) = {
+                    let view = self.floats.last_mut().expect("non-empty floats");
+                    Self::run_in_cx(
+                        &self.overview,
+                        &self.catalog,
+                        None,
+                        &mut self.next_tag,
+                        |cx| view.response(tag, &result, cx),
+                    )
+                };
+                self.drain(
+                    ActionSource::Float(idx),
+                    actions,
+                    requests,
+                    ReqTarget::Float,
+                );
+            }
+            ReqTarget::Then(then) => match (&result, then) {
+                (ClientResult::Ok { value }, crate::view::Then::Open { place }) => {
+                    if let Some(spec) = response_spec(value) {
+                        let pid = self.windows.focused_id();
+                        self.open_action(ActionSource::Pane(pid), spec, place);
+                    }
+                }
+                (ClientResult::Err { error }, _) => {
+                    self.show_notice(NoticeLevel::Error, format!("{error}"));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn render_into(&mut self, area: Rect, buf: &mut Buffer) {
+        let rects = self.windows.layout_rects(area);
+        let focused = self.windows.focused_id();
+        let theme = self.theme;
+        for (pid, rect) in rects {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let border_style = if pid == focused {
+                Style::default().fg(theme.blue)
+            } else {
+                Style::default().fg(theme.gray)
+            };
+            let overview = &self.overview;
+            let Some(pane) = self.windows.pane_mut(pid) else {
+                continue;
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(pane.view.title())
+                .border_style(border_style);
+            let inner = block.inner(rect);
+            block.render(rect, buf);
+            let rendercx = RenderCx {
+                theme: &theme,
+                focused: pid == focused,
+                overview,
+                now: now_ms(),
+            };
+            pane.view.render(inner, buf, &rendercx);
+        }
+        let now = now_ms();
+        if let Some((_, _, until)) = &self.notice
+            && now >= *until
+        {
+            self.notice = None;
+        }
+        if self.leader {
+            self.render_leader_menu(area, buf);
+        } else if let Some((_, text, _)) = &self.notice {
+            Self::render_status(area, buf, &theme, text);
+        }
+        for float in &mut self.floats {
+            let float_area = centered_rect(area, 60, 50);
+            let rendercx = RenderCx {
+                theme: &theme,
+                focused: true,
+                overview: &self.overview,
+                now: now_ms(),
+            };
+            float.render(float_area, buf, &rendercx);
+        }
+    }
+
+    fn render_leader_menu(&self, area: Rect, buf: &mut Buffer) {
+        let candidates = match self.registry.matches(&self.pending) {
+            Match::Partial(items) => items,
+            _ => Vec::new(),
+        };
+        let text: String = candidates
+            .iter()
+            .map(|b| {
+                let next = b
+                    .keys
+                    .split_whitespace()
+                    .nth(self.pending.len())
+                    .unwrap_or("");
+                format!("{next} {}  ", b.label)
+            })
+            .collect();
+        Self::render_status(area, buf, &self.theme, &text);
+    }
+
+    fn render_status(area: Rect, buf: &mut Buffer, theme: &Theme, text: &str) {
+        if area.height == 0 {
+            return;
+        }
+        let rect = Rect {
+            x: area.x,
+            y: area.y + area.height - 1,
+            width: area.width,
+            height: 1,
+        };
+        Paragraph::new(text.to_string())
+            .style(Style::default().fg(theme.white).bg(theme.bg_alt))
+            .render(rect, buf);
+    }
+}
+
+fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
+    let width = area.width * percent_x / 100;
+    let height = area.height * percent_y / 100;
+    Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    }
+}
+
+trait TerminalIo {
+    fn enter(&mut self) -> io::Result<()>;
+    fn leave(&mut self) -> io::Result<()>;
+}
+
+struct RealTerminalIo;
+
+impl TerminalIo for RealTerminalIo {
+    fn enter(&mut self) -> io::Result<()> {
+        crossterm::terminal::enable_raw_mode()?;
+        crossterm::execute!(
+            io::stdout(),
+            crossterm::terminal::EnterAlternateScreen,
+            crossterm::event::EnableMouseCapture
+        )?;
+        // Best effort: a terminal without the kitty keyboard protocol ignores this
+        // sequence, which is why C-RET needs it (Keys, "dropped").
+        let _ = crossterm::execute!(
+            io::stdout(),
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            )
+        );
+        Ok(())
+    }
+    fn leave(&mut self) -> io::Result<()> {
+        let _ = crossterm::execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+        crossterm::execute!(
+            io::stdout(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen
+        )?;
+        crossterm::terminal::disable_raw_mode()
+    }
+}
+
+struct TerminalGuard<T: TerminalIo> {
+    io: T,
+    active: bool,
+}
+
+impl<T: TerminalIo> TerminalGuard<T> {
+    fn engage(mut io: T) -> io::Result<Self> {
+        io.enter()?;
+        Ok(TerminalGuard { io, active: true })
+    }
+}
+
+impl<T: TerminalIo> Drop for TerminalGuard<T> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.io.leave();
+        }
+    }
+}
+
+fn map_keycode(k: crossterm::event::KeyCode) -> Option<gakode_core::KeyCode> {
+    use crossterm::event::KeyCode as CK;
+    use gakode_core::KeyCode as GK;
+    Some(match k {
+        CK::Char(c) => GK::Char(c),
+        CK::F(n) => GK::F(n),
+        CK::Enter => GK::Enter,
+        CK::Esc => GK::Esc,
+        CK::Tab => GK::Tab,
+        CK::BackTab => GK::BackTab,
+        CK::Backspace => GK::Backspace,
+        CK::Delete => GK::Delete,
+        CK::Insert => GK::Insert,
+        CK::Left => GK::Left,
+        CK::Right => GK::Right,
+        CK::Up => GK::Up,
+        CK::Down => GK::Down,
+        CK::Home => GK::Home,
+        CK::End => GK::End,
+        CK::PageUp => GK::PageUp,
+        CK::PageDown => GK::PageDown,
+        _ => return None,
+    })
+}
+
+fn map_mods(m: crossterm::event::KeyModifiers) -> gakode_core::Mods {
+    use crossterm::event::KeyModifiers as CM;
+    gakode_core::Mods {
+        ctrl: m.contains(CM::CONTROL),
+        alt: m.contains(CM::ALT),
+        shift: m.contains(CM::SHIFT),
+        logo: m.contains(CM::SUPER),
+    }
+}
+
+fn translate_event(ev: crossterm::event::Event) -> Option<InputEvent> {
+    use crossterm::event::{Event, KeyEventKind, MouseEventKind};
+    match ev {
+        Event::Key(k) => {
+            if k.kind == KeyEventKind::Release {
+                return None;
+            }
+            let code = map_keycode(k.code)?;
+            let mut mods = map_mods(k.modifiers);
+            // Crossterm reports SHIFT alongside an already-uppercase `Char`; the case
+            // already carries it, so drop the flag to match `Key::from_str`'s bindings
+            // (same convention as gakode-chatview's `no_ctrl_alt_logo`).
+            if let gakode_core::KeyCode::Char(c) = code
+                && c.is_alphabetic()
+            {
+                mods.shift = false;
+            }
+            Some(InputEvent::Key {
+                key: Key { code, mods },
+            })
+        }
+        Event::Paste(text) => Some(InputEvent::Paste { text }),
+        Event::Mouse(m) => {
+            let kind = match m.kind {
+                MouseEventKind::Down(_) => gakode_core::MouseKind::Down,
+                MouseEventKind::Up(_) => gakode_core::MouseKind::Up,
+                MouseEventKind::Drag(_) => gakode_core::MouseKind::Drag,
+                MouseEventKind::Moved => gakode_core::MouseKind::Move,
+                MouseEventKind::ScrollUp => gakode_core::MouseKind::ScrollUp,
+                MouseEventKind::ScrollDown => gakode_core::MouseKind::ScrollDown,
+                _ => return None,
+            };
+            let button = match m.kind {
+                MouseEventKind::Down(b) | MouseEventKind::Up(b) | MouseEventKind::Drag(b) => {
+                    match b {
+                        crossterm::event::MouseButton::Left => gakode_core::MouseButton::Left,
+                        crossterm::event::MouseButton::Middle => gakode_core::MouseButton::Middle,
+                        crossterm::event::MouseButton::Right => gakode_core::MouseButton::Right,
+                    }
+                }
+                _ => gakode_core::MouseButton::None,
+            };
+            Some(InputEvent::Mouse {
+                kind,
+                button,
+                row: m.row,
+                col: m.column,
+                mods: map_mods(m.modifiers),
+            })
+        }
+        Event::FocusGained => Some(InputEvent::Focus { gained: true }),
+        Event::FocusLost => Some(InputEvent::Focus { gained: false }),
+        Event::Resize(_, _) => None,
+    }
+}
+
+/// `keys.terminalLeader` from the user's config, falling back to `C-SPC` when there is no
+/// config file or it fails to load (IF-02).
+fn load_terminal_leader(paths: &gakode_core::Paths) -> Key {
+    gakode_core::config::Config::load(&paths.config_file)
+        .map(|config| config.keys.terminal_leader)
+        .unwrap_or_else(|_| Key::from_str("C-SPC").expect("C-SPC parses"))
+}
+
+/// A reserved tag for the one-off bootstrap `Catalog` request (and its re-fetch after a
+/// reload notice); `App`'s own `Cx::request` tags start at 1 and only ever grow.
+const BOOTSTRAP_CATALOG_TAG: u64 = 0;
+
+fn send_catalog_request(
+    client: &Arc<Client>,
+    resp_tx: &mpsc::UnboundedSender<(u64, ClientResult)>,
+) {
+    let client = client.clone();
+    let resp_tx = resp_tx.clone();
+    tokio::spawn(async move {
+        let result = match client.request(ClientRequest::Catalog).await {
+            Ok(value) => ClientResult::Ok { value },
+            Err(error) => ClientResult::Err { error },
+        };
+        let _ = resp_tx.send((BOOTSTRAP_CATALOG_TAG, result));
+    });
+}
+
+pub async fn run(client: Client, registry: Registry, start: ViewSpec) -> Result<Exit, TuiError> {
+    let terminal_leader = gakode_core::Paths::from_env()
+        .map(|paths| load_terminal_leader(&paths))
+        .unwrap_or_else(|_| Key::from_str("C-SPC").expect("C-SPC parses"));
+
+    let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
+    let mut terminal = ratatui::Terminal::new(backend)?;
+    let size = terminal.size()?;
+    let app = App::new(registry, start, size.width, size.height, terminal_leader)?;
+    let _guard = TerminalGuard::engage(RealTerminalIo)?;
+
+    let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
+    let (resize_tx, resize_rx) = mpsc::channel::<(u16, u16)>(8);
+    tokio::spawn(async move {
+        let mut events = crossterm::event::EventStream::new();
+        while let Some(result) = events.next().await {
+            match result {
+                Ok(crossterm::event::Event::Resize(cols, rows)) => {
+                    if resize_tx.send((cols, rows)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(e) => {
+                    if let Some(input) = translate_event(e)
+                        && input_tx.send(input).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    run_loop(&mut terminal, client, app, input_rx, resize_rx).await
+}
+
+/// The event loop itself, independent of the real terminal and of crossterm's own event
+/// source, so it can be driven against a real daemon socket without a real terminal
+/// (round 5, items A and D).
+pub async fn run_loop<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    mut client: Client,
+    mut app: App,
+    mut input: mpsc::Receiver<InputEvent>,
+    mut resize: mpsc::Receiver<(u16, u16)>,
+) -> Result<Exit, TuiError> {
+    let mut pushes = client.pushes();
+    let client = Arc::new(client);
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<(u64, ClientResult)>();
+
+    // WatchOverview and Catalog are requested once, up front: nothing else on the
+    // overview (or anything that reads the catalog) can do anything until they answer.
+    {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let _ = client.request(ClientRequest::WatchOverview).await;
+        });
+    }
+    send_catalog_request(&client, &resp_tx);
+
+    terminal.draw(|frame| app.render_into(frame.area(), frame.buffer_mut()))?;
+    let exit = loop {
+        if let Some(exit) = app.exit.take() {
+            break exit;
+        }
+        for (tag, req) in app.take_outbox() {
+            let client = client.clone();
+            let resp_tx = resp_tx.clone();
+            tokio::spawn(async move {
+                let result = match client.request(req).await {
+                    Ok(value) => ClientResult::Ok { value },
+                    Err(error) => ClientResult::Err { error },
+                };
+                let _ = resp_tx.send((tag, result));
+            });
+        }
+        for text in app.take_clipboard() {
+            write_clipboard(&text);
+        }
+
+        tokio::select! {
+            ev = input.recv() => {
+                match ev {
+                    Some(input) => app.handle_input(input),
+                    None => break Exit::Disconnected,
+                }
+            }
+            sz = resize.recv() => {
+                match sz {
+                    Some((cols, rows)) => app.resize(cols, rows),
+                    None => break Exit::Disconnected,
+                }
+            }
+            p = pushes.recv() => {
+                match p {
+                    Some(p) => {
+                        // The daemon only has a way to tell the client about a reload
+                        // when it fails (IF-13); re-fetch the catalog anyway, since a
+                        // failed reload still keeps the old (still valid) settings.
+                        if let Push::Notice { text, .. } = &p
+                            && text.to_lowercase().contains("reload")
+                        {
+                            send_catalog_request(&client, &resp_tx);
+                        }
+                        app.push(p);
+                    }
+                    None => break Exit::Disconnected,
+                }
+            }
+            r = resp_rx.recv() => {
+                if let Some((tag, result)) = r {
+                    if tag == BOOTSTRAP_CATALOG_TAG {
+                        if let ClientResult::Ok { value: ClientResponse::Catalog { catalog } } = result {
+                            app.catalog(catalog);
+                        }
+                    } else {
+                        app.complete(tag, result);
+                    }
+                }
+            }
+        }
+        // Draw after every handled event, push and response (round 5, item D).
+        terminal.draw(|frame| app.render_into(frame.area(), frame.buffer_mut()))?;
+    };
+    Ok(exit)
+}
+
+/// crossterm has no "osc52" feature (checked against the pinned version), so the clipboard
+/// write is a hand-rolled OSC 52 escape sequence instead.
+fn write_clipboard(text: &str) {
+    use std::io::Write;
+    let sequence = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(sequence.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TerminalGuard, TerminalIo, load_terminal_leader, translate_event};
+    use gakode_core::{InputEvent, Key};
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn unique_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("gakode-tui-test-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn terminal_leader_falls_back_to_c_spc_without_a_config_file() {
+        let dir = unique_dir("no-config");
+        let paths = gakode_core::Paths {
+            config_file: dir.join("config.json"),
+            state_dir: dir.clone(),
+            runtime_dir: dir,
+        };
+        assert_eq!(
+            load_terminal_leader(&paths),
+            Key::from_str("C-SPC").unwrap()
+        );
+    }
+
+    #[test]
+    fn terminal_leader_is_read_from_the_config_file() {
+        let dir = unique_dir("with-config");
+        let config_path = dir.join("config.json");
+        let config = serde_json::json!({
+            "schemaVersion": 1,
+            "defaultAgent": "lead",
+            "defaultProfile": "p",
+            "agentsFile": "/tmp/AGENTS.md",
+            "agentsFileJailed": "/tmp/AGENTS.md",
+            "agentsFileUnjailed": "/tmp/AGENTS.md",
+            "agentsDirs": [],
+            "skillsDirs": [],
+            "commandsDirs": [],
+            "reviewStandardsFile": null,
+            "worker": null,
+            "jail": {"enable": false, "launcher": "/tmp/launcher"},
+            "providers": {"x": {"kind": "copilot"}},
+            "models": {},
+            "profiles": {"p": {"default": {"model": "x/m", "variant": null}}},
+            "approval": {"byDefault": "ask"},
+            "hooks": {},
+            "mcp": {},
+            "projects": {},
+            "notifications": {"approval": true, "question": true, "finished": true, "failed": true, "minTurnSeconds": 20},
+            "keys": {"terminalLeader": "C-x"},
+            "limits": {"maxParallelAgents": 1, "toolOutputBytes": 1000},
+        });
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let paths = gakode_core::Paths {
+            config_file: config_path,
+            state_dir: dir.clone(),
+            runtime_dir: dir,
+        };
+        assert_eq!(load_terminal_leader(&paths), Key::from_str("C-x").unwrap());
+    }
+
+    struct FakeTerminalIo(Arc<AtomicBool>);
+
+    impl TerminalIo for FakeTerminalIo {
+        fn enter(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn leave(&mut self) -> std::io::Result<()> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_shifted_uppercase_letter_matches_the_binding_parsed_from_its_bare_letter() {
+        let ev = crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('E'),
+            crossterm::event::KeyModifiers::SHIFT,
+        ));
+        let Some(InputEvent::Key { key }) = translate_event(ev) else {
+            panic!("expected a key event");
+        };
+        assert_eq!(key, Key::from_str("E").unwrap());
+    }
+
+    #[test]
+    fn terminal_state_is_restored_even_when_a_panic_unwinds_through_the_guard() {
+        let left = Arc::new(AtomicBool::new(false));
+        let flag = left.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TerminalGuard::engage(FakeTerminalIo(flag)).unwrap();
+            panic!("simulated panic while the guard is held");
+        }));
+        assert!(result.is_err());
+        assert!(
+            left.load(Ordering::SeqCst),
+            "the guard's Drop impl must run during unwind"
+        );
+    }
+}

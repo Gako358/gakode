@@ -5,7 +5,6 @@ spawnableBy:
   - lead
   - architect
   - designer
-model: github-copilot/gemini-4-neon
 disabledTools:
   - edit_file
   - write_file

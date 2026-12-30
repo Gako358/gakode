@@ -1,10 +1,9 @@
 # Global agent instructions
 
-These instructions apply to every ECA (Editor Code Assistant) session on this
-machine, regardless of the project. They are installed by the `emacs-flake`
-home-manager module into `~/.config/eca/AGENTS.md`, which ECA auto-loads as
-context for every chat. Per-project `AGENTS.md` files at the project root take
-precedence / stack on top of this.
+These instructions apply to every gakode session on this machine, regardless
+of the project. They are installed by the home-manager module as gakode's
+`agentsFile`, which gakode auto-loads as context for every chat. Per-project
+`AGENTS.md` files at the project root take precedence / stack on top of this.
 
 Keep this file short and high-signal — under ~300 lines is a good target.
 
@@ -27,7 +26,7 @@ Keep this file short and high-signal — under ~300 lines is a good target.
 
 ## Tone & workflow
 
-- For complex coding tasks, prefer the global `lead` ECA agent. It is configured
+- For complex coding tasks, prefer the global `lead` gakode agent. It is configured
   to orchestrate specialist subagents for planning, implementation,
   verification and review.
 - Be concise. Skip restating the obvious; lead with the change or answer.
@@ -87,9 +86,7 @@ Keep this file short and high-signal — under ~300 lines is a good target.
 
 - Before saying you're done, run the relevant `nix__*` build, test and
   lint checks and resolve anything you introduced; they are the
-  authoritative signal. Emacs runs no language servers, so
-  `gakode__editor_diagnostics` does not report compiler errors and an empty
-  result proves nothing.
+  authoritative signal.
 - Full initial verification covers the complete current change set and reports all findings together in one response. Full initial review covers the complete diff and reports all actionable findings together; review follows verification even when checks fail.
 - The lead combines verifier, reviewer, and security findings into bounded remediation batches. After each implementation invocation, verifier runs the applicable initial or subsequent checks, followed by reviewer and required security review; subsequent gates cover resolution and regressions. Continue outcome-driven cycles until the latest verifier passes and all required reviews are clear, or a genuine blocker or user decision stops progress.
 - Final `summary` follows PASSED verification and CLEAR required reviews.
@@ -183,7 +180,7 @@ Tailor examples and idioms to these by default:
   - `root` is the repository or worktree flake directory. Calls on the
     same root queue in order, and heavy calls (`flake_check`, `build`,
     `develop`, `run` and every language tool above) also share a small
-    machine-wide job limit across all ECA sessions. Queued calls block
+    machine-wide job limit across all gakode sessions. Queued calls block
     until their turn, so do not cancel or retry them. On
     `unauthorized_root`, stop and tell me which root to authorize.
   - The `nix__*` tools allow import-from-derivation, so they may evaluate

@@ -1,8 +1,6 @@
 ---
 mode: primary
 description: List every open pull request that requests your review, scored by priority, with a short breakdown and an approve-or-not call for each
-model: github-copilot/gpt-6.3-astra
-variant: high
 disabledTools:
   - edit_file
   - write_file

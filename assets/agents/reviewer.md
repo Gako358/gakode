@@ -5,7 +5,6 @@ spawnableBy:
   - lead
   - architect
   - prreview
-model: github-copilot/gpt-6.3-astra
 disabledTools:
   - edit_file
   - write_file

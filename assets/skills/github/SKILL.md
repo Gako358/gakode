@@ -30,12 +30,9 @@ Prefer the `gh__*` MCP tools when they are available. They are restricted to con
 
 Split changes of roughly 2,500 changed lines or more into a stack of pull requests, each about 400 to 800 lines and reviewable on its own. Each layer's branch is based on the layer below and its pull request targets that branch; the bottom one targets the trunk. Title every layer with the conventional format and open its body with `Part n of N`, then its purpose and what reviewers should focus on. Before committing, read the repository's pull request template, contribution and commit message rules, and `gh__branch_rules` for the trunk and each layer branch; fill every template section and match every required title or commit message pattern. When `gh__pr_template` returns a template, every body is that template with each heading kept verbatim and each section filled; `gh__pr_create` rejects a body missing a heading with `template_mismatch`. Write in the language the user chose, keeping conventional prefixes, template headings, and code identifiers unchanged. Never force-push, merge, or retarget a stack unless the user asks.
 
-## Pull request checks
-
-
 ## Comments on the user's behalf
 
-Write every pull request review, review comment, reply, issue, and issue comment as the user would by hand, in the first person. Never add an on-behalf note, a `[!NOTE]` banner, or a mention of ECA, agents, models, Claude, AI, or automation. This applies to everything you post, including reviews posted by the `prreview` agent.
+Write every pull request review, review comment, reply, issue, and issue comment as the user would by hand, in the first person. Never add an on-behalf note, a `[!NOTE]` banner, or a mention of gakode, agents, models, Claude, AI, or automation. This applies to everything you post, including reviews posted by the `prreview` agent.
 
 Lead with the conclusion, cite the code, check, or reproduction, and separate verified facts from judgment. Before posting, check the whole text for secrets and private details. After posting, confirm GitHub returned the URL.
 

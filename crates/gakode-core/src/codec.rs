@@ -1,0 +1,66 @@
+use std::io;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum FrameError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("frame of {0} bytes exceeds the {MAX_FRAME} byte maximum")]
+    TooLarge(usize),
+    #[error("invalid frame json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("frame truncated")]
+    Truncated,
+}
+
+/// Reads one length-prefixed JSON frame. A clean EOF before any byte of the next frame
+/// is `Ok(None)`; an EOF partway through a frame is `Truncated`. Not cancel-safe: run it
+/// in its own task, never inside `select!`.
+pub async fn read_frame<T, R>(r: &mut R) -> Result<Option<T>, FrameError>
+where
+    T: DeserializeOwned,
+    R: AsyncRead + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(FrameError::Io(e)),
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLarge(len));
+    }
+
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await.map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => FrameError::Truncated,
+        _ => FrameError::Io(e),
+    })?;
+
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+pub async fn write_frame<T, W>(w: &mut W, v: &T) -> Result<(), FrameError>
+where
+    T: Serialize,
+    W: AsyncWrite + Unpin,
+{
+    let body = serde_json::to_vec(v)?;
+    if body.len() > MAX_FRAME {
+        return Err(FrameError::TooLarge(body.len()));
+    }
+
+    let len = body.len() as u32;
+    w.write_all(&len.to_be_bytes()).await?;
+    w.write_all(&body).await?;
+    w.flush().await?;
+    Ok(())
+}

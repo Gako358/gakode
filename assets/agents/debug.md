@@ -1,8 +1,6 @@
 ---
 mode: primary
 description: Reproduce, diagnose, fix, and verify software defects
-model: github-copilot/gpt-6.3-astra
-variant: high
 disabledTools:
   - git
 ---

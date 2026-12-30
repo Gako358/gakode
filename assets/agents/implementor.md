@@ -2,7 +2,6 @@
 mode: subagent
 description: Implement one assigned task using the language and domain skills named by the lead
 spawnableBy: lead
-model: github-copilot/gpt-5.3-codex
 disabledTools:
   - git
 ---

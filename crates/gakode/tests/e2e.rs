@@ -1,0 +1,810 @@
+//! End-to-end tests for the gakode program and its wiring (IF-18). They use a temporary XDG
+//! environment, a local fake HTTP model server, and an unjailed worker beside
+//! `env!("CARGO_BIN_EXE_gakode")`; they never touch the real daemon, systemd unit, state or
+//! accounts. Run `cargo build` on the workspace first so the worker binary exists.
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gakode_contracts::{
+    ChatPush, ChatState, ClientRequest, ClientResponse, Part, TermKind, TermOpen, ToolContent,
+    ToolStatus,
+};
+
+#[tokio::test]
+async fn ac01_gakode_starts_the_daemon_itself_and_status_reports_it() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let env = support::Env::new(addr).await;
+
+    let status_before = env.run_cli(&["status"]).await;
+    assert!(
+        String::from_utf8_lossy(&status_before.stdout).contains("not running"),
+        "status before any daemon exists: {status_before:?}"
+    );
+
+    // `gakode` with no subcommand (the attach path) must start the daemon itself through
+    // start.rs's detached-spawn path: there is no systemd user unit in this sandbox, so it
+    // falls back to `spawn_detached`. The daemon it starts outlives this child process.
+    let mut attach = env.spawn_cli_attach();
+    support::wait_for_socket(&env.paths.socket(), Duration::from_secs(15)).await;
+    let _ = attach.kill();
+    let _ = attach.wait();
+
+    let mut client = env.connect().await;
+    let overview_ack = support::request(&client, ClientRequest::WatchOverview).await;
+    assert!(matches!(overview_ack, ClientResponse::Done));
+    let mut pushes = client.pushes();
+    let push = tokio::time::timeout(Duration::from_secs(5), pushes.recv())
+        .await
+        .expect("an overview push arrives")
+        .expect("pushes channel stays open");
+    match push {
+        gakode_contracts::Push::Overview { overview } => {
+            assert!(overview.projects.is_empty());
+            assert!(overview.chats.is_empty());
+        }
+        other => panic!("expected an Overview push, got {other:?}"),
+    }
+
+    let status_after = env.run_cli(&["status"]).await;
+    assert!(status_after.status.success());
+    let stdout = String::from_utf8_lossy(&status_after.stdout);
+    assert!(stdout.contains("running"), "status output: {stdout}");
+
+    let _ = support::request(&client, ClientRequest::Shutdown { force: true }).await;
+}
+
+#[tokio::test]
+async fn gakode_reports_a_broken_config_file_instead_of_a_generic_timeout() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let env = support::Env::new(addr).await;
+    std::fs::write(&env.paths.config_file, "{ not valid json")
+        .expect("overwrite config.json with something broken");
+
+    let started = std::time::Instant::now();
+    let output = env.run_cli(&[]).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "a daemon that fails to start on a broken config must be reported promptly, not only \
+         after the full connect timeout"
+    );
+    assert!(
+        !output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exited before starting"),
+        "stderr must explain that the daemon itself failed, not report a generic timeout: \
+         {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn ac03_terminal_and_a_running_turn_survive_a_client_disconnect() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    env.start_daemon().await;
+    let marker = env.root.join("term-marker");
+
+    let (term_id, chat) = {
+        let mut client = env.connect().await;
+        support::request(&client, ClientRequest::WatchOverview).await;
+        let mut pushes = client.pushes();
+        let project =
+            support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+        let chat = support::create_chat(&client, &project, "test").await;
+
+        let response = support::request(
+            &client,
+            ClientRequest::TermOpen {
+                open: TermOpen {
+                    project: None,
+                    cwd: env.project_root(),
+                    kind: TermKind::Command {
+                        argv: vec![
+                            "sh".into(),
+                            "-c".into(),
+                            format!("sleep 2 && touch {}", marker.display()),
+                        ],
+                    },
+                    title: None,
+                    cols: 80,
+                    rows: 24,
+                },
+            },
+        )
+        .await;
+        let term_id = match response {
+            ClientResponse::Term { id } => id,
+            other => panic!("expected a Term id, got {other:?}"),
+        };
+
+        // A model turn that is still running must also survive the disconnect below, not only
+        // the shell command in the terminal.
+        support::send_text(&client, &chat, "SLOW_TURN: this reply takes a while").await;
+        support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(5), |summary| {
+            !matches!(summary.state, ChatState::Idle)
+        })
+        .await;
+
+        (term_id, chat)
+        // `client` drops here: closing its connection, like a closed pane.
+    };
+
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(
+        marker.exists(),
+        "the shell command must keep running while no client is attached"
+    );
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+
+    let response = support::request(
+        &client,
+        ClientRequest::TermWatch {
+            term: term_id,
+            cols: 80,
+            rows: 24,
+        },
+    )
+    .await;
+    assert!(matches!(response, ClientResponse::Done));
+}
+
+#[tokio::test]
+async fn ac04_daemon_crash_recovers_and_resends_full_tool_history() {
+    let (addr, log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat_with_agent(&client, &project, Some("test-lead"), "test").await;
+
+    support::send_text(&client, &chat, "CRASH_TOOL_TEST: run a command then crash").await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Tool)
+    })
+    .await;
+
+    env.kill_daemon_hard();
+    env.start_daemon().await;
+
+    let mut client2 = env.connect().await;
+    support::request(&client2, ClientRequest::WatchOverview).await;
+    let mut pushes2 = client2.pushes();
+    support::wait_for_chat(&mut pushes2, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Interrupted)
+    })
+    .await;
+
+    support::send_text(&client2, &chat, "CRASH_TOOL_TEST: please continue").await;
+    support::wait_for_chat(&mut pushes2, &chat, Duration::from_secs(15), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+
+    let continuations: Vec<_> = log
+        .snapshot()
+        .into_iter()
+        .filter(|r| r.body.contains("CRASH_TOOL_TEST") && r.body.contains("\"tool_result\""))
+        .collect();
+    assert!(
+        !continuations.is_empty(),
+        "the resumed turn must resend the earlier tool call's history to the model"
+    );
+    assert!(
+        continuations.iter().any(|r| r.body.contains("crash_call")),
+        "the resent history must include a result for the call that was running at crash time"
+    );
+    let _ = project;
+}
+
+#[tokio::test]
+async fn ac05_lead_chat_reads_edits_runs_and_spawns_two_concurrent_subagents() {
+    let (addr, log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    std::fs::write(env.project_root().join("README.md"), "sentinel-read-xyz\n")
+        .expect("seed README.md");
+    std::fs::write(env.project_root().join("NOTES.md"), "sentinel-cafe\n").expect("seed NOTES.md");
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat_with_agent(&client, &project, Some("test-lead"), "test").await;
+
+    support::send_text(
+        &client,
+        &chat,
+        "read README.md, edit NOTES.md, run a command and start two sub-agents",
+    )
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(5), |summary| {
+        !matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(30), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+
+    // The real worker must have actually run read_file, edit_file and shell_command: each had
+    // an independently checkable effect.
+    let notes = std::fs::read_to_string(env.project_root().join("NOTES.md")).expect("NOTES.md");
+    assert_eq!(
+        notes, "updated\n",
+        "edit_file must really have run through the unjailed worker"
+    );
+    assert!(
+        env.project_root().join("shell-effect.marker").exists(),
+        "shell_command must really have run through the unjailed worker"
+    );
+    assert!(
+        log.any_contains("sentinel-read-xyz"),
+        "read_file's real file content must have reached the model as a tool result"
+    );
+
+    // Two sub-agents really ran as their own model turns, and genuinely overlapped rather than
+    // running one after another.
+    let subagent_requests = log.subagent_shaped();
+    assert_eq!(
+        subagent_requests.len(),
+        2,
+        "both sub-agents must have made exactly one model request each, got {}",
+        subagent_requests.len()
+    );
+    let (a, b) = (&subagent_requests[0], &subagent_requests[1]);
+    assert!(
+        a.started_at < b.finished_at && b.started_at < a.finished_at,
+        "the two sub-agent turns must run at the same time, not serialized"
+    );
+
+    // Both sub-agent reports must come back as tool results in the lead's own history.
+    let final_request = log
+        .snapshot()
+        .into_iter()
+        .rev()
+        .find(|r| r.body.contains("gakode__spawn_agent") && r.body.contains("\"tool_result\""))
+        .expect("a final lead request carrying both sub-agent results");
+    assert!(final_request.body.contains("spawn_agent_a"));
+    assert!(final_request.body.contains("spawn_agent_b"));
+}
+
+#[tokio::test]
+async fn ac08_private_profile_denies_a_disallowed_model_and_sends_no_request() {
+    let (addr, log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat(&client, &project, "private").await;
+
+    support::send_text(&client, &chat, "DENY_MODEL_TEST: try the copilot model").await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(5), |summary| {
+        !matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(15), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+
+    assert!(
+        log.subagent_shaped().is_empty(),
+        "a denied spawn_agent must never send a request shaped like the sub-agent's own turn"
+    );
+
+    let watch_ack =
+        support::request(&client, ClientRequest::ChatWatch { chat: chat.clone() }).await;
+    assert!(matches!(watch_ack, ClientResponse::Done));
+    let snapshot = loop {
+        match tokio::time::timeout(Duration::from_secs(5), pushes.recv())
+            .await
+            .expect("chat snapshot arrives")
+            .expect("pushes channel stays open")
+        {
+            gakode_contracts::Push::Chat {
+                chat: pushed_chat,
+                item: ChatPush::Reset { snapshot },
+            } if pushed_chat == chat => break snapshot,
+            _ => continue,
+        }
+    };
+
+    let denied = snapshot.records.iter().any(|record| match &record.body {
+        gakode_contracts::LogBody::Message { message, .. } => {
+            message.parts.iter().any(|part| match part {
+                Part::ToolOutput { result, .. } => {
+                    result.status == ToolStatus::Denied
+                        && result.content.iter().any(|content| match content {
+                            ToolContent::Text { text } => text.contains("test/test-model"),
+                            _ => false,
+                        })
+                }
+                _ => false,
+            })
+        }
+        _ => false,
+    });
+    assert!(
+        denied,
+        "spawn_agent with a github-copilot model under profile `private` must be denied and \
+         list the allowed models"
+    );
+    let _ = project;
+}
+
+#[tokio::test]
+async fn ac11_cancel_stops_a_unique_command_within_3s_and_the_next_message_still_works() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat_with_agent(&client, &project, Some("test-lead"), "test").await;
+
+    let dur = support::unique_sleep_seconds();
+    support::send_text(
+        &client,
+        &chat,
+        &format!("CANCEL_TEST dur={dur}: run a long command"),
+    )
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Tool)
+    })
+    .await;
+
+    let cancelled_at = std::time::Instant::now();
+    support::request(&client, ClientRequest::ChatCancel { chat: chat.clone() }).await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(3), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(3),
+        "cancellation must land within 3 seconds"
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if let Ok(leftover) = std::process::Command::new("pgrep")
+        .args(["-f", &format!("sleep {dur}")])
+        .output()
+    {
+        assert!(
+            !leftover.status.success(),
+            "the cancelled shell command (unique duration {dur}) must not still be running"
+        );
+    }
+
+    support::send_text(&client, &chat, "CANCEL_TEST_FOLLOWUP: are you still there").await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(5), |summary| {
+        !matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    let _ = project;
+}
+
+#[tokio::test]
+async fn ac11_cancel_reaches_a_running_subagent_within_3s() {
+    let (addr, log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat(&client, &project, "test").await;
+
+    support::send_text(
+        &client,
+        &chat,
+        "CANCEL_SUBAGENT_TEST: spawn a sub-agent then cancel",
+    )
+    .await;
+
+    let mut subagent_id = None;
+    support::wait_for_overview(&mut pushes, Duration::from_secs(10), |overview| {
+        subagent_id = overview
+            .chats
+            .iter()
+            .find(|c| c.parent.as_ref() == Some(&chat))
+            .map(|c| c.id.clone());
+        subagent_id.is_some()
+    })
+    .await;
+    let subagent_id = subagent_id.expect("the sub-agent's chat id must appear in the overview");
+
+    let cancelled_at = std::time::Instant::now();
+    support::request(&client, ClientRequest::ChatCancel { chat: chat.clone() }).await;
+    support::wait_for_chat(
+        &mut pushes,
+        &subagent_id,
+        Duration::from_secs(3),
+        |summary| {
+            !matches!(
+                summary.state,
+                ChatState::Starting
+                    | ChatState::Thinking
+                    | ChatState::Responding
+                    | ChatState::Tool
+                    | ChatState::WaitingAgents
+            )
+        },
+    )
+    .await;
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(3),
+        "cancelling the lead chat must reach the running sub-agent within 3 seconds"
+    );
+    assert!(
+        log.subagent_shaped().len() <= 1,
+        "the cancelled sub-agent must not have been given a second turn"
+    );
+    let _ = project;
+}
+
+#[test]
+fn registry_rejects_a_duplicate_key_binding() {
+    let result = std::panic::catch_unwind(|| {
+        let mut registry = gakode_tui::Registry::new();
+        registry.bind(gakode_tui::Binding {
+            keys: "SPC z z",
+            label: "first",
+            command: "test.first",
+        });
+        registry.bind(gakode_tui::Binding {
+            keys: "SPC z z",
+            label: "second",
+            command: "test.second",
+        });
+    });
+    assert!(
+        result.is_err(),
+        "binding the same key chord twice must panic, as the Keys table's owner column assumes"
+    );
+}
+
+#[tokio::test]
+async fn client_reexecutes_the_daemons_exe_once_on_a_protocol_mismatch() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let env = support::Env::new(addr).await;
+    let socket_path = env.paths.socket();
+    let marker = env.root.join("reexec-marker");
+    let script = env.root.join("reexec-target.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"reexeced:$GAKODE_REEXEC\" > {}\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind fake daemon socket");
+    let script_for_server: PathBuf = script.clone();
+    tokio::spawn(async move {
+        let (mut stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(_) => return,
+        };
+        let _hello: Option<gakode_contracts::ClientFrame> =
+            gakode_core::read_frame(&mut stream).await.unwrap_or(None);
+        let mismatch = gakode_contracts::ServerFrame::Mismatch {
+            protocol: gakode_contracts::PROTOCOL,
+            build: "fake".into(),
+            exe: script_for_server,
+        };
+        let _ = gakode_core::write_frame(&mut stream, &mismatch).await;
+    });
+
+    let output = env.run_cli(&["status"]).await;
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let content = std::fs::read_to_string(&marker).expect("the re-exec target must have run");
+    assert_eq!(content.trim(), "reexeced:1");
+}
+
+/// Drives the real `gakode` binary through a pseudo terminal (`gakode_term::TermService`,
+/// already a dependency of this crate) and reads back the frames it renders, instead of only
+/// talking to the daemon's own wire protocol as the other tests above do: the only way to
+/// prove a user can actually work with the program. Round 5 fixed the two bugs the first
+/// version of this test found (`gakode-tui` never sent `WatchOverview`; its leader/registry
+/// treated "SPC" as an absolute key instead of relative to the leader), so every key below is
+/// the documented one ("SPC p r", not a bare "p r").
+///
+/// Split in two: this one covers the overview, opening a project through the real
+/// confirmation, starting a chat and a full message/approval round trip. The rest (the
+/// overview showing the chat's state, finding a file, a terminal pane, detach and reattach) is
+/// in `screen_terminal_navigation_detach_and_reattach` below.
+#[tokio::test]
+async fn screen_chat_message_and_approval() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new_for_screen_test(addr).await;
+    env.start_daemon().await;
+    let project_root = env.project_root();
+
+    let service = gakode_term::TermService::new();
+    let term = support::open_screen(&service, &env, 100, 30).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(15), |s| {
+        s.contains("Overview")
+    })
+    .await;
+
+    support::open_project_unjailed(&service, &term, &project_root).await;
+
+    // Start a chat with the documented keys ("SPC e n": new chat).
+    support::send_keys(&service, &term, &["SPC", "e", "n"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("test-lead")
+    })
+    .await;
+
+    // A typed message gives the fake model's answer on the screen (enter the vim prompt with
+    // "i", type, leave insert mode, then "RET" in Normal sends, per the Keys table).
+    support::send_keys(&service, &term, &["i"]).await;
+    support::type_chars(&service, &term, "SCREEN_TEXT_TEST: say hello").await;
+    support::send_keys(&service, &term, &["ESC", "RET"]).await;
+    // The reply's text streams in before the turn settles back to idle; wait for both; typing
+    // the next message while still "thinking" is unreliable.
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        s.contains("Hello from the fake model!") && s.contains("idle")
+    })
+    .await;
+
+    // An approval appears, and "SPC e y" runs the command.
+    support::send_keys(&service, &term, &["i"]).await;
+    support::type_chars(&service, &term, "SCREEN_TOOL_TEST: run a command").await;
+    support::send_keys(&service, &term, &["ESC", "RET"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        s.contains("approval: gakode__shell_command")
+    })
+    .await;
+    support::send_keys(&service, &term, &["SPC", "e", "y"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        s.contains("done with the command")
+    })
+    .await;
+    assert!(
+        project_root.join("screen-test.marker").exists(),
+        "the approved shell_command must really have run through the real worker"
+    );
+
+    gakode_contracts::Terminals::close(&*service, &term)
+        .await
+        .expect("close the pty");
+}
+
+/// The rest of the scenario from `screen_chat_message_and_approval`: going back to the
+/// overview (which shows the chat's own state there), finding a file, a real terminal pane
+/// (`echo` output visible, `stty size` matching the pane, also after a window split), a clean
+/// detach, and reattaching to find the same chat and terminal still there.
+#[tokio::test]
+async fn screen_terminal_navigation_detach_and_reattach() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new_for_screen_test(addr).await;
+    env.start_daemon().await;
+    let project_root = env.project_root();
+    std::fs::write(project_root.join("findme-marker.txt"), "x\n").expect("seed a findable file");
+
+    let service = gakode_term::TermService::new();
+    let term = support::open_screen(&service, &env, 100, 30).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(15), |s| {
+        s.contains("Overview")
+    })
+    .await;
+
+    support::open_project_unjailed(&service, &term, &project_root).await;
+    support::send_keys(&service, &term, &["SPC", "e", "n"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("test-lead")
+    })
+    .await;
+
+    // "SPC o" goes back to the overview, which shows the chat's own state (a fresh chat is
+    // "idle" until it gets its first message).
+    support::send_keys(&service, &term, &["SPC", "o"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("Overview") && s.contains("idle")
+    })
+    .await;
+
+    // "SPC p p" (switch project) and Enter (the only project listed) gets back to it.
+    support::send_keys(&service, &term, &["SPC", "p", "p"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("Switch project")
+    })
+    .await;
+    support::send_keys(&service, &term, &["RET"]).await;
+    // "ready" alone is ambiguous here: the overview's own project row also renders that word
+    // (e.g. "project [ready] unjailed"), so it can already be on screen behind the picker
+    // before the switch actually lands on the project's own pane. The project's root path
+    // only appears in `ProjectView`'s own header.
+    let project_root_text = project_root.display().to_string();
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains(&project_root_text) && s.contains("ready")
+    })
+    .await;
+
+    // "SPC SPC" (or "SPC f f") finds a file: type part of the seeded file's name and see it
+    // listed. The float itself draws no title or border (only a pane's own border carries a
+    // view's title), so the first visible sign it opened is the unfiltered file list once its
+    // `rg --files` call returns (the project's own seeded `flake.nix`, before any filtering).
+    support::send_keys(&service, &term, &["SPC", "SPC"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("flake.nix")
+    })
+    .await;
+    support::type_chars(&service, &term, "findme").await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("findme-marker.txt") && !s.contains("flake.nix")
+    })
+    .await;
+    support::send_keys(&service, &term, &["ESC"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("ready")
+    })
+    .await;
+
+    // "SPC t n" opens a real shell in this (full-width) pane: its output is visible, and its
+    // pty really gets resized to the pane's own area.
+    support::send_keys(&service, &term, &["SPC", "t", "n"]).await;
+    support::type_line(&service, &term, "echo SCREEN_TERM_MARKER_1").await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        s.contains("SCREEN_TERM_MARKER_1")
+    })
+    .await;
+    support::type_line(&service, &term, "stty size").await;
+    let full_width = support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        support::find_stty_size(s).is_some()
+    })
+    .await;
+    let (full_rows, full_cols) = support::find_stty_size(&full_width).expect("an stty size line");
+    assert!(
+        (full_rows, full_cols) != (24, 80),
+        "the shell's pty must really have been resized, not left at term.new's 80x24 default \
+         (got {full_rows}x{full_cols})"
+    );
+    assert!(
+        full_rows > 0 && full_rows <= 30 && full_cols > 0 && full_cols <= 100,
+        "the reported size ({full_rows}x{full_cols}) must be within the outer pty's own 30x100"
+    );
+
+    // Back to the project (through the overview, the terminal pane's own leader is
+    // `terminalLeader`, not a bare "SPC"), split the window, and open a second terminal in the
+    // now-narrower pane: its own `stty size` must track that smaller area, not the one above.
+    support::send_keys(&service, &term, &["C-SPC", "o"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("Overview")
+    })
+    .await;
+    support::send_keys(&service, &term, &["SPC", "p", "p"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("Switch project")
+    })
+    .await;
+    support::send_keys(&service, &term, &["RET"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains(&project_root_text) && s.contains("ready")
+    })
+    .await;
+    support::send_keys(&service, &term, &["C-w", "v"]).await;
+    support::send_keys(&service, &term, &["SPC", "t", "n"]).await;
+    support::type_line(&service, &term, "echo SCREEN_TERM_MARKER_2").await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        s.contains("SCREEN_TERM_MARKER_2")
+    })
+    .await;
+    support::type_line(&service, &term, "stty size").await;
+    let split_width = support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        support::find_stty_size(s).is_some()
+    })
+    .await;
+    let (split_rows, split_cols) =
+        support::find_stty_size(&split_width).expect("an stty size line");
+    assert!(
+        split_cols < full_cols,
+        "a vertically split pane must be narrower than the full-width one (got {split_cols} \
+         vs {full_cols})"
+    );
+    assert!(
+        (split_rows, split_cols) != (24, 80) && split_rows > 0 && split_cols > 0,
+        "the split pane's pty must also really have been resized (got {split_rows}x{split_cols})"
+    );
+
+    // Back to a Normal-capture pane, then "SPC q" detaches and leaves the outer terminal
+    // clean: the client process exits with status 0.
+    let mut effects = gakode_contracts::Terminals::side_effects(&*service);
+    support::send_keys(&service, &term, &["C-SPC", "o"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("Overview")
+    })
+    .await;
+    support::send_keys(&service, &term, &["SPC", "q"]).await;
+    let exit_code = loop {
+        match tokio::time::timeout(Duration::from_secs(10), effects.recv())
+            .await
+            .expect("an exit effect arrives")
+            .expect("the effects channel stays open")
+        {
+            gakode_contracts::TermEffect::Exited { term: exited, code } if exited == term => {
+                break code;
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(exit_code, Some(0), "detaching must exit the client cleanly");
+    let after_detach =
+        support::wait_for_screen(&service, &term, Duration::from_secs(5), |_| true).await;
+    assert!(
+        !after_detach.contains("Overview"),
+        "a clean detach must leave the alternate screen, not strand the TUI's own content:\n{after_detach}"
+    );
+    gakode_contracts::Terminals::close(&*service, &term)
+        .await
+        .expect("close the detached pty");
+
+    // Attaching again shows the same chat and terminal: a fresh client finds both still
+    // listed on the project's own pane.
+    let term2 = support::open_screen(&service, &env, 100, 30).await;
+    support::wait_for_screen(&service, &term2, Duration::from_secs(15), |s| {
+        s.contains("Overview")
+    })
+    .await;
+    support::send_keys(&service, &term2, &["SPC", "p", "p"]).await;
+    support::wait_for_screen(&service, &term2, Duration::from_secs(5), |s| {
+        s.contains("Switch project")
+    })
+    .await;
+    support::send_keys(&service, &term2, &["RET"]).await;
+    let reattached = support::wait_for_screen(&service, &term2, Duration::from_secs(10), |s| {
+        s.contains("ready") && s.contains("terminal")
+    })
+    .await;
+    assert!(
+        reattached.contains("New chat") || reattached.contains("idle"),
+        "the chat opened before detaching must still be listed:\n{reattached}"
+    );
+    assert!(
+        reattached.matches("terminal").count() >= 2,
+        "both terminals opened before detaching must still be listed:\n{reattached}"
+    );
+
+    gakode_contracts::Terminals::close(&*service, &term2)
+        .await
+        .expect("close the final pty");
+}

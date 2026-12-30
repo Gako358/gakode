@@ -4,7 +4,6 @@ description: Review changes for security, secret handling, unsafe commands, auth
 spawnableBy:
   - lead
   - prreview
-model: github-copilot/claude-sonnet-5
 disabledTools:
   - edit_file
   - write_file
