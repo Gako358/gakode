@@ -5,9 +5,15 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tokio::sync::{oneshot, watch};
 
+pub(crate) enum Resolution {
+    Explicit(Decision),
+    Remembered,
+    AutoEdit,
+}
+
 struct PendingEntry {
     root: PathBuf,
-    tx: oneshot::Sender<Decision>,
+    tx: oneshot::Sender<Resolution>,
 }
 
 pub(crate) struct AttentionState {
@@ -36,7 +42,7 @@ impl AttentionState {
         self.pending.lock().unwrap().get(id).map(|e| e.root.clone())
     }
 
-    pub fn push(&self, item: AttentionItem, root: PathBuf) -> oneshot::Receiver<Decision> {
+    pub fn push(&self, item: AttentionItem, root: PathBuf) -> oneshot::Receiver<Resolution> {
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
@@ -49,7 +55,7 @@ impl AttentionState {
     /// Atomically claims the pending slot for `id`, if still unresolved, and removes it from the
     /// published list. Only one caller ever receives `Some` for a given id: this is what makes the
     /// first decision win and later ones observe `AlreadyResolved`.
-    pub fn take(&self, id: &AttentionId) -> Option<(oneshot::Sender<Decision>, AttentionItem)> {
+    pub fn take(&self, id: &AttentionId) -> Option<(oneshot::Sender<Resolution>, AttentionItem)> {
         let entry = self.pending.lock().unwrap().remove(id)?;
         let mut taken = None;
         self.sender.send_modify(|v| {

@@ -83,6 +83,85 @@ async fn remembering_a_shell_command_covers_only_the_exact_command() {
     let _ = handle3.await;
 }
 
+async fn pending_edit_confinement(count: usize, decision: Option<Decision>) -> Vec<bool> {
+    let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+    let settings = settings(json!({"approval": {"byDefault": "ask"}}), agents);
+    let projects = asking_projects();
+    let gateway = Gateway::new(projects.clone());
+    let chats = FakeChats::new();
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let root_chat = ChatId::new();
+    let mut pending = gateway.watch();
+    let mut handles = Vec::new();
+    for i in 0..count {
+        let mut ctx = ctx(&settings, "lead");
+        ctx.root_chat = root_chat.clone();
+        let call = ToolCall {
+            id: CallId::new(),
+            provider_id: "p".into(),
+            name: "gakode__edit_file".into(),
+            args: json!({"path": ctx.root.join(format!("src/file{i}.rs"))}),
+        };
+        let gw = gateway.clone();
+        handles.push(tokio::spawn(async move {
+            gw.call(&ctx, call, CancellationToken::new()).await
+        }));
+    }
+    let timeout = Duration::from_secs(2);
+    let id = tokio::time::timeout(timeout, pending.wait_for(|v| v.len() == count))
+        .await
+        .expect("edits did not reach approval")
+        .unwrap()[0]
+        .id
+        .clone();
+    chats.set_auto_edit(true);
+    if let Some(decision) = decision {
+        gateway.decide(&id, decision).await;
+    } else {
+        gateway.reevaluate(&root_chat);
+        // No yield on the current-thread runtime until the flag is off again.
+        chats.set_auto_edit(false);
+    }
+    for handle in handles {
+        let result = tokio::time::timeout(timeout, handle)
+            .await
+            .expect("edit still pending")
+            .unwrap();
+        assert!(matches!(result.status, ToolStatus::Ok));
+    }
+    assert!(pending.borrow().is_empty());
+    projects
+        .requests()
+        .into_iter()
+        .filter_map(|req| match req {
+            WorkerRequest::Tool { confine, .. } => Some(confine),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn pending_edit_stays_confined_when_auto_edit_turns_off_before_wakeup() {
+    assert_eq!(pending_edit_confinement(1, None).await, [true]);
+}
+
+#[tokio::test]
+async fn pending_edit_explicit_allow_is_unconfined_with_auto_edit_on() {
+    assert_eq!(
+        pending_edit_confinement(1, Some(Decision::Allow)).await,
+        [false]
+    );
+}
+
+#[tokio::test]
+async fn pending_edit_remembered_allow_takes_precedence_over_auto_edit() {
+    assert_eq!(
+        pending_edit_confinement(2, Some(Decision::AllowAndRemember)).await,
+        [false, false]
+    );
+}
+
 #[tokio::test]
 async fn reevaluate_approves_pending_edits_but_not_one_in_git() {
     let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];

@@ -1349,10 +1349,31 @@ async fn subagent_capacity_is_released_when_waiter_drops_after_child_completion(
         )
         .await
     });
-    started_rx.await.expect("first child started");
-    waiter.abort();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        started_rx.await.expect("first child started");
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
 
-    release_tx.send(()).unwrap();
+        let mut updates = svc.watch();
+        let child_id = updates
+            .borrow()
+            .iter()
+            .find(|s| s.parent.as_ref() == Some(&root))
+            .expect("first child visible")
+            .id
+            .clone();
+        release_tx.send(()).unwrap();
+        updates.changed().await.unwrap();
+        updates
+            .wait_for(|list| {
+                list.iter()
+                    .any(|s| s.id == child_id && matches!(s.state, ChatState::Idle))
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("first child should finish after its waiter is dropped");
 
     let second = tokio::time::timeout(
         Duration::from_secs(3),

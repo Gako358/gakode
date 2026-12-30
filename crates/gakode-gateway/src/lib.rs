@@ -5,7 +5,7 @@ mod own_tools;
 mod remember;
 
 use async_trait::async_trait;
-use attention::AttentionState;
+use attention::{AttentionState, Resolution};
 use decision::Decided;
 use gakode_contracts::{
     AgentDef, Attention, AttentionBody, AttentionItem, ChatKind, Chats, DecideOutcome, Decision,
@@ -30,7 +30,7 @@ pub struct Gateway {
 }
 
 enum ApprovalOutcome {
-    Allow,
+    Allow { confine: bool },
     AllowAndRemember,
     Deny(Option<String>),
     Cancelled,
@@ -222,10 +222,13 @@ impl Gateway {
         let rx = self.attention.push(item, ctx.root.clone());
         tokio::select! {
             res = rx => match res {
-                Ok(Decision::Allow) => ApprovalOutcome::Allow,
-                Ok(Decision::AllowAndRemember) => ApprovalOutcome::AllowAndRemember,
-                Ok(Decision::Deny { reason }) => ApprovalOutcome::Deny(reason),
-                Ok(Decision::Answer { .. }) | Err(_) => ApprovalOutcome::Cancelled,
+                Ok(Resolution::AutoEdit) => ApprovalOutcome::Allow { confine: true },
+                Ok(Resolution::Remembered | Resolution::Explicit(Decision::Allow)) => {
+                    ApprovalOutcome::Allow { confine: false }
+                }
+                Ok(Resolution::Explicit(Decision::AllowAndRemember)) => ApprovalOutcome::AllowAndRemember,
+                Ok(Resolution::Explicit(Decision::Deny { reason })) => ApprovalOutcome::Deny(reason),
+                Ok(Resolution::Explicit(Decision::Answer { .. })) | Err(_) => ApprovalOutcome::Cancelled,
             },
             _ = cancel.cancelled() => {
                 self.resolve_cancelled(&id);
@@ -288,8 +291,8 @@ impl Gateway {
         let rx = self.attention.push(item, ctx.root.clone());
         tokio::select! {
             res = rx => match res {
-                Ok(Decision::Answer { text }) => ToolResult::text(text),
-                Ok(Decision::Deny { reason }) => own_tools::denied(reason),
+                Ok(Resolution::Explicit(Decision::Answer { text })) => ToolResult::text(text),
+                Ok(Resolution::Explicit(Decision::Deny { reason })) => own_tools::denied(reason),
                 _ => own_tools::cancelled(),
             },
             _ = cancel.cancelled() => {
@@ -424,7 +427,7 @@ impl ToolGateway for Gateway {
                     .ask_approval(ctx, &call, reason, preview, &cancel)
                     .await
                 {
-                    ApprovalOutcome::Allow => self.auto_edit_confine(ctx, &call),
+                    ApprovalOutcome::Allow { confine } => confine,
                     ApprovalOutcome::AllowAndRemember => {
                         self.remembered
                             .remember(&ctx.root_chat, &call.name, &call.args);
@@ -481,7 +484,7 @@ impl Attention for Gateway {
                 if let Some(chats) = self.chats() {
                     chats.attention_resolved(&item.chat, id.clone(), tool, clone_decision(&d));
                 }
-                let _ = tx.send(d);
+                let _ = tx.send(Resolution::Explicit(d));
                 DecideOutcome::Applied
             }
             None => DecideOutcome::AlreadyResolved,
@@ -491,7 +494,7 @@ impl Attention for Gateway {
     fn reevaluate(&self, root_chat: &ChatId) {
         let Some(chats) = self.chats() else { return };
         let auto_edit = chats.auto_edit(root_chat);
-        let matching: Vec<AttentionId> = self
+        let matching: Vec<_> = self
             .attention
             .snapshot()
             .into_iter()
@@ -500,21 +503,22 @@ impl Attention for Gateway {
                 let AttentionBody::Approval { tool, args, .. } = &item.body else {
                     return None;
                 };
+                if self.remembered.contains(root_chat, tool, args) {
+                    return Some((item.id, Resolution::Remembered));
+                }
                 let root = self.attention.root_of(&item.id)?;
-                let remembered = self.remembered.contains(root_chat, tool, args);
-                let auto =
-                    auto_edit && decision::is_edit_tool(tool) && gakode_policy::inside(&root, args);
-                (remembered || auto).then_some(item.id.clone())
+                (auto_edit && decision::is_edit_tool(tool) && gakode_policy::inside(&root, args))
+                    .then_some((item.id, Resolution::AutoEdit))
             })
             .collect();
-        for id in matching {
+        for (id, resolution) in matching {
             if let Some((tx, item)) = self.attention.take(&id) {
                 let tool = match &item.body {
                     AttentionBody::Approval { tool, .. } => Some(tool.clone()),
                     AttentionBody::Question { .. } => None,
                 };
                 chats.attention_resolved(&item.chat, id, tool, Decision::Allow);
-                let _ = tx.send(Decision::Allow);
+                let _ = tx.send(resolution);
             }
         }
     }
