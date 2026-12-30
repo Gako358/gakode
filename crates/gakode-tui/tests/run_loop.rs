@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gakode_contracts::{
@@ -41,6 +43,130 @@ impl View for InertFixture {
     fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
     fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
     fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderingReply {
+    Done,
+    SecondError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderingEvent {
+    FrameDrawn(usize),
+    ReplyObserved {
+        kind: OrderingReply,
+        total_replies: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerCommand {
+    ReleaseSecond,
+    ReleaseFirst,
+    Close,
+}
+
+#[derive(Default)]
+struct OrderingState {
+    requested_tags: Vec<u64>,
+    response_tags: Vec<u64>,
+    response_kinds: Vec<OrderingReply>,
+    frames: usize,
+    event_tx: Option<tokio::sync::mpsc::UnboundedSender<OrderingEvent>>,
+}
+
+struct OrderingFixture {
+    state: Arc<Mutex<OrderingState>>,
+}
+
+static ORDERING_STATE: OnceLock<Arc<Mutex<OrderingState>>> = OnceLock::new();
+
+fn make_ordering_fixture(_: &Value) -> Box<dyn View> {
+    Box::new(OrderingFixture {
+        state: ORDERING_STATE
+            .get()
+            .expect("ordering state initialized")
+            .clone(),
+    })
+}
+
+impl View for OrderingFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "ordering".to_string(),
+            arg: Value::Null,
+        }
+    }
+
+    fn title(&self) -> String {
+        "ordering".to_string()
+    }
+
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+
+    fn open(&mut self, _cx: &mut Cx) {}
+
+    fn close(&mut self, _cx: &mut Cx) {}
+
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        let InputEvent::Key { key } = ev else {
+            return Handled::No;
+        };
+        if key.code != gakode_core::KeyCode::Char('s') {
+            return Handled::No;
+        }
+
+        let mut state = self.state.lock().expect("lock ordering state");
+        let text = format!("send-{}", state.requested_tags.len());
+        state
+            .requested_tags
+            .push(cx.request(ClientRequest::ChatSend {
+                chat: gakode_core::ChatId::from("c-order"),
+                input: vec![gakode_contracts::Part::Text { text }],
+            }));
+        Handled::Yes
+    }
+
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+
+    fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+
+    fn response(&mut self, tag: u64, result: &ClientResult, _cx: &mut Cx) {
+        let mut state = self.state.lock().expect("lock ordering state");
+        let kind = match result {
+            ClientResult::Ok {
+                value: ClientResponse::Done,
+            } => OrderingReply::Done,
+            ClientResult::Err {
+                error: gakode_contracts::ServiceError::Failed { message },
+            } if message == "second" => OrderingReply::SecondError,
+            _ => panic!("unexpected response: {result:?}"),
+        };
+        state.response_kinds.push(kind);
+        state.response_tags.push(tag);
+        if let Some(tx) = state.event_tx.as_ref() {
+            let _ = tx.send(OrderingEvent::ReplyObserved {
+                kind,
+                total_replies: state.response_tags.len(),
+            });
+        }
+    }
+
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let mut state = self.state.lock().unwrap();
+        state.frames += 1;
+        if let Some(tx) = state.event_tx.as_ref() {
+            let _ = tx.send(OrderingEvent::FrameDrawn(state.frames));
+        }
         None
     }
 }
@@ -165,6 +291,349 @@ async fn run_loop_sends_watch_overview_and_catalog_at_start() {
             assert!(saw_catalog, "run_loop must send ClientRequest::Catalog at start");
         }
     }
+}
+
+#[tokio::test]
+async fn run_loop_routes_out_of_order_chat_send_replies_once() {
+    let state = Arc::new(Mutex::new(OrderingState::default()));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<OrderingEvent>();
+    state.lock().expect("lock ordering state").event_tx = Some(event_tx);
+
+    let dir = unique_dir("enqueue-ordering");
+    let socket_path = dir.join("daemon.sock");
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path).expect("bind test socket");
+    let (server_cmd_tx, mut server_cmd_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ServerCommand>();
+    let (chat_ids_tx, chat_ids_rx) = tokio::sync::oneshot::channel::<Vec<u64>>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _addr) = listener.accept().await.expect("accept");
+        let (mut read_half, mut write_half) = stream.split();
+        let _hello: Option<ClientFrame> = read_frame(&mut read_half).await.expect("read hello");
+        let welcome = ServerFrame::Welcome {
+            protocol: PROTOCOL,
+            build: "test".to_string(),
+            exe: PathBuf::from("/bin/true"),
+            pid: 1,
+        };
+        write_frame(&mut write_half, &welcome)
+            .await
+            .expect("write welcome");
+
+        let mut saw_watch_overview = false;
+        let mut saw_catalog = false;
+        let mut saw_focus = false;
+        let mut chat_ids = Vec::new();
+        while !(saw_watch_overview && saw_catalog && saw_focus && chat_ids.len() == 2) {
+            let frame: Option<ClientFrame> =
+                read_frame(&mut read_half).await.expect("read request");
+            let Some(ClientFrame::Request { id, req }) = frame else {
+                panic!("client disconnected before startup and chat requests");
+            };
+            match req {
+                ClientRequest::WatchOverview => {
+                    assert!(!saw_watch_overview, "WatchOverview should be sent once");
+                    saw_watch_overview = true;
+                    write_frame(
+                        &mut write_half,
+                        &ServerFrame::Response {
+                            id,
+                            result: ClientResult::Ok {
+                                value: ClientResponse::Done,
+                            },
+                        },
+                    )
+                    .await
+                    .expect("respond to WatchOverview");
+                }
+                ClientRequest::Catalog => {
+                    assert!(!saw_catalog, "Catalog should be sent once");
+                    saw_catalog = true;
+                    write_frame(
+                        &mut write_half,
+                        &ServerFrame::Response {
+                            id,
+                            result: ClientResult::Ok {
+                                value: ClientResponse::Catalog {
+                                    catalog: Catalog::default(),
+                                },
+                            },
+                        },
+                    )
+                    .await
+                    .expect("respond to Catalog");
+                }
+                ClientRequest::Focus { .. } => {
+                    assert!(!saw_focus, "Focus should be sent once at startup");
+                    saw_focus = true;
+                    write_frame(
+                        &mut write_half,
+                        &ServerFrame::Response {
+                            id,
+                            result: ClientResult::Ok {
+                                value: ClientResponse::Done,
+                            },
+                        },
+                    )
+                    .await
+                    .expect("respond to Focus");
+                }
+                ClientRequest::ChatSend { chat, input } => {
+                    assert_eq!(chat.as_str(), "c-order");
+                    let [gakode_contracts::Part::Text { text }] = input.as_slice() else {
+                        panic!("expected one text part");
+                    };
+                    assert_eq!(text, &format!("send-{}", chat_ids.len()));
+                    chat_ids.push(id);
+                }
+                other => panic!("unexpected request while routing replies: {other:?}"),
+            }
+        }
+
+        assert_eq!(chat_ids.len(), 2, "expected exactly two ChatSend requests");
+        assert_ne!(chat_ids[0], chat_ids[1], "ChatSend tags must differ");
+        chat_ids_tx
+            .send(chat_ids.clone())
+            .expect("report observed ChatSend ids");
+
+        let Some(ServerCommand::ReleaseSecond) = server_cmd_rx.recv().await else {
+            panic!("missing command to release second ChatSend reply");
+        };
+        write_frame(
+            &mut write_half,
+            &ServerFrame::Response {
+                id: chat_ids[1],
+                result: ClientResult::Err {
+                    error: gakode_contracts::ServiceError::Failed {
+                        message: "second".into(),
+                    },
+                },
+            },
+        )
+        .await
+        .expect("respond to second ChatSend first");
+
+        let Some(ServerCommand::ReleaseFirst) = server_cmd_rx.recv().await else {
+            panic!("missing command to release first ChatSend reply");
+        };
+        write_frame(
+            &mut write_half,
+            &ServerFrame::Response {
+                id: chat_ids[0],
+                result: ClientResult::Ok {
+                    value: ClientResponse::Done,
+                },
+            },
+        )
+        .await
+        .expect("respond to first ChatSend second");
+
+        let Some(ServerCommand::Close) = server_cmd_rx.recv().await else {
+            panic!("missing command to close server after final draw");
+        };
+
+        tokio::io::AsyncWriteExt::shutdown(&mut write_half)
+            .await
+            .expect("shut down daemon write half");
+        let trailing: Option<ClientFrame> = read_frame(&mut read_half)
+            .await
+            .expect("read client EOF after daemon half-close");
+        assert!(
+            trailing.is_none(),
+            "expected client EOF, got trailing frame: {trailing:?}"
+        );
+
+        chat_ids
+    });
+
+    let paths = Paths {
+        config_file: dir.join("config.json"),
+        state_dir: dir.clone(),
+        runtime_dir: dir.clone(),
+    };
+
+    let chat_ids = tokio::time::timeout(Duration::from_secs(5), async {
+        let client = Client::connect(&paths)
+            .await
+            .expect("handshake should succeed");
+
+        assert!(
+            ORDERING_STATE.set(state.clone()).is_ok(),
+            "ordering state should only be set once"
+        );
+        let mut registry = Registry::new();
+        registry.view("ordering", make_ordering_fixture);
+        let app = gakode_tui::App::new(
+            registry,
+            ViewSpec {
+                kind: "ordering".to_string(),
+                arg: Value::Null,
+            },
+            40,
+            10,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("ordering view registered");
+
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(8);
+        let (_resize_tx, resize_rx) = tokio::sync::mpsc::channel(8);
+        let mut terminal =
+            ratatui::Terminal::new(TestBackend::new(40, 10)).expect("test backend");
+
+        let run_fut = run_loop(&mut terminal, client, app, input_rx, resize_rx);
+        tokio::pin!(run_fut);
+
+        let mut latest_frame = 0usize;
+        while latest_frame < 3 {
+            tokio::select! {
+                run = &mut run_fut => {
+                    panic!("run_loop exited before startup draws completed: {run:?}");
+                }
+                event = event_rx.recv() => {
+                    let Some(event) = event else {
+                        panic!("ordering event stream closed before startup draws");
+                    };
+                    if let OrderingEvent::FrameDrawn(frame) = event {
+                        latest_frame = frame;
+                    }
+                }
+            }
+        }
+
+        input_tx
+            .send(InputEvent::Key {
+                key: Key::from_str("s").unwrap(),
+            })
+            .await
+            .expect("queue first send key after startup draws");
+        input_tx
+            .send(InputEvent::Key {
+                key: Key::from_str("s").unwrap(),
+            })
+            .await
+            .expect("queue second send key after startup draws");
+
+        let chat_ids = tokio::select! {
+            run = &mut run_fut => {
+                panic!("run_loop exited before daemon observed both ChatSend requests: {run:?}");
+            }
+            ids = chat_ids_rx => {
+                ids.expect("server should report observed ChatSend ids")
+            }
+        };
+
+        server_cmd_tx
+            .send(ServerCommand::ReleaseSecond)
+            .expect("release second ChatSend reply first");
+
+        let mut second_reply_seen_at = None;
+        while second_reply_seen_at.is_none()
+            || latest_frame
+                <= second_reply_seen_at.expect("second-reply frame snapshot should exist")
+        {
+            tokio::select! {
+                run = &mut run_fut => {
+                    panic!("run_loop exited before second reply draw was observed: {run:?}");
+                }
+                event = event_rx.recv() => {
+                    let Some(event) = event else {
+                        panic!("ordering event stream closed before second reply draw");
+                    };
+                    match event {
+                        OrderingEvent::FrameDrawn(frame) => {
+                            latest_frame = frame;
+                        }
+                        OrderingEvent::ReplyObserved { kind, total_replies } => {
+                            assert_eq!(total_replies, 1, "first observed reply should be the reversed second tag");
+                            assert_eq!(kind, OrderingReply::SecondError, "second ChatSend must surface its error before the first reply is released");
+                            second_reply_seen_at = Some(latest_frame);
+                        }
+                    }
+                }
+            }
+        }
+
+        server_cmd_tx
+            .send(ServerCommand::ReleaseFirst)
+            .expect("release first ChatSend reply second");
+
+        let mut first_reply_seen_at = None;
+        while first_reply_seen_at.is_none()
+            || latest_frame <= first_reply_seen_at.expect("first-reply frame snapshot should exist")
+        {
+            tokio::select! {
+                run = &mut run_fut => {
+                    panic!("run_loop exited before final reply draw was observed: {run:?}");
+                }
+                event = event_rx.recv() => {
+                    let Some(event) = event else {
+                        panic!("ordering event stream closed before final reply draw");
+                    };
+                    match event {
+                        OrderingEvent::FrameDrawn(frame) => {
+                            latest_frame = frame;
+                        }
+                        OrderingEvent::ReplyObserved { kind, total_replies } => {
+                            assert_eq!(total_replies, 2, "exactly two ChatSend replies should be observed");
+                            assert_eq!(kind, OrderingReply::Done, "first ChatSend must finish with Done after second error draw");
+                            first_reply_seen_at = Some(latest_frame);
+                        }
+                    }
+                }
+            }
+        }
+
+        server_cmd_tx
+            .send(ServerCommand::Close)
+            .expect("close server only after final reply draw");
+
+        let run_result = run_fut.await.expect("run_loop should not fail");
+        assert_eq!(run_result, gakode_tui::Exit::Disconnected);
+        drop(input_tx);
+
+        let server_chat_ids = server.await.expect("server task panicked");
+        assert_eq!(
+            server_chat_ids, chat_ids,
+            "server should return the same observed ChatSend ids"
+        );
+        chat_ids
+    })
+    .await
+    .expect("connect/handshake/orchestration/server should complete before harness deadline");
+
+    let state = state.lock().expect("lock final ordering state");
+    assert_eq!(
+        state.frames, 7,
+        "initial draw, Catalog draw, Focus draw, two input draws, and two ChatSend reply draws"
+    );
+    assert_eq!(state.requested_tags.len(), 2, "expected two sends");
+    assert_eq!(state.response_tags.len(), 2, "expected two replies");
+    assert_eq!(
+        chat_ids.len(),
+        2,
+        "daemon should observe exactly two ChatSend requests"
+    );
+    assert_eq!(
+        state.response_tags,
+        vec![state.requested_tags[1], state.requested_tags[0]],
+        "responses should be routed once each in reverse order"
+    );
+    assert_eq!(
+        state.response_kinds,
+        vec![OrderingReply::SecondError, OrderingReply::Done],
+        "reversed replies should preserve mixed error/done semantics"
+    );
+    assert_eq!(
+        state
+            .response_tags
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>()
+            .len(),
+        2,
+        "response tags must not contain duplicates"
+    );
 }
 
 /// `Push::Overview` must update what `Cx::overview`/`RenderCx.overview`/`cx.project()`
@@ -420,6 +889,7 @@ async fn run_loop_sends_focus_requests_on_outer_focus_changes() {
         "run_loop should not fail: {run_result:?}"
     );
 
+    assert_eq!(run_result.unwrap(), gakode_tui::Exit::Disconnected);
     let saw_focus_lost = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("server should not hang")

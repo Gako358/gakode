@@ -48,6 +48,9 @@ pub struct ChatView {
     expanded: HashSet<CallId>,
     transcript: TextBuffer,
     tlines: Vec<TLine>,
+    committed_line_count: usize,
+    joined_text: String,
+    committed_text_boundary: usize,
     transcript_top: usize,
     pending: Option<Pending>,
     editing: bool,
@@ -64,6 +67,8 @@ pub struct ChatView {
     cols: u16,
     transcript_rows: u16,
     prompt_rows: u16,
+    #[cfg(test)]
+    committed_rebuilds: usize,
 }
 
 impl ChatView {
@@ -80,6 +85,9 @@ impl ChatView {
             expanded: HashSet::new(),
             transcript: TextBuffer::new(Access::ReadOnly),
             tlines: Vec::new(),
+            committed_line_count: 0,
+            joined_text: String::new(),
+            committed_text_boundary: 0,
             transcript_top: 0,
             pending: None,
             editing: false,
@@ -96,6 +104,8 @@ impl ChatView {
             cols: 80,
             transcript_rows: 20,
             prompt_rows: 3,
+            #[cfg(test)]
+            committed_rebuilds: 0,
         }
     }
 
@@ -164,38 +174,57 @@ impl ChatView {
     }
 
     fn rebuild_transcript(&mut self) {
+        let was_at_bottom = self.transcript.cursor().line + 1 >= self.tlines.len().max(1);
+        let old_cursor = self.transcript.cursor();
         let records: &[LogRecord] = self
             .snapshot
             .as_ref()
             .map(|s| s.records.as_slice())
             .unwrap_or(&[]);
-        let built = transcript::build(
-            records,
+        let built = transcript::build(records, "", "", &self.expanded);
+        self.committed_line_count = built.lines.len();
+        self.joined_text = built.text;
+        self.committed_text_boundary = self.joined_text.len();
+        self.tlines = built.lines;
+        #[cfg(test)]
+        {
+            self.committed_rebuilds += 1;
+        }
+        self.finish_transcript_refresh(was_at_bottom, old_cursor);
+    }
+
+    fn refresh_live_suffix(&mut self) {
+        let old_cursor = self.transcript.cursor();
+        let was_at_bottom = old_cursor.line + 1 >= self.tlines.len().max(1);
+        self.tlines.truncate(self.committed_line_count);
+        self.joined_text.truncate(self.committed_text_boundary);
+        self.finish_transcript_refresh(was_at_bottom, old_cursor);
+    }
+
+    fn finish_transcript_refresh(&mut self, was_at_bottom: bool, old_cursor: Pos) {
+        transcript::append_live_lines(
+            &mut self.tlines,
+            &mut self.joined_text,
             &self.live_text,
             &self.live_reasoning,
-            &self.expanded,
         );
-        let was_at_bottom = self.transcript.cursor().line + 1 >= self.tlines.len().max(1);
-        let mut tlines = built.lines;
-        let mut text = built.text;
         for (call, info) in &self.running {
             let line = format!("⏵ {} {}", info.name, gakode_core::sanitize(&info.detail));
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&line);
-            tlines.push(TLine {
-                text: line,
-                call: Some(call.clone()),
-                path: None,
-                agent_chat: None,
-                message_start: true,
-                kind: LineKind::ToolFold,
-            });
+            transcript::push_text_line(
+                &mut self.tlines,
+                &mut self.joined_text,
+                TLine {
+                    text: line,
+                    call: Some(call.clone()),
+                    path: None,
+                    agent_chat: None,
+                    message_start: true,
+                    kind: LineKind::ToolFold,
+                },
+            );
         }
-        self.tlines = tlines;
-        let old_cursor = self.transcript.cursor();
-        self.transcript.set_text(&text);
+
+        self.transcript.set_text(&self.joined_text);
         let max_line = self.tlines.len().saturating_sub(1);
         let line = if was_at_bottom {
             max_line
@@ -218,6 +247,58 @@ impl ChatView {
             snapshot.records = combined;
         }
         self.rebuild_transcript();
+    }
+
+    fn apply_record_push(&mut self, record: &LogRecord) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.records.push(record.clone());
+        }
+        if let LogBody::Message { message, .. } = &record.body {
+            for part in &message.parts {
+                if let Part::ToolOutput { call_id, .. } = part {
+                    self.running.remove(call_id);
+                }
+            }
+        }
+        if matches!(record.body, LogBody::Message { .. }) {
+            self.live_text.clear();
+            self.live_reasoning.clear();
+        }
+        if matches!(
+            record.body,
+            LogBody::TurnStarted { .. } | LogBody::Changed { .. }
+        ) {
+            self.refresh_live_suffix();
+        } else {
+            self.rebuild_transcript();
+        }
+    }
+
+    fn apply_live_push(&mut self, event: &LiveEvent) {
+        match event {
+            LiveEvent::TextDelta { text } => self.live_text.push_str(text),
+            LiveEvent::ReasoningDelta { text } => self.live_reasoning.push_str(text),
+            LiveEvent::StepReset => {
+                self.live_text.clear();
+                self.live_reasoning.clear();
+            }
+            LiveEvent::ToolRunning { call, name, detail } => {
+                self.running.insert(
+                    call.clone(),
+                    RunningInfo {
+                        name: name.clone(),
+                        detail: detail.clone(),
+                    },
+                );
+            }
+            LiveEvent::ToolProgress { call, text } => {
+                if let Some(info) = self.running.get_mut(call) {
+                    info.detail = text.clone();
+                }
+            }
+            _ => {}
+        }
+        self.refresh_live_suffix();
     }
 
     fn maybe_load_more_history(&mut self, cx: &mut Cx) {
@@ -1483,49 +1564,8 @@ impl View for ChatView {
                     self.snapshot = Some(snapshot.clone());
                     self.rebuild_transcript();
                 }
-                ChatPush::Record { record } => {
-                    if let Some(snapshot) = &mut self.snapshot {
-                        snapshot.records.push(record.clone());
-                    }
-                    if let LogBody::Message { message, .. } = &record.body {
-                        for part in &message.parts {
-                            if let Part::ToolOutput { call_id, .. } = part {
-                                self.running.remove(call_id);
-                            }
-                        }
-                    }
-                    if matches!(record.body, LogBody::Message { .. }) {
-                        self.live_text.clear();
-                        self.live_reasoning.clear();
-                    }
-                    self.rebuild_transcript();
-                }
-                ChatPush::Live { event } => {
-                    match event {
-                        LiveEvent::TextDelta { text } => self.live_text.push_str(text),
-                        LiveEvent::ReasoningDelta { text } => self.live_reasoning.push_str(text),
-                        LiveEvent::StepReset => {
-                            self.live_text.clear();
-                            self.live_reasoning.clear();
-                        }
-                        LiveEvent::ToolRunning { call, name, detail } => {
-                            self.running.insert(
-                                call.clone(),
-                                RunningInfo {
-                                    name: name.clone(),
-                                    detail: detail.clone(),
-                                },
-                            );
-                        }
-                        LiveEvent::ToolProgress { call, text } => {
-                            if let Some(info) = self.running.get_mut(call) {
-                                info.detail = text.clone();
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.rebuild_transcript();
-                }
+                ChatPush::Record { record } => self.apply_record_push(record),
+                ChatPush::Live { event } => self.apply_live_push(event),
             },
             Push::Overview { overview } => {
                 if let Some(summary) = overview.chats.iter().find(|s| s.id == self.chat) {
@@ -1678,7 +1718,8 @@ impl View for ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gakode_contracts::Overview;
+    use gakode_contracts::testing::chat_summary;
+    use gakode_contracts::{Message, Overview, Role, ToolCall, ToolResult};
 
     #[test]
     fn needs_unjailed_confirmation_only_when_turning_on_in_an_unjailed_project() {
@@ -1863,6 +1904,516 @@ mod tests {
         let (rows, cursor) = wrap_prompt_lines(&lines, 10, Pos { line: 3, col: 0 });
         assert_eq!(rows, lines);
         assert_eq!(cursor, (3, 0));
+    }
+
+    fn record(seq: u64, body: LogBody) -> LogRecord {
+        LogRecord {
+            v: 1,
+            seq,
+            at: seq,
+            body,
+        }
+    }
+
+    fn text_message(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            parts: vec![Part::Text {
+                text: text.to_string(),
+            }],
+        }
+    }
+
+    fn snapshot(chat: &ChatId, records: Vec<LogRecord>) -> ChatSnapshot {
+        ChatSnapshot {
+            summary: chat_summary(chat.as_str(), ChatState::Idle),
+            records,
+            more_before: None,
+            live_text: String::new(),
+            live_reasoning: String::new(),
+        }
+    }
+
+    struct ReferenceReplay {
+        view: ChatView,
+        rebuilds: usize,
+    }
+
+    impl ReferenceReplay {
+        fn new(snapshot: ChatSnapshot) -> Self {
+            let mut view = ChatView::new(snapshot.summary.id.clone());
+            view.snapshot = Some(snapshot);
+            let mut reference = Self { view, rebuilds: 0 };
+            reference.rebuild();
+            reference
+        }
+
+        fn rebuild(&mut self) {
+            let view = &mut self.view;
+            let records: &[LogRecord] = view
+                .snapshot
+                .as_ref()
+                .map(|s| s.records.as_slice())
+                .unwrap_or(&[]);
+            let built = transcript::build(
+                records,
+                &view.live_text,
+                &view.live_reasoning,
+                &view.expanded,
+            );
+            let was_at_bottom = view.transcript.cursor().line + 1 >= view.tlines.len().max(1);
+            let mut tlines = built.lines;
+            let mut text = built.text;
+            for (call, info) in &view.running {
+                let line = format!("⏵ {} {}", info.name, gakode_core::sanitize(&info.detail));
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&line);
+                tlines.push(TLine {
+                    text: line,
+                    call: Some(call.clone()),
+                    path: None,
+                    agent_chat: None,
+                    message_start: true,
+                    kind: LineKind::ToolFold,
+                });
+            }
+            view.tlines = tlines;
+            let old_cursor = view.transcript.cursor();
+            view.transcript.set_text(&text);
+            let max_line = view.tlines.len().saturating_sub(1);
+            let line = if was_at_bottom {
+                max_line
+            } else {
+                old_cursor.line.min(max_line)
+            };
+            view.transcript.set_cursor(Pos { line, col: 0 });
+            view.sync_transcript_view();
+            self.rebuilds += 1;
+        }
+
+        fn apply_record(&mut self, record: LogRecord) {
+            let view = &mut self.view;
+            if let Some(snapshot) = &mut view.snapshot {
+                snapshot.records.push(record.clone());
+            }
+            if let LogBody::Message { message, .. } = &record.body {
+                for part in &message.parts {
+                    if let Part::ToolOutput { call_id, .. } = part {
+                        view.running.remove(call_id);
+                    }
+                }
+            }
+            if matches!(record.body, LogBody::Message { .. }) {
+                view.live_text.clear();
+                view.live_reasoning.clear();
+            }
+            self.rebuild();
+        }
+
+        fn apply_live(&mut self, event: &LiveEvent) {
+            let view = &mut self.view;
+            match event {
+                LiveEvent::TextDelta { text } => view.live_text.push_str(text),
+                LiveEvent::ReasoningDelta { text } => view.live_reasoning.push_str(text),
+                LiveEvent::StepReset => {
+                    view.live_text.clear();
+                    view.live_reasoning.clear();
+                }
+                LiveEvent::ToolRunning { call, name, detail } => {
+                    view.running.insert(
+                        call.clone(),
+                        RunningInfo {
+                            name: name.clone(),
+                            detail: detail.clone(),
+                        },
+                    );
+                }
+                LiveEvent::ToolProgress { call, text } => {
+                    if let Some(info) = view.running.get_mut(call) {
+                        info.detail = text.clone();
+                    }
+                }
+                _ => {}
+            }
+            self.rebuild();
+        }
+
+        fn toggle_fold(&mut self, call: &CallId) {
+            if !self.view.expanded.remove(call) {
+                self.view.expanded.insert(call.clone());
+            }
+            self.rebuild();
+        }
+
+        fn assert_matches(&self, view: &ChatView) {
+            assert_eq!(self.view.tlines, view.tlines);
+            assert_eq!(self.view.transcript.text(), view.transcript.text());
+            assert_eq!(self.view.transcript.cursor(), view.transcript.cursor());
+            assert_eq!(self.view.transcript_top, view.transcript_top);
+        }
+    }
+
+    #[test]
+    fn replay_matches_full_reference_after_every_event() {
+        let chat = ChatId::new();
+        let turn = gakode_core::TurnId::new();
+        let tool_call_id = CallId::new();
+        let tool_call = ToolCall {
+            id: tool_call_id.clone(),
+            provider_id: "p-1".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path":"src/main.rs"}),
+        };
+
+        let seed = vec![record(
+            1,
+            LogBody::Message {
+                turn: turn.clone(),
+                message: text_message(Role::User, "seed"),
+            },
+        )];
+
+        let mut view = ChatView::new(chat.clone());
+        let initial_snapshot = snapshot(&chat, seed.clone());
+        view.project = Some(initial_snapshot.summary.project.clone());
+        view.summary = Some(initial_snapshot.summary.clone());
+        view.more_before = initial_snapshot.more_before;
+        view.running.clear();
+        view.snapshot = Some(initial_snapshot);
+        view.rebuild_transcript();
+        let mut reference = ReferenceReplay::new(snapshot(&chat, seed));
+        reference.assert_matches(&view);
+
+        let metadata = [
+            record(
+                2,
+                LogBody::TurnStarted {
+                    turn: turn.clone(),
+                    model: gakode_core::config::ModelRef {
+                        provider: "anthropic".into(),
+                        model: "claude".into(),
+                    },
+                    variant: None,
+                    command: None,
+                },
+            ),
+            record(
+                3,
+                LogBody::Changed {
+                    change: ChatChange::Title {
+                        title: "renamed".into(),
+                    },
+                },
+            ),
+        ];
+        for item in metadata {
+            view.apply_record_push(&item);
+            reference.apply_record(item);
+            reference.assert_matches(&view);
+        }
+
+        view.apply_record_push(&record(
+            4,
+            LogBody::Message {
+                turn: turn.clone(),
+                message: text_message(Role::User, "**hi** café"),
+            },
+        ));
+        reference.apply_record(record(
+            4,
+            LogBody::Message {
+                turn: turn.clone(),
+                message: text_message(Role::User, "**hi** café"),
+            },
+        ));
+        reference.assert_matches(&view);
+
+        view.apply_live_push(&LiveEvent::ReasoningDelta {
+            text: "thinking".into(),
+        });
+        reference.apply_live(&LiveEvent::ReasoningDelta {
+            text: "thinking".into(),
+        });
+        reference.assert_matches(&view);
+
+        view.transcript.set_cursor(Pos { line: 0, col: 0 });
+        view.sync_transcript_view();
+        reference
+            .view
+            .transcript
+            .set_cursor(Pos { line: 0, col: 0 });
+        reference.view.sync_transcript_view();
+        view.apply_live_push(&LiveEvent::TextDelta {
+            text: "first Δ".into(),
+        });
+        reference.apply_live(&LiveEvent::TextDelta {
+            text: "first Δ".into(),
+        });
+        assert!(view.transcript.text().contains("first Δ"));
+        reference.assert_matches(&view);
+
+        let markdown_deltas = [" **bo", "ld**", " and `co", "de`"];
+        for delta in markdown_deltas {
+            view.apply_live_push(&LiveEvent::TextDelta { text: delta.into() });
+            reference.apply_live(&LiveEvent::TextDelta { text: delta.into() });
+            let reference_text = reference.view.transcript.text().to_string();
+            let view_text = view.transcript.text().to_string();
+            let reference_suffix = reference_text
+                .rsplit_once('\n')
+                .map_or(reference_text.as_str(), |(_, suffix)| suffix);
+            let view_suffix = view_text
+                .rsplit_once('\n')
+                .map_or(view_text.as_str(), |(_, suffix)| suffix);
+            assert_eq!(view_suffix, reference_suffix);
+            reference.assert_matches(&view);
+        }
+
+        for _ in 0..100 {
+            view.apply_live_push(&LiveEvent::TextDelta {
+                text: "x".repeat(16),
+            });
+            reference.apply_live(&LiveEvent::TextDelta {
+                text: "x".repeat(16),
+            });
+            reference.assert_matches(&view);
+        }
+
+        view.apply_live_push(&LiveEvent::ToolRunning {
+            call: tool_call_id.clone(),
+            name: "read_file".into(),
+            detail: "0/2".into(),
+        });
+        reference.apply_live(&LiveEvent::ToolRunning {
+            call: tool_call_id.clone(),
+            name: "read_file".into(),
+            detail: "0/2".into(),
+        });
+        reference.assert_matches(&view);
+
+        view.apply_live_push(&LiveEvent::ToolProgress {
+            call: tool_call_id.clone(),
+            text: "1/2".into(),
+        });
+        reference.apply_live(&LiveEvent::ToolProgress {
+            call: tool_call_id.clone(),
+            text: "1/2".into(),
+        });
+        reference.assert_matches(&view);
+
+        view.apply_live_push(&LiveEvent::StepReset);
+        reference.apply_live(&LiveEvent::StepReset);
+        reference.assert_matches(&view);
+
+        let tool_output = record(
+            5,
+            LogBody::Message {
+                turn: turn.clone(),
+                message: Message {
+                    role: Role::Assistant,
+                    parts: vec![
+                        Part::ToolCall {
+                            call: tool_call.clone(),
+                        },
+                        Part::ToolOutput {
+                            call_id: tool_call.id.clone(),
+                            provider_id: "p-1".into(),
+                            result: ToolResult {
+                                status: ToolStatus::Ok,
+                                content: vec![ToolContent::Text {
+                                    text: "line1\nline2".into(),
+                                }],
+                                display: None,
+                            },
+                        },
+                    ],
+                },
+            },
+        );
+        view.apply_record_push(&tool_output);
+        reference.apply_record(tool_output);
+        reference.assert_matches(&view);
+
+        let fold_line = view
+            .tlines
+            .iter()
+            .position(|line| line.call.as_ref() == Some(&tool_call_id))
+            .expect("expected a tool fold line");
+        view.transcript.set_cursor(Pos {
+            line: fold_line,
+            col: 0,
+        });
+        view.toggle_fold();
+        reference.view.transcript.set_cursor(Pos {
+            line: fold_line,
+            col: 0,
+        });
+        reference.toggle_fold(&tool_call_id);
+        reference.assert_matches(&view);
+
+        let cancelled = record(
+            6,
+            LogBody::TurnFinished {
+                turn: turn.clone(),
+                outcome: gakode_contracts::FinishKind::Cancelled,
+                error: None,
+            },
+        );
+        view.apply_record_push(&cancelled);
+        reference.apply_record(cancelled);
+        reference.assert_matches(&view);
+
+        let failed = record(
+            7,
+            LogBody::TurnFinished {
+                turn,
+                outcome: gakode_contracts::FinishKind::Failed,
+                error: Some("boom".into()),
+            },
+        );
+        view.apply_record_push(&failed);
+        reference.apply_record(failed);
+        reference.assert_matches(&view);
+
+        let reset_records = vec![record(
+            8,
+            LogBody::Notice {
+                text: "after reset".into(),
+            },
+        )];
+        let reset_snapshot = snapshot(&chat, reset_records.clone());
+        view.project = Some(reset_snapshot.summary.project.clone());
+        view.summary = Some(reset_snapshot.summary.clone());
+        view.live_text = reset_snapshot.live_text.clone();
+        view.live_reasoning = reset_snapshot.live_reasoning.clone();
+        view.more_before = reset_snapshot.more_before;
+        view.running.clear();
+        view.snapshot = Some(reset_snapshot);
+        view.rebuild_transcript();
+        reference = ReferenceReplay::new(snapshot(&chat, reset_records));
+        reference.assert_matches(&view);
+    }
+
+    fn streaming_turn(turn: &gakode_core::TurnId, seq: u64) -> [LogRecord; 3] {
+        [
+            record(
+                seq,
+                LogBody::TurnStarted {
+                    turn: turn.clone(),
+                    model: gakode_core::config::ModelRef {
+                        provider: "anthropic".into(),
+                        model: "claude".into(),
+                    },
+                    variant: None,
+                    command: None,
+                },
+            ),
+            record(
+                seq + 1,
+                LogBody::Changed {
+                    change: ChatChange::Title { title: "t".into() },
+                },
+            ),
+            record(
+                seq + 2,
+                LogBody::Message {
+                    turn: turn.clone(),
+                    message: text_message(Role::User, "user"),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn only_committed_messages_rebuild_after_seed_sequence() {
+        let chat = ChatId::new();
+        let turn = gakode_core::TurnId::new();
+        let mut view = ChatView::new(chat.clone());
+        let seed = snapshot(
+            &chat,
+            vec![record(
+                1,
+                LogBody::Message {
+                    turn: turn.clone(),
+                    message: text_message(Role::User, "seed"),
+                },
+            )],
+        );
+        let mut reference = ReferenceReplay::new(seed.clone());
+        view.snapshot = Some(seed);
+        view.rebuild_transcript();
+        let baseline = view.committed_rebuilds;
+        for item in streaming_turn(&turn, 2) {
+            view.apply_record_push(&item);
+            reference.apply_record(item);
+            reference.assert_matches(&view);
+        }
+        assert_eq!(view.committed_rebuilds - baseline, 1);
+        let first = LiveEvent::TextDelta { text: "a".into() };
+        view.apply_live_push(&first);
+        reference.apply_live(&first);
+        reference.assert_matches(&view);
+        assert!(view.transcript.text().ends_with("\na"));
+        let before_burst = reference.rebuilds;
+        let delta = LiveEvent::TextDelta { text: "b".into() };
+        for _ in 0..100 {
+            view.apply_live_push(&delta);
+            reference.apply_live(&delta);
+            reference.assert_matches(&view);
+        }
+        assert_eq!(reference.rebuilds - before_burst, 100);
+        assert_eq!(view.committed_rebuilds - baseline, 1);
+        let reply = format!("a{}", "b".repeat(100));
+        let committed = record(
+            5,
+            LogBody::Message {
+                turn,
+                message: text_message(Role::Assistant, &reply),
+            },
+        );
+        view.apply_record_push(&committed);
+        reference.apply_record(committed);
+        reference.assert_matches(&view);
+        assert_eq!(view.transcript.text().matches(&reply).count(), 1);
+        assert_eq!(view.snapshot.as_ref().unwrap().records.len(), 5);
+        assert_eq!(view.committed_rebuilds - baseline, 2);
+    }
+
+    #[test]
+    fn live_delta_keeps_cursor_when_reader_is_not_at_bottom() {
+        let chat = ChatId::new();
+        let turn = gakode_core::TurnId::new();
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![
+                record(
+                    1,
+                    LogBody::Message {
+                        turn: turn.clone(),
+                        message: text_message(Role::User, "a"),
+                    },
+                ),
+                record(
+                    2,
+                    LogBody::Message {
+                        turn,
+                        message: text_message(Role::Assistant, "b"),
+                    },
+                ),
+            ],
+        ));
+        view.rebuild_transcript();
+        view.transcript.set_cursor(Pos { line: 0, col: 0 });
+        view.sync_transcript_view();
+
+        view.apply_live_push(&LiveEvent::TextDelta {
+            text: "first".into(),
+        });
+
+        assert_eq!(view.transcript.cursor().line, 0);
+        assert!(view.transcript.text().contains("first"));
     }
 
     fn render_cx<'a>(theme: &'a Theme, overview: &'a Overview, focused: bool) -> RenderCx<'a> {

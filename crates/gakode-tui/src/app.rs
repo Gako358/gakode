@@ -1388,19 +1388,42 @@ fn load_terminal_leader(paths: &gakode_core::Paths) -> Key {
 /// reload notice); `App`'s own `Cx::request` tags start at 1 and only ever grow.
 const BOOTSTRAP_CATALOG_TAG: u64 = 0;
 
+async fn request_result_from_enqueued(
+    rx: tokio::sync::oneshot::Receiver<Result<ClientResponse, gakode_contracts::ServiceError>>,
+) -> ClientResult {
+    match Client::await_enqueued(rx).await {
+        Ok(value) => ClientResult::Ok { value },
+        Err(error) => ClientResult::Err { error },
+    }
+}
+
 fn send_catalog_request(
     client: &Arc<Client>,
     resp_tx: &mpsc::UnboundedSender<(u64, ClientResult)>,
 ) {
     let client = client.clone();
     let resp_tx = resp_tx.clone();
+    let rx = client.enqueue(ClientRequest::Catalog);
     tokio::spawn(async move {
-        let result = match client.request(ClientRequest::Catalog).await {
-            Ok(value) => ClientResult::Ok { value },
-            Err(error) => ClientResult::Err { error },
-        };
-        let _ = resp_tx.send((BOOTSTRAP_CATALOG_TAG, result));
+        let _ = resp_tx.send((
+            BOOTSTRAP_CATALOG_TAG,
+            request_result_from_enqueued(rx).await,
+        ));
     });
+}
+
+fn submit_outbox(
+    app: &mut App,
+    client: &Arc<Client>,
+    resp_tx: &mpsc::UnboundedSender<(u64, ClientResult)>,
+) {
+    for (tag, req) in app.take_outbox() {
+        let rx = client.enqueue(req);
+        let resp_tx = resp_tx.clone();
+        tokio::spawn(async move {
+            let _ = resp_tx.send((tag, request_result_from_enqueued(rx).await));
+        });
+    }
 }
 
 pub async fn run(client: Client, registry: Registry, start: ViewSpec) -> Result<Exit, TuiError> {
@@ -1471,8 +1494,9 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
     // overview (or anything that reads the catalog) can do anything until they answer.
     {
         let client = client.clone();
+        let rx = client.enqueue(ClientRequest::WatchOverview);
         tokio::spawn(async move {
-            let _ = client.request(ClientRequest::WatchOverview).await;
+            let _ = Client::await_enqueued(rx).await;
         });
     }
     send_catalog_request(&client, &resp_tx);
@@ -1482,17 +1506,7 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
         if let Some(exit) = app.exit.take() {
             break exit;
         }
-        for (tag, req) in app.take_outbox() {
-            let client = client.clone();
-            let resp_tx = resp_tx.clone();
-            tokio::spawn(async move {
-                let result = match client.request(req).await {
-                    Ok(value) => ClientResult::Ok { value },
-                    Err(error) => ClientResult::Err { error },
-                };
-                let _ = resp_tx.send((tag, result));
-            });
-        }
+        submit_outbox(&mut app, &client, &resp_tx);
         for text in app.take_clipboard() {
             write_clipboard(&text);
         }
@@ -1538,6 +1552,11 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
                 }
             }
         }
+
+        if app.exit.is_none() {
+            submit_outbox(&mut app, &client, &resp_tx);
+        }
+
         // Draw after every handled event, push and response (round 5, item D).
         draw(terminal, &mut app)?;
     };
@@ -1590,8 +1609,9 @@ mod tests {
     use ratatui::layout::Rect;
     use serde_json::Value;
     use std::str::FromStr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
 
     fn unique_dir(name: &str) -> std::path::PathBuf {
         let dir =
@@ -2297,5 +2317,204 @@ mod tests {
                 .any(|v| v.get("area").is_some()),
             "a float of the same size opened after the previous one closed must still get its area message"
         );
+    }
+
+    #[derive(Default)]
+    struct RunLoopOrderState {
+        events: Vec<&'static str>,
+    }
+
+    struct RunLoopOrderView {
+        state: Arc<Mutex<RunLoopOrderState>>,
+    }
+
+    static RUN_LOOP_ORDER_STATE: OnceLock<Arc<Mutex<RunLoopOrderState>>> = OnceLock::new();
+
+    fn make_run_loop_order_view(_: &Value) -> Box<dyn View> {
+        Box::new(RunLoopOrderView {
+            state: RUN_LOOP_ORDER_STATE
+                .get()
+                .expect("run-loop order state initialized")
+                .clone(),
+        })
+    }
+
+    impl View for RunLoopOrderView {
+        fn spec(&self) -> ViewSpec {
+            ViewSpec {
+                kind: "ordering".to_string(),
+                arg: Value::Null,
+            }
+        }
+
+        fn title(&self) -> String {
+            "ordering".to_string()
+        }
+
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+
+        fn open(&mut self, _cx: &mut Cx) {}
+
+        fn close(&mut self, _cx: &mut Cx) {}
+
+        fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+            let InputEvent::Key { key } = ev else {
+                return Handled::No;
+            };
+            let detach = match key.code {
+                gakode_core::KeyCode::Char('s') => false,
+                gakode_core::KeyCode::Char('d') => true,
+                _ => return Handled::No,
+            };
+            let event = if detach { "detach" } else { "input" };
+            self.state.lock().unwrap().events.push(event);
+            cx.request(ClientRequest::ChatSend {
+                chat: gakode_core::ChatId::from("c-order"),
+                input: vec![gakode_contracts::Part::Text {
+                    text: "synthetic".into(),
+                }],
+            });
+            if detach {
+                cx.act(super::Action::Detach);
+            }
+            Handled::Yes
+        }
+
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+
+        fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+
+        fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+
+        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            self.state.lock().unwrap().events.push("draw");
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn run_loop_enqueues_before_the_post_input_draw() {
+        assert!(
+            RUN_LOOP_ORDER_STATE
+                .set(Arc::new(Mutex::new(RunLoopOrderState::default())))
+                .is_ok(),
+            "run-loop order state should only be set once"
+        );
+        let state = RUN_LOOP_ORDER_STATE
+            .get()
+            .expect("run-loop order state initialized")
+            .clone();
+
+        check_order(&state, false).await;
+        state.lock().unwrap().events.clear();
+        check_order(&state, true).await;
+    }
+
+    async fn check_order(state: &Arc<Mutex<RunLoopOrderState>>, detach: bool) {
+        let dir = unique_dir("run-loop-order");
+        let socket_path = dir.join("daemon.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind test socket");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _addr) = listener.accept().await.expect("accept");
+            let (mut read_half, mut write_half) = stream.split();
+            let _hello: Option<gakode_contracts::ClientFrame> =
+                gakode_core::read_frame(&mut read_half)
+                    .await
+                    .expect("read hello");
+            let welcome = gakode_contracts::ServerFrame::Welcome {
+                protocol: gakode_contracts::PROTOCOL,
+                build: "test".to_string(),
+                exe: std::path::PathBuf::from("/bin/true"),
+                pid: 1,
+            };
+            gakode_core::write_frame(&mut write_half, &welcome)
+                .await
+                .expect("write welcome");
+
+            // Withhold every reply so only input can drive frames.
+            while gakode_core::read_frame::<gakode_contracts::ClientFrame, _>(&mut read_half)
+                .await
+                .expect("read frame")
+                .is_some()
+            {}
+        });
+
+        let paths = gakode_core::Paths {
+            config_file: dir.join("config.json"),
+            state_dir: dir.clone(),
+            runtime_dir: dir,
+        };
+        let mut client = crate::client::Client::connect(&paths)
+            .await
+            .expect("handshake should succeed");
+        let hook_state = state.clone();
+        client.enqueue_hook = Some(Arc::new(move |req| {
+            let event = match req {
+                ClientRequest::Focus { .. } => "focus",
+                ClientRequest::ChatSend { .. } => "enqueue",
+                _ => return,
+            };
+            hook_state.lock().unwrap().events.push(event);
+        }));
+
+        let mut registry = Registry::new();
+        registry.view("ordering", make_run_loop_order_view);
+        let app = App::new(
+            registry,
+            ViewSpec {
+                kind: "ordering".to_string(),
+                arg: Value::Null,
+            },
+            40,
+            10,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("ordering view registered");
+
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(8);
+        let (_resize_tx, resize_rx) = tokio::sync::mpsc::channel(8);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10))
+            .expect("test backend");
+
+        input_tx
+            .send(InputEvent::Key {
+                key: Key::from_str("s").unwrap(),
+            })
+            .await
+            .expect("queue send key");
+
+        if detach {
+            input_tx
+                .send(InputEvent::Key {
+                    key: Key::from_str("d").unwrap(),
+                })
+                .await
+                .expect("queue detach key");
+        }
+        drop(input_tx);
+        let exit = super::run_loop(&mut terminal, client, app, input_rx, resize_rx)
+            .await
+            .expect("run_loop should not fail");
+        let mut expected = vec!["draw", "focus", "input", "enqueue", "draw"];
+        if detach {
+            assert_eq!(exit, super::Exit::Detached);
+            expected.extend(["detach", "draw"]);
+        } else {
+            assert_eq!(exit, super::Exit::Disconnected);
+        }
+        assert_eq!(state.lock().unwrap().events, expected);
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server should not hang")
+            .expect("server task panicked");
     }
 }

@@ -246,12 +246,13 @@ let
         return status, headers
 
 
-    async def copy_exact(reader, writer, n):
+    async def copy_exact(reader, writer, n, bad_status=502):
         remaining = n
+        closed_message = "upstream closed early" if bad_status == 502 else "request body closed early"
         while remaining > 0:
             chunk = await reader.read(min(65536, remaining))
             if not chunk:
-                raise HttpError(502, "upstream closed early")
+                raise HttpError(bad_status, closed_message, close=True)
             writer.write(chunk)
             await writer.drain()
             remaining -= len(chunk)
@@ -467,16 +468,28 @@ let
                 send_headers.append(("Connection", "close"))
             head = (f"{method} {upath} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in send_headers) + "\r\n").encode("latin1")
             uwriter.write(head)
-            if isinstance(body_mode, bytes):
-                uwriter.write(body_mode)
-            elif isinstance(body_mode, tuple):
-                _, length, chunked = body_mode
-                if chunked:
-                    await copy_chunked(client_reader, uwriter, 400)
-                elif length:
-                    await copy_exact(client_reader, uwriter, length)
-            await uwriter.drain()
-            status, resp_headers = await read_response_head(ureader)
+            try:
+                if isinstance(body_mode, bytes):
+                    uwriter.write(body_mode)
+                elif isinstance(body_mode, tuple):
+                    _, length, chunked = body_mode
+                    if chunked:
+                        await copy_chunked(client_reader, uwriter, 400)
+                    elif length:
+                        await copy_exact(client_reader, uwriter, length, 400)
+                await uwriter.drain()
+            except HttpError:
+                raise
+            except (ConnectionError, OSError) as exc:
+                raise HttpError(502, "connection closed", close=True) from exc
+            try:
+                status, resp_headers = await read_response_head(ureader)
+            except HttpError as exc:
+                if exc.status == 502 and exc.message == "upstream closed early":
+                    raise HttpError(502, "connection closed", close=True) from exc
+                raise
+            except (ConnectionError, OSError) as exc:
+                raise HttpError(502, "connection closed", close=True) from exc
             resp_map = {k.lower(): v for k, v in resp_headers}
             content_length = resp_map.get("content-length")
             is_chunked = "chunked" in resp_map.get("transfer-encoding", "").lower()

@@ -41,6 +41,17 @@ pub fn build(
     live_reasoning: &str,
     expanded: &HashSet<CallId>,
 ) -> Built {
+    let mut lines = committed_lines(records, expanded);
+    push_live_lines(&mut lines, live_text, live_reasoning);
+    let text = lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Built { lines, text }
+}
+
+fn committed_lines(records: &[LogRecord], expanded: &HashSet<CallId>) -> Vec<TLine> {
     let mut results: BTreeMap<CallId, ToolResult> = BTreeMap::new();
     for record in records {
         if let LogBody::Message { message, .. } = &record.body {
@@ -90,23 +101,45 @@ pub fn build(
             _ => {}
         }
     }
+
+    lines
+}
+
+fn push_live_lines(lines: &mut Vec<TLine>, live_text: &str, live_reasoning: &str) {
     if !live_reasoning.is_empty() {
         push_plain(
-            &mut lines,
+            lines,
             format!("… {}", sanitize(live_reasoning)),
             LineKind::Assistant,
         );
     }
     for line in flatten(live_text).lines() {
-        push_plain(&mut lines, line.to_string(), LineKind::Assistant);
+        push_plain(lines, line.to_string(), LineKind::Assistant);
     }
+}
 
-    let text = lines
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    Built { lines, text }
+pub(crate) fn append_live_lines(
+    lines: &mut Vec<TLine>,
+    text: &mut String,
+    live_text: &str,
+    live_reasoning: &str,
+) {
+    let start = lines.len();
+    push_live_lines(lines, live_text, live_reasoning);
+    for (index, line) in lines.iter().enumerate().skip(start) {
+        if index != 0 {
+            text.push('\n');
+        }
+        text.push_str(&line.text);
+    }
+}
+
+pub(crate) fn push_text_line(lines: &mut Vec<TLine>, text: &mut String, line: TLine) {
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&line.text);
+    lines.push(line);
 }
 
 fn push_message(
@@ -402,5 +435,31 @@ mod tests {
         })];
         let built = build(&records, "", "", &HashSet::new());
         assert!(!built.text.chars().any(|c| c.is_control() && c != '\n'));
+    }
+
+    #[test]
+    fn full_build_matches_committed_plus_live_suffix() {
+        let assistant = Message {
+            role: Role::Assistant,
+            parts: vec![
+                Part::Reasoning {
+                    text: "thinking".into(),
+                    opaque: None,
+                },
+                Part::Text {
+                    text: "ready".into(),
+                },
+            ],
+        };
+        let records = vec![record(LogBody::Message {
+            turn: gakode_core::TurnId::new(),
+            message: assistant,
+        })];
+        let mut split = build(&records, "", "", &HashSet::new());
+        append_live_lines(&mut split.lines, &mut split.text, "delta", "live\u{1f60a}");
+
+        let full = build(&records, "delta", "live\u{1f60a}", &HashSet::new());
+        assert_eq!(split.lines, full.lines);
+        assert_eq!(split.text, full.text);
     }
 }

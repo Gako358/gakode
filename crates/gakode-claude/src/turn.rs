@@ -67,7 +67,9 @@ impl TurnError {
 fn program_for(settings: &gakode_contracts::Settings, provider: &str) -> Option<String> {
     let cfg = settings.config.providers.get(provider)?;
     match cfg {
-        ProviderConfig::ClaudeCode { program } => Some(program.clone()),
+        ProviderConfig::ClaudeCode { program } => {
+            Some(crate::resolve_program(program, option_env!("GAKODE_BUNDLED_CLAUDE")).to_string())
+        }
         _ => None,
     }
 }

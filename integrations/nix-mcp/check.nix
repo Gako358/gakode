@@ -4,6 +4,7 @@ let
   fakeNixText = ''
     import json
     import os
+    import select
     import signal
     import subprocess
     import sys
@@ -26,6 +27,14 @@ let
             stream.write(json.dumps(item, sort_keys=True) + "\n")
 
 
+    def kill_leftover(marker):
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
     def main():
         root = os.getcwd()
         config = load_config(root)
@@ -43,6 +52,33 @@ let
         elif mode == "parent-exits":
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
             (Path(root) / ".nix-mcp-descendant").write_text(str(child.pid))
+            return 0
+        elif mode == "parent-exits-term-resistant":
+            code = (
+                "import os, signal, sys, time;"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+                "os.close(0);"
+                "os.close(1);"
+                "os.close(2);"
+                "fd = int(sys.argv[1]);"
+                "os.write(fd, b'R');"
+                "os.close(fd);"
+                "time.sleep(120)"
+            )
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb") as ready:
+                try:
+                    child = subprocess.Popen([sys.executable, "-c", code, str(writer)], pass_fds=(writer,))
+                finally:
+                    os.close(writer)
+                try:
+                    if not select.select([ready], [], [], 1)[0] or ready.read(1) != b"R":
+                        raise RuntimeError("descendant did not signal readiness")
+                    (Path(root) / ".nix-mcp-descendant").write_text(str(child.pid))
+                except BaseException:
+                    child.kill()
+                    child.wait(timeout=1)
+                    raise
             return 0
         elif mode == "invalid-utf8":
             sys.stdout.buffer.write(b"\xff\xfe")
@@ -150,12 +186,14 @@ let
     import stat
     import sys
     import tempfile
+    import time
     import unittest
     from pathlib import Path
     from unittest import mock
 
     sys.path.insert(0, str(Path(__file__).parents[1]))
-    from server import LIMIT, TOOLS, NixMcp
+    from fake_nix import kill_leftover
+    from server import CLEANUP, LIMIT, TOOLS, NixMcp
 
 
     class ServerTests(unittest.IsolatedAsyncioTestCase):
@@ -207,6 +245,20 @@ let
         def devshell_records(self, root):
             path = Path(root) / ".nix-mcp-devshell-invocations.jsonl"
             return [json.loads(line) for line in path.read_text().splitlines()]
+
+        async def assert_descendant_gone(self, marker):
+            self.assertTrue(marker.is_file())
+            pid = int(marker.read_text())
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                await asyncio.sleep(0.05)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            marker.unlink()
 
         async def test_all_commands_exact_invocations_and_environment(self):
             root = str(self.p)
@@ -643,19 +695,28 @@ let
             self.assertEqual((await app.execute("flake_metadata", {"root": str(self.p)}))["status"], "ok")
 
         async def test_parent_exits_first_and_term_resistant_descendants_are_cleaned(self):
-            for mode in ("term-resistant", "parent-exits"):
+            for mode in ("term-resistant", "parent-exits", "parent-exits-term-resistant"):
                 self.config({"mode": mode})
-                result = await self.app.execute("flake_metadata", {"root": str(self.p), "timeoutSeconds": 1})
-                self.assertEqual(result["status"], "timeout" if mode == "term-resistant" else "invalid_output")
                 marker = self.p / ".nix-mcp-descendant"
-                if marker.exists():
-                    pid = int(marker.read_text())
-                    with self.assertRaises(ProcessLookupError):
-                        os.kill(pid, 0)
-                    marker.unlink()
-                self.assertFalse(marker.exists())
+                try:
+                    result = await self.app.execute("flake_metadata", {"root": str(self.p), "timeoutSeconds": 1})
+                    self.assertEqual(result["status"], "timeout" if mode == "term-resistant" else "invalid_output")
+                    await self.assert_descendant_gone(marker)
+                    self.assertFalse(marker.exists())
+                finally:
+                    kill_leftover(marker)
             self.config({"mode": "json"})
             self.assertEqual((await self.app.execute("flake_metadata", {"root": str(self.p)}))["status"], "ok")
+
+        async def test_stop_escalates_to_sigkill_after_bounded_group_probe(self):
+            process = mock.Mock(pid=31415)
+            process.wait = mock.AsyncMock(return_value=0)
+            drained = asyncio.create_task(asyncio.sleep(0))
+            await drained
+            with mock.patch.object(self.app, "_wait_for_process_group_gone", side_effect=[False, True]) as wait_group, mock.patch("server.os.killpg") as killpg:
+                await self.app._stop(process, [drained])
+            self.assertEqual(wait_group.await_args_list, [mock.call(31415, CLEANUP), mock.call(31415, CLEANUP)])
+            self.assertEqual(killpg.call_args_list, [mock.call(31415, signal.SIGTERM), mock.call(31415, signal.SIGKILL)])
 
         def flake_dir(self, name):
             path = self.p / name
@@ -1033,8 +1094,11 @@ let
     import os
     import shutil
     import tempfile
+    import time
     import unittest
     from pathlib import Path
+
+    from fake_nix import kill_leftover
 
 
     class JsonRpcClient:
@@ -1114,6 +1178,13 @@ let
             marker = root / ".nix-mcp-descendant"
             if marker.exists():
                 pid = int(marker.read_text())
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.05)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
             shutil.rmtree(root)
@@ -1154,6 +1225,20 @@ let
                 after = await client.request("tools/call", {"name": "flake_metadata", "arguments": {"root": str(root)}}, timeout=15)
                 self.assertFalse(after["result"]["isError"])
                 self.assertNotIn(request_id, client.seen)
+            finally:
+                await self.finish(root, process)
+
+        async def test_installed_server_cleans_term_resistant_descendant(self):
+            root, process, client = await self.launch()
+            marker = root / ".nix-mcp-descendant"
+            self.addCleanup(kill_leftover, marker)
+            try:
+                await client.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+                await client.notification("notifications/initialized")
+                (root / ".nix-mcp-test.json").write_text(json.dumps({"mode": "parent-exits-term-resistant"}))
+                reply = await client.request("tools/call", {"name": "flake_metadata", "arguments": {"root": str(root)}})
+                self.assertEqual(json.loads(reply["result"]["content"][0]["text"])["status"], "invalid_output")
+                self.assertTrue(marker.is_file())
             finally:
                 await self.finish(root, process)
 

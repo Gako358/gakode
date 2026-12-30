@@ -44,6 +44,38 @@ let
           return headers
 
 
+      class CappedReadFile:
+          def __init__(self, base, cap):
+              self.base = base
+              self.cap = cap
+
+          def read(self, n=-1):
+              if n is None or n < 0:
+                  return self.base.read(self.cap)
+              return self.base.read(min(n, self.cap))
+
+          def readline(self):
+              return self.base.readline()
+
+
+      def read_exact(f, n):
+          remaining = n
+          parts = []
+          while remaining > 0:
+              chunk = f.read(remaining)
+              if not chunk:
+                  raise ConnectionError("short body")
+              parts.append(chunk)
+              remaining -= len(chunk)
+          return b"".join(parts)
+
+
+      def read_crlf(f):
+          crlf = read_exact(f, 2)
+          if crlf != b"\r\n":
+              raise ValueError("invalid chunk delimiter")
+
+
       def read_body(f, headers, on_chunk=None):
           transfer = headers.get("transfer-encoding", "").lower()
           if "chunked" in transfer:
@@ -57,8 +89,8 @@ let
                           if trailer in (b"\r\n", b"\n"):
                               break
                       break
-                  chunk = f.read(size)
-                  f.read(2)
+                  chunk = read_exact(f, size)
+                  read_crlf(f)
                   parts.append(chunk)
                   if on_chunk is not None:
                       on_chunk(chunk)
@@ -67,13 +99,12 @@ let
           if length == 0:
               return b""
           if on_chunk is None:
-              return f.read(length)
+              return read_exact(f, length)
           remaining = length
           parts = []
           while remaining > 0:
-              chunk = f.read(min(remaining, 65536))
-              if not chunk:
-                  raise ConnectionError("short body")
+              chunk_size = min(remaining, 65536)
+              chunk = read_exact(f, chunk_size)
               parts.append(chunk)
               remaining -= len(chunk)
               on_chunk(chunk)
@@ -146,6 +177,8 @@ let
               self.fail_delete_ids = set()
               self.on_logs_delay = 0.2
               self.last_archive_chunks = []
+              self.read_cap = None
+              self.close_archive_after_first_chunk = False
               self.chunked_inspect = False
               self.malformed_chunked_inspect = False
               self.oversized_chunk_image = False
@@ -184,9 +217,19 @@ let
               try:
                   method, raw_target = parse_request_line(f)
                   headers = parse_headers(f)
+                  reader = CappedReadFile(f, self.read_cap) if self.read_cap is not None else f
                   chunks = []
-                  on_chunk = (lambda c: chunks.append((time.time(), len(c)))) if method == "PUT" and "/archive" in raw_target else None
-                  body = read_body(f, headers, on_chunk=on_chunk)
+                  on_chunk = None
+                  if method == "PUT" and "/archive" in raw_target:
+                      def on_chunk(chunk):
+                          chunks.append((time.time(), len(chunk)))
+                          if self.close_archive_after_first_chunk and len(chunks) == 1:
+                              try:
+                                  conn.shutdown(socket.SHUT_RDWR)
+                              except OSError:
+                                  pass
+                              raise ConnectionError("peer closed")
+                  body = read_body(reader, headers, on_chunk=on_chunk)
                   self.log(method, raw_target, headers, body)
                   self._dispatch(conn, f, method, raw_target, headers, body, chunks)
               except (ConnectionError, OSError, ValueError):
@@ -1031,6 +1074,46 @@ let
                   self.assertGreaterEqual(len(received), 2)
                   spread = received[-1][0] - received[0][0]
                   self.assertGreater(spread, 0.5)
+              finally:
+                  c.close()
+
+          def test_archive_put_chunked_upload_survives_short_upstream_reads(self):
+              c = self.client()
+              try:
+                  self.daemon.read_cap = 7
+                  status, _, body = c.request("POST", "/containers/create", body=json.dumps({"Image": "busybox"}).encode())
+                  container_id = json.loads(body)["Id"]
+                  chunks = [b"x" * 65536 for _ in range(2)]
+                  status, _, _ = c.send_chunked("PUT", f"/containers/{container_id}/archive?path=/x", {}, iter(chunks))
+                  self.assertEqual(status, 200)
+                  self.assertEqual([size for _, size in self.daemon.last_archive_chunks], [65536, 65536])
+              finally:
+                  c.close()
+
+          def test_archive_put_content_length_upload_survives_short_upstream_reads(self):
+              c = self.client()
+              try:
+                  self.daemon.read_cap = 7
+                  status, _, body = c.request("POST", "/containers/create", body=json.dumps({"Image": "busybox"}).encode())
+                  container_id = json.loads(body)["Id"]
+                  upload = b"x" * 65536
+                  status, _, _ = c.request("PUT", f"/containers/{container_id}/archive?path=/x", body=upload)
+                  self.assertEqual(status, 200)
+                  self.assertEqual([size for _, size in self.daemon.last_archive_chunks], [65536])
+              finally:
+                  c.close()
+
+          def test_archive_put_upstream_close_after_first_chunk_returns_502(self):
+              c = self.client()
+              try:
+                  self.daemon.close_archive_after_first_chunk = True
+                  status, _, body = c.request("POST", "/containers/create", body=json.dumps({"Image": "busybox"}).encode())
+                  container_id = json.loads(body)["Id"]
+                  chunks = [b"x" * 65536 for _ in range(2)]
+                  status, headers, body = c.send_chunked("PUT", f"/containers/{container_id}/archive?path=/x", {}, iter(chunks))
+                  self.assertEqual(status, 502)
+                  self.assertEqual(headers.get("connection"), "close")
+                  self.assertIn("connection closed", message_of(body))
               finally:
                   c.close()
 

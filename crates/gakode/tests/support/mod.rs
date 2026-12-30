@@ -969,27 +969,63 @@ pub async fn open_screen(service: &TermService, env: &Env, cols: u16, rows: u16)
 /// Adds `root` as a project through "SPC p r", then opens it unjailed through the documented
 /// confirmation ("SPC e E", then `y`). Leaves the screen on the project's own pane, ready.
 pub async fn open_project_unjailed(service: &TermService, term: &TermId, root: &Path) {
+    let root_text = root.display().to_string();
+
     send_keys(service, term, &["SPC", "p", "r"]).await;
     wait_for_screen(service, term, Duration::from_secs(5), |s| {
         s.contains("Add project directory")
     })
     .await;
-    type_line(service, term, &root.display().to_string()).await;
-    wait_for_screen(service, term, Duration::from_secs(10), |s| {
-        s.contains("ready")
+    type_line(service, term, &root_text).await;
+    let startup_screen = wait_for_screen(service, term, Duration::from_secs(10), |s| {
+        project_ready_mode(s, &root_text).is_some() && !s.contains("unjailed?")
+    })
+    .await;
+    let startup_mode = project_ready_mode(&startup_screen, &root_text)
+        .expect("startup project ready mode visible");
+
+    send_keys(service, term, &["SPC", "e", "E"]).await;
+    let prompt_screen = wait_for_screen(service, term, Duration::from_secs(5), |s| {
+        s.contains("unjailed?") && project_ready_mode(s, &root_text) == Some(startup_mode)
     })
     .await;
 
-    send_keys(service, term, &["SPC", "e", "E"]).await;
-    wait_for_screen(service, term, Duration::from_secs(5), |s| {
-        s.contains("unjailed?")
-    })
-    .await;
     send_keys(service, term, &["y"]).await;
     wait_for_screen(service, term, Duration::from_secs(5), |s| {
-        s.contains("ready")
+        project_ready_mode(s, &root_text) == Some(ProjectMode::Unjailed)
+            && !s.contains("unjailed?")
+            && s != prompt_screen
     })
     .await;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectMode {
+    Jailed,
+    Unjailed,
+}
+
+fn has_token(line: &str, token: &str) -> bool {
+    line.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+fn project_ready_mode(screen: &str, root_text: &str) -> Option<ProjectMode> {
+    if !screen.contains(root_text) {
+        return None;
+    }
+    screen.lines().find_map(|line| {
+        if !has_token(line, "ready") {
+            return None;
+        }
+        if has_token(line, "unjailed") {
+            return Some(ProjectMode::Unjailed);
+        }
+        if has_token(line, "jailed") {
+            return Some(ProjectMode::Jailed);
+        }
+        None
+    })
 }
 
 /// Sends each token (parsed the same way as a `Binding`'s `keys`, e.g. "SPC", "e", "y", "RET")

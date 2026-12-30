@@ -91,6 +91,7 @@ let
     DEVENV_LIMIT = 32 * 1024 * 1024
     CACERT = "__CACERT__"
     CLEANUP = 2.0
+    GROUP_POLL = 0.05
     SLOT_POLL = 0.5
     # gakode abandons a tool call after 120s without a response or progress notification.
     HEARTBEAT = 15.0
@@ -495,9 +496,22 @@ let
                 encoding_valid = False
             return {"text": text, "capturedBytes": len(data), "discardedBytes": discarded, "truncated": discarded > 0, "encodingValid": encoding_valid}
 
+        async def _wait_for_process_group_gone(self, pgid, timeout):
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    return True
+                now = time.monotonic()
+                if now >= deadline:
+                    return False
+                await asyncio.sleep(min(GROUP_POLL, deadline - now))
+
         async def _stop(self, process, tasks):
+            pgid = process.pid
             try:
-                os.killpg(process.pid, signal.SIGTERM)
+                os.killpg(pgid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             try:
@@ -508,10 +522,13 @@ let
             try:
                 await asyncio.wait_for(asyncio.shield(drains), CLEANUP)
             except asyncio.TimeoutError:
+                pass
+            if not await self._wait_for_process_group_gone(pgid, CLEANUP):
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                await self._wait_for_process_group_gone(pgid, CLEANUP)
             try:
                 await asyncio.wait_for(asyncio.shield(process.wait()), CLEANUP)
             except asyncio.TimeoutError:
