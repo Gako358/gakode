@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use gakode_contracts::{
@@ -277,6 +278,14 @@ fn cancelled_error() -> ModelError {
     }
 }
 
+fn cancelled_tool_result() -> ToolResult {
+    ToolResult {
+        status: ToolStatus::Cancelled,
+        content: Vec::new(),
+        display: None,
+    }
+}
+
 struct StepResult {
     parts: Vec<Part>,
     context_tokens: Option<u64>,
@@ -295,40 +304,91 @@ async fn run_tool_calls(
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
 ) -> Vec<Part> {
+    struct PendingCall {
+        call_id: gakode_core::CallId,
+        provider_id: String,
+    }
+
     let mut pending = Vec::with_capacity(calls.len());
-    for call in calls {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, call) in calls.into_iter().enumerate() {
         let gateway = Arc::clone(gateway);
         let ctx = Arc::clone(ctx);
         let cancel_for_call = cancel.clone();
-        let call_id = call.id.clone();
-        let provider_id = call.provider_id.clone();
-        let handle = tokio::spawn(async move { gateway.call(&ctx, call, cancel_for_call).await });
-        pending.push((call_id, provider_id, handle));
-    }
-
-    let mut parts = Vec::with_capacity(pending.len());
-    for (call_id, provider_id, mut handle) in pending {
-        let result = tokio::select! {
-            joined = &mut handle => match joined {
-                Ok(result) => result,
-                Err(_) => ToolResult::error("the tool call panicked"),
-            },
-            _ = async {
-                cancel.cancelled().await;
-                tokio::time::sleep(CANCEL_GRACE).await;
-            } => ToolResult {
-                status: ToolStatus::Cancelled,
-                content: Vec::new(),
-                display: None,
-            },
-        };
-        parts.push(Part::ToolOutput {
-            call_id,
-            provider_id,
-            result,
+        pending.push(PendingCall {
+            call_id: call.id.clone(),
+            provider_id: call.provider_id.clone(),
+        });
+        tasks.spawn(async move {
+            let result = std::panic::AssertUnwindSafe(gateway.call(&ctx, call, cancel_for_call))
+                .catch_unwind()
+                .await;
+            (index, result)
         });
     }
-    parts
+
+    let mut results: Vec<Option<ToolResult>> = vec![None; pending.len()];
+    let mut remaining = pending.len();
+    let mut cancel_deadline: Option<Instant> = None;
+
+    while remaining > 0 {
+        if let Some(deadline) = cancel_deadline {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            tokio::select! {
+                joined = tasks.join_next() => {
+                    let Some(joined) = joined else { break; };
+                    if let Ok((index, call_result)) = joined
+                        && results[index].is_none()
+                    {
+                        let result = match call_result {
+                            Ok(result) => result,
+                            Err(_) => ToolResult::error("the tool call panicked"),
+                        };
+                        results[index] = Some(result);
+                        remaining -= 1;
+                    }
+                }
+                _ = &mut sleep => break,
+            }
+        } else {
+            tokio::select! {
+                joined = tasks.join_next() => {
+                    let Some(joined) = joined else { break; };
+                    if let Ok((index, call_result)) = joined
+                        && results[index].is_none()
+                    {
+                        let result = match call_result {
+                            Ok(result) => result,
+                            Err(_) => ToolResult::error("the tool call panicked"),
+                        };
+                        results[index] = Some(result);
+                        remaining -= 1;
+                    }
+                }
+                _ = cancel.cancelled() => {
+                    cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
+                }
+            }
+        }
+    }
+
+    if remaining > 0 {
+        tasks.abort_all();
+    }
+
+    pending
+        .into_iter()
+        .zip(results)
+        .map(|(call, result)| Part::ToolOutput {
+            call_id: call.call_id,
+            provider_id: call.provider_id,
+            result: result.unwrap_or_else(cancelled_tool_result),
+        })
+        .collect()
 }
 
 #[async_trait]

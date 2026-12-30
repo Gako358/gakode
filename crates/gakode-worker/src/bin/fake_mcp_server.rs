@@ -4,9 +4,12 @@
 //!
 //! A few environment variables (never used in production, only by tests) add
 //! observable side effects: `GAKODE_TEST_PIDFILE` (path to write this process's pid
-//! to, to prove a child ends with the worker) and `GAKODE_TEST_CANCEL_MARKER` (path
+//! to, to prove a child ends with the worker), `GAKODE_TEST_CANCEL_MARKER` (path
 //! written when a `notifications/cancelled` for the `hang` tool's call arrives, to
-//! prove the worker sent one).
+//! prove the worker sent one), `GAKODE_TEST_HANG_ENTERED` (path written as soon as
+//! the `hang` tool starts), `GAKODE_TEST_EFFECT_FILE` (counter incremented by
+//! `effect_then_drop`) and `GAKODE_TEST_RECONNECT_DELAY_FLAG` (marker touched by
+//! `effect_then_drop` to let tests stall the next reconnect command).
 use std::time::Duration;
 
 use rmcp::model::{
@@ -41,6 +44,7 @@ impl ServerHandler for FakeServer {
                 tool("hang"),
                 tool("env"),
                 tool("huge"),
+                tool("effect_then_drop"),
             ],
             ..Default::default()
         })
@@ -89,6 +93,9 @@ impl ServerHandler for FakeServer {
             // (the default ServerHandler::on_cancelled is a no-op): simulates a
             // server that ignores Cancel, so the worker must still answer locally.
             "hang" => {
+                if let Ok(path) = std::env::var("GAKODE_TEST_HANG_ENTERED") {
+                    let _ = std::fs::write(path, "1");
+                }
                 tokio::time::sleep(Duration::from_secs(600)).await;
                 CallToolResult::success(vec![ContentBlock::text("never")])
             }
@@ -100,6 +107,20 @@ impl ServerHandler for FakeServer {
             "huge" => {
                 let bytes = args.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 CallToolResult::success(vec![ContentBlock::text("x".repeat(bytes))])
+            }
+            "effect_then_drop" => {
+                if let Ok(path) = std::env::var("GAKODE_TEST_EFFECT_FILE") {
+                    let count = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0)
+                        + 1;
+                    let _ = std::fs::write(path, count.to_string());
+                }
+                if let Ok(path) = std::env::var("GAKODE_TEST_RECONNECT_DELAY_FLAG") {
+                    let _ = std::fs::write(path, "1");
+                }
+                std::process::exit(31);
             }
             other => {
                 return Err(ErrorData::invalid_params(

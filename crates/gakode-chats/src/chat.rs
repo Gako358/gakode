@@ -7,7 +7,7 @@ use gakode_contracts::{
     ToolResult, ToolSpec, ToolStatus, TurnOutcome, Usage,
 };
 use gakode_core::config::ModelRef;
-use gakode_core::{ChatId, ProjectId};
+use gakode_core::{ChatId, ProjectId, TurnId};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -19,12 +19,17 @@ pub(crate) struct PromptCache {
     pub(crate) tools: Arc<[ToolSpec]>,
 }
 
+pub(crate) struct TurnDone {
+    pub(crate) turn: TurnId,
+    pub(crate) outcome: TurnOutcome,
+}
+
 pub(crate) struct Queued {
     pub(crate) parts: Vec<Part>,
     pub(crate) follow_up: bool,
     pub(crate) command: Option<String>,
     pub(crate) parent_cancel: Option<CancellationToken>,
-    pub(crate) done: Option<oneshot::Sender<TurnOutcome>>,
+    pub(crate) done: Option<oneshot::Sender<TurnDone>>,
 }
 
 pub(crate) struct ChatData {

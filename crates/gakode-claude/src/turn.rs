@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gakode_contracts::{
-    Message, ModelError, ModelErrorKind, Part, Role, ToolGateway, TurnEvent, TurnInput,
-    TurnOutcome, Usage,
+    COMPACT_PROMPT, Message, ModelError, ModelErrorKind, Part, Role, ToolGateway, TurnEvent,
+    TurnInput, TurnOutcome, Usage,
 };
 use gakode_core::Paths;
 use gakode_core::config::ProviderConfig;
@@ -230,20 +230,32 @@ async fn wait_for_init_bounded(
     }
 }
 
-fn input_blocks(input: &TurnInput, resuming: bool) -> Vec<WireBlock> {
+fn input_blocks(system: &str, history: &[Message], resuming: bool) -> Vec<WireBlock> {
+    let mut blocks = vec![WireBlock::Text {
+        text: protocol::system_prompt(system),
+    }];
+
     if resuming {
-        input
-            .history
-            .last()
-            .map(protocol::message_to_blocks)
-            .unwrap_or_default()
+        blocks.extend(
+            history
+                .last()
+                .map(protocol::message_to_blocks)
+                .unwrap_or_default(),
+        );
     } else {
-        input
-            .history
-            .iter()
-            .flat_map(protocol::message_to_blocks)
-            .collect()
+        blocks.extend(history.iter().flat_map(protocol::message_to_blocks));
     }
+    blocks
+}
+
+fn compact_input_blocks(system: &str, history: &[Message], resuming: bool) -> Vec<WireBlock> {
+    let mut blocks = input_blocks(system, history, resuming);
+    if !matches!(blocks.last(), Some(WireBlock::Text { text }) if text == COMPACT_PROMPT) {
+        blocks.push(WireBlock::Text {
+            text: COMPACT_PROMPT.to_string(),
+        });
+    }
+    blocks
 }
 
 async fn write_input_line(stdin: &mut ChildStdin, blocks: Vec<WireBlock>) -> Result<(), String> {
@@ -396,12 +408,9 @@ async fn attempt_turn(
         mcp_config: Some(mcp_config_path.clone()),
     };
 
-    write_private(
-        &prompt_path,
-        protocol::system_prompt(&input.system).as_bytes(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    write_private(&prompt_path, protocol::startup_prompt().as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     let config_json = mcp_config::render(self_exe, &socket_path);
     write_private(&mcp_config_path, config_json.to_string().as_bytes())
         .await
@@ -486,7 +495,7 @@ async fn exchange(
     events: &mpsc::Sender<TurnEvent>,
     cancel: &CancellationToken,
 ) -> Result<TurnOutcome, TurnError> {
-    write_input_line(stdin, input_blocks(input, resuming))
+    write_input_line(stdin, input_blocks(&input.system, &input.history, resuming))
         .await
         .map_err(TurnError::Other)?;
 
@@ -597,12 +606,9 @@ async fn attempt_compact(
         prompt: prompt_path.clone(),
         mcp_config: None,
     };
-    write_private(
-        &prompt_path,
-        protocol::system_prompt(&input.system).as_bytes(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    write_private(&prompt_path, protocol::startup_prompt().as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
 
     let spec = CommandSpec {
         program: &program,
@@ -644,9 +650,12 @@ async fn compact_exchange(
     resuming: bool,
     cancel: &CancellationToken,
 ) -> Result<String, TurnError> {
-    write_input_line(stdin, input_blocks(input, resuming))
-        .await
-        .map_err(TurnError::Other)?;
+    write_input_line(
+        stdin,
+        compact_input_blocks(&input.system, &input.history, resuming),
+    )
+    .await
+    .map_err(TurnError::Other)?;
     let mut summary = String::new();
     loop {
         tokio::select! {
@@ -794,5 +803,65 @@ mod tests {
 
         let _ = child.start_kill();
         let _ = child.wait().await;
+    }
+
+    fn text_message(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            parts: vec![Part::Text {
+                text: text.to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn resumed_turn_restores_current_system_context_with_only_last_history_message() {
+        let history = vec![
+            text_message(Role::User, "older user"),
+            text_message(Role::Assistant, "older assistant"),
+            text_message(Role::User, "latest user"),
+        ];
+
+        let blocks = input_blocks("current system", &history, true);
+
+        let Some(WireBlock::Text { text: system }) = blocks.first() else {
+            panic!("expected system prompt as first block");
+        };
+        assert!(system.contains("current system"));
+
+        let payload_texts: Vec<&str> = blocks
+            .iter()
+            .skip(1)
+            .filter_map(|block| match block {
+                WireBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(payload_texts, vec!["latest user"]);
+    }
+
+    #[test]
+    fn compact_payload_always_ends_with_compact_prompt_even_for_ordinary_history() {
+        let history = vec![
+            text_message(Role::User, "first user"),
+            text_message(Role::Assistant, "assistant reply"),
+            text_message(Role::User, "ordinary follow-up"),
+        ];
+
+        let blocks = compact_input_blocks("current system", &history, false);
+
+        let Some(WireBlock::Text { text }) = blocks.last() else {
+            panic!("expected a text block at end of compact payload");
+        };
+        assert_eq!(text, COMPACT_PROMPT);
+
+        let payload_texts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                WireBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(payload_texts.contains(&"ordinary follow-up"));
     }
 }

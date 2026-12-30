@@ -812,3 +812,565 @@ async fn run_subagent_limit_resume_and_failure_text() {
     assert_eq!(failed.status, ToolStatus::Error);
     assert_eq!(failed.text, "sub failed");
 }
+
+#[tokio::test]
+async fn run_subagent_limit_counts_children_not_running_primary() {
+    let agents = vec![common::lead_agent(), common::helper_agent()];
+    let config = serde_json::json!({
+        "defaultAgent": "lead",
+        "defaultProfile": "test",
+        "agentsFile": "/dev/null",
+        "agentsFileJailed": "/dev/null",
+        "agentsFileUnjailed": "/dev/null",
+        "providers": { "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null } },
+        "profiles": { "test": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": [] } },
+        "limits": { "maxParallelAgents": 1 },
+    });
+    let settings = test_settings(config, agents);
+    let project = common::make_project("chats-subagent-limit-running-primary");
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let slow = Arc::new(SlowEngine {
+        started: tokio::sync::Mutex::new(Some(started_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+    let rest = FakeEngine::new(vec![common::completed_step("child done")]);
+    let composed = Arc::new(ComposedEngine {
+        first: tokio::sync::Mutex::new(Some(slow)),
+        rest,
+    });
+    let native = composed as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+    let svc = ChatService::new(deps).expect("constructs");
+
+    let root = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+    svc.send(
+        &root,
+        vec![Part::Text {
+            text: "keep running".into(),
+        }],
+    )
+    .await
+    .expect("send root");
+    started_rx.await.expect("root turn started");
+
+    let cur = settings.current();
+    let mut ctx = test_ctx(cur, "lead");
+    ctx.project = project.id.clone();
+    ctx.chat = root.clone();
+    ctx.root_chat = root.clone();
+    ctx.profile = "test".into();
+
+    let report = svc
+        .run_subagent(
+            &ctx,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "child".into(),
+                activity: None,
+                chat_id: None,
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("one child should still run while the primary is running");
+    assert_eq!(report.status, ToolStatus::Ok);
+
+    release_tx.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn resumed_subagent_rejects_profile_mismatch() {
+    let agents = vec![common::lead_agent(), common::helper_agent()];
+    let config = serde_json::json!({
+        "defaultAgent": "lead",
+        "defaultProfile": "p1",
+        "agentsFile": "/dev/null",
+        "agentsFileJailed": "/dev/null",
+        "agentsFileUnjailed": "/dev/null",
+        "providers": { "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null } },
+        "profiles": {
+            "p1": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": [] },
+            "p2": { "default": { "model": "fake/model-b", "variant": null }, "agents": {}, "extraModels": ["fake/model-a"] }
+        }
+    });
+    let settings = test_settings(config, agents);
+    let project = common::make_project("chats-subagent-resume-mismatch");
+    let deps = common::make_deps(
+        settings.clone(),
+        &project,
+        vec![
+            common::completed_step("first"),
+            common::completed_step("second"),
+        ],
+        Vec::new(),
+    );
+    let svc = ChatService::new(deps).expect("constructs");
+
+    let root = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("p1".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+
+    let cur = settings.current();
+    let mut ctx = test_ctx(cur.clone(), "lead");
+    ctx.project = project.id.clone();
+    ctx.chat = root.clone();
+    ctx.root_chat = root.clone();
+    ctx.profile = "p1".into();
+
+    let first = svc
+        .run_subagent(
+            &ctx,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "first".into(),
+                activity: None,
+                chat_id: None,
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("first subagent run");
+
+    svc.update(
+        &root,
+        ChatChange::Profile {
+            profile: "p2".into(),
+        },
+    )
+    .await
+    .expect("parent switches profile");
+
+    ctx.settings = cur;
+    ctx.profile = "p2".into();
+    let resumed = svc
+        .run_subagent(
+            &ctx,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "resume".into(),
+                activity: None,
+                chat_id: Some(first.chat),
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(resumed, Err(ServiceError::Invalid { .. })),
+        "resumed child with a stale profile must be rejected, got {resumed:?}"
+    );
+}
+
+struct CancelledResumeEngine {
+    started: tokio::sync::Mutex<Option<oneshot::Sender<()>>>,
+    first_done: tokio::sync::Mutex<bool>,
+}
+
+#[async_trait::async_trait]
+impl TurnEngine for CancelledResumeEngine {
+    async fn run_turn(
+        &self,
+        _input: TurnInput,
+        _gateway: Arc<dyn ToolGateway>,
+        events: mpsc::Sender<TurnEvent>,
+        cancel: CancellationToken,
+    ) -> TurnOutcome {
+        let mut first_done = self.first_done.lock().await;
+        if !*first_done {
+            *first_done = true;
+            drop(first_done);
+            let _ = events
+                .send(common::committed_assistant("first answer"))
+                .await;
+            return TurnOutcome::Completed;
+        }
+        drop(first_done);
+        if let Some(tx) = self.started.lock().await.take() {
+            let _ = tx.send(());
+        }
+        cancel.cancelled().await;
+        TurnOutcome::Cancelled
+    }
+
+    async fn compact(
+        &self,
+        _input: TurnInput,
+        _cancel: CancellationToken,
+    ) -> Result<String, ModelError> {
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn resumed_subagent_cancelled_report_does_not_reuse_previous_turn_text() {
+    let settings = common::settings_for(
+        "test",
+        "fake",
+        "model-a",
+        vec![common::lead_agent(), common::helper_agent()],
+    );
+    let project = common::make_project("chats-subagent-cancelled-report");
+    let (started_tx, started_rx) = oneshot::channel();
+    let engine = Arc::new(CancelledResumeEngine {
+        started: tokio::sync::Mutex::new(Some(started_tx)),
+        first_done: tokio::sync::Mutex::new(false),
+    });
+    let native = engine as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+    let svc = ChatService::new(deps).expect("constructs");
+
+    let root = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+
+    let cur = settings.current();
+    let mut ctx = test_ctx(cur, "lead");
+    ctx.project = project.id.clone();
+    ctx.chat = root.clone();
+    ctx.root_chat = root.clone();
+    ctx.profile = "test".into();
+
+    let first = svc
+        .run_subagent(
+            &ctx,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "first".into(),
+                activity: None,
+                chat_id: None,
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("first run");
+    assert_eq!(first.text, "first answer");
+
+    let token = CancellationToken::new();
+    let svc2 = svc.clone();
+    let ctx2 = ctx.clone();
+    let chat_id = first.chat.clone();
+    let token2 = token.clone();
+    let resumed = tokio::spawn(async move {
+        svc2.run_subagent(
+            &ctx2,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "resume".into(),
+                activity: None,
+                chat_id: Some(chat_id),
+                model: None,
+                variant: None,
+            },
+            token2,
+        )
+        .await
+    });
+
+    started_rx.await.expect("resumed run started");
+    token.cancel();
+    let cancelled = resumed.await.unwrap().expect("resumed report");
+    assert_eq!(cancelled.status, ToolStatus::Cancelled);
+    assert_eq!(
+        cancelled.text, "",
+        "a cancelled resumed run must not report text from a previous turn"
+    );
+}
+
+#[tokio::test]
+async fn run_subagent_busy_preserves_existing_child_and_avoids_new_records() {
+    let agents = vec![common::lead_agent(), common::helper_agent()];
+    let config = serde_json::json!({
+        "defaultAgent": "lead",
+        "defaultProfile": "test",
+        "agentsFile": "/dev/null",
+        "agentsFileJailed": "/dev/null",
+        "agentsFileUnjailed": "/dev/null",
+        "providers": { "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null } },
+        "profiles": { "test": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": ["fake/model-b"] } },
+        "limits": { "maxParallelAgents": 1 },
+    });
+    let settings = test_settings(config, agents);
+    let project = common::make_project("chats-subagent-busy-no-mutate");
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let slow = Arc::new(SlowEngine {
+        started: tokio::sync::Mutex::new(Some(started_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+    let rest = FakeEngine::new(vec![common::completed_step("done")]);
+    let native = Arc::new(ComposedEngine {
+        first: tokio::sync::Mutex::new(Some(slow)),
+        rest,
+    }) as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+    let svc = ChatService::new(deps).expect("constructs");
+
+    let root = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+
+    let cur = settings.current();
+    let mut ctx = test_ctx(cur, "lead");
+    ctx.project = project.id.clone();
+    ctx.chat = root.clone();
+    ctx.root_chat = root.clone();
+    ctx.profile = "test".into();
+
+    let svc2 = svc.clone();
+    let ctx2 = ctx.clone();
+    let first = tokio::spawn(async move {
+        svc2.run_subagent(
+            &ctx2,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "long".into(),
+                activity: None,
+                chat_id: None,
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+    });
+    started_rx.await.expect("first started");
+
+    let mut child_id = None;
+    for _ in 0..20 {
+        child_id = svc
+            .watch()
+            .borrow()
+            .iter()
+            .find(|s| s.parent == Some(root.clone()))
+            .map(|s| s.id.clone());
+        if child_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let child_id = child_id.expect("child chat visible");
+
+    let resumed = svc
+        .run_subagent(
+            &ctx,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "resume".into(),
+                activity: None,
+                chat_id: Some(child_id.clone()),
+                model: Some(gakode_core::config::ModelRef {
+                    provider: "fake".into(),
+                    model: "model-b".into(),
+                }),
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(resumed, Err(ServiceError::Busy)),
+        "got {resumed:?}"
+    );
+
+    let before_count = svc
+        .watch()
+        .borrow()
+        .iter()
+        .filter(|s| s.parent == Some(root.clone()))
+        .count();
+    let extra = svc
+        .run_subagent(
+            &ctx,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "extra".into(),
+                activity: None,
+                chat_id: None,
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(extra, Err(ServiceError::Busy)), "got {extra:?}");
+    let after_count = svc
+        .watch()
+        .borrow()
+        .iter()
+        .filter(|s| s.parent == Some(root.clone()))
+        .count();
+    assert_eq!(
+        after_count, before_count,
+        "no phantom child chat must be created"
+    );
+
+    let child_summary = svc
+        .watch()
+        .borrow()
+        .iter()
+        .find(|s| s.id == child_id)
+        .cloned()
+        .expect("child summary present");
+    assert_eq!(
+        child_summary.model,
+        gakode_core::config::ModelRef {
+            provider: "fake".into(),
+            model: "model-a".into(),
+        },
+        "Busy resumed call must not mutate the running child model"
+    );
+
+    release_tx.send(()).unwrap();
+    let report = first.await.unwrap().expect("first report");
+    assert_eq!(report.status, ToolStatus::Ok);
+}
+
+#[tokio::test]
+async fn subagent_capacity_is_released_when_waiter_drops_after_child_completion() {
+    let agents = vec![common::lead_agent(), common::helper_agent()];
+    let config = serde_json::json!({
+        "defaultAgent": "lead",
+        "defaultProfile": "test",
+        "agentsFile": "/dev/null",
+        "agentsFileJailed": "/dev/null",
+        "agentsFileUnjailed": "/dev/null",
+        "providers": { "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null } },
+        "profiles": { "test": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": [] } },
+        "limits": { "maxParallelAgents": 1 },
+    });
+    let settings = test_settings(config, agents);
+    let project = common::make_project("chats-subagent-waiter-drop");
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let slow = Arc::new(SlowEngine {
+        started: tokio::sync::Mutex::new(Some(started_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+    let rest = FakeEngine::new(vec![common::completed_step("second")]);
+    let native = Arc::new(ComposedEngine {
+        first: tokio::sync::Mutex::new(Some(slow)),
+        rest,
+    }) as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+    let svc = ChatService::new(deps).expect("constructs");
+
+    let root = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+
+    let cur = settings.current();
+    let mut ctx = test_ctx(cur, "lead");
+    ctx.project = project.id.clone();
+    ctx.chat = root.clone();
+    ctx.root_chat = root.clone();
+    ctx.profile = "test".into();
+
+    let svc2 = svc.clone();
+    let ctx2 = ctx.clone();
+    let waiter = tokio::spawn(async move {
+        svc2.run_subagent(
+            &ctx2,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "first".into(),
+                activity: None,
+                chat_id: None,
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+    });
+    started_rx.await.expect("first child started");
+    waiter.abort();
+
+    release_tx.send(()).unwrap();
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        svc.run_subagent(
+            &ctx,
+            SpawnAgent {
+                agent: "helper".into(),
+                task: "second".into(),
+                activity: None,
+                chat_id: None,
+                model: None,
+                variant: None,
+            },
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("second child should not be blocked by a dropped waiter")
+    .expect("second child runs");
+    assert_eq!(second.status, ToolStatus::Ok);
+}

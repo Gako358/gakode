@@ -104,6 +104,8 @@ pub struct RecordingChats {
     board: Mutex<TaskBoard>,
     auto_edit: Mutex<bool>,
     subagent: Mutex<Result<SubagentReport, ServiceError>>,
+    subagent_calls: Mutex<u32>,
+    last_spawn: Mutex<Option<SpawnAgent>>,
     notices: Mutex<Vec<(ChatId, String)>>,
 }
 
@@ -113,6 +115,8 @@ impl RecordingChats {
             board: Mutex::new(TaskBoard::default()),
             auto_edit: Mutex::new(false),
             subagent: Mutex::new(Err(ServiceError::NotFound)),
+            subagent_calls: Mutex::new(0),
+            last_spawn: Mutex::new(None),
             notices: Mutex::new(Vec::new()),
         })
     }
@@ -123,6 +127,14 @@ impl RecordingChats {
 
     pub fn set_subagent(&self, report: Result<SubagentReport, ServiceError>) {
         *self.subagent.lock().unwrap() = report;
+    }
+
+    pub fn subagent_calls(&self) -> u32 {
+        *self.subagent_calls.lock().unwrap()
+    }
+
+    pub fn last_spawn(&self) -> Option<SpawnAgent> {
+        self.last_spawn.lock().unwrap().clone()
     }
 
     pub fn notices(&self) -> Vec<(ChatId, String)> {
@@ -178,9 +190,11 @@ impl Chats for RecordingChats {
     async fn run_subagent(
         &self,
         _parent: &ToolCtx,
-        _spawn: SpawnAgent,
+        spawn: SpawnAgent,
         _cancel: CancellationToken,
     ) -> Result<SubagentReport, ServiceError> {
+        *self.subagent_calls.lock().unwrap() += 1;
+        *self.last_spawn.lock().unwrap() = Some(spawn);
         self.subagent.lock().unwrap().clone()
     }
     async fn set_tasks(&self, _chat: &ChatId, board: TaskBoard) -> Result<(), ServiceError> {

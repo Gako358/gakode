@@ -9,8 +9,8 @@ use common::{
     write_script,
 };
 use gakode_contracts::{
-    OpenMode, ProjectState, ProjectSummary, Projects, ServiceError, StartFailureKind, WorkerError,
-    WorkerRequest,
+    FromWorker, OpenMode, ProjectState, ProjectSummary, Projects, ServiceError, StartFailureKind,
+    ToWorker, WorkerError, WorkerRequest, WorkerResponse,
 };
 use gakode_core::ProjectId;
 use gakode_projects::{Limits, ProjectService};
@@ -45,6 +45,56 @@ async fn wait_for<F: Fn(&ProjectState) -> bool>(
         }
         let _ = tokio::time::timeout(remaining, rx.changed()).await;
     }
+}
+
+fn response_frame_file(
+    dir: &Path,
+    name: &str,
+    id: u64,
+    response: WorkerResponse,
+) -> std::path::PathBuf {
+    let message = FromWorker::Response { id, response };
+    let json = serde_json::to_vec(&message).unwrap();
+    let mut buf = Vec::with_capacity(4 + json.len());
+    buf.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&json);
+    let path = dir.join(name);
+    std::fs::write(&path, buf).unwrap();
+    path
+}
+
+async fn wait_for_bytes(path: &Path, timeout: Duration) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(bytes) = std::fs::read(path)
+            && !bytes.is_empty()
+        {
+            return bytes;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {}", path.display());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn parse_to_worker_frames(bytes: &[u8]) -> Vec<ToWorker> {
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    while offset + 4 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        assert!(
+            offset + len <= bytes.len(),
+            "truncated frame payload: len={len}, remaining={}",
+            bytes.len().saturating_sub(offset)
+        );
+        let frame: ToWorker = serde_json::from_slice(&bytes[offset..offset + len]).unwrap();
+        frames.push(frame);
+        offset += len;
+    }
+    assert_eq!(offset, bytes.len(), "trailing bytes in worker dump");
+    frames
 }
 
 #[tokio::test]
@@ -411,6 +461,110 @@ async fn worker_calls_get_crashed_when_the_process_dies() {
         matches!(result, Err(WorkerError::Crashed { .. })),
         "{result:?}"
     );
+}
+
+/// M1-AC-11 R06: cancellation during startup/readiness wait must not dispatch,
+/// and a later request still works once the worker is ready.
+#[tokio::test]
+async fn cancelled_wait_does_not_dispatch_and_next_request_succeeds() {
+    let dir = TempDir::new("cancel-wait");
+    let worker = dir.path().join("worker.sh");
+    let launcher = dir.path().join("launcher.sh");
+    let ready = ready_frame_file(dir.path(), "ready.bin");
+    let context = response_frame_file(
+        dir.path(),
+        "context.bin",
+        1,
+        WorkerResponse::Context { files: Vec::new() },
+    );
+    let stdin_dump = dir.path().join("stdin.dump");
+    write_script(
+        &worker,
+        "#!/bin/sh\ncat \"$READY_FRAME\"\n: > \"$STDIN_DUMP\"\nwhile :; do\n  hdr=\"$(mktemp)\"\n  dd bs=1 count=4 of=\"$hdr\" status=none || true\n  hdr_bytes=$(wc -c < \"$hdr\")\n  if [ \"$hdr_bytes\" -lt 4 ]; then\n    cat \"$hdr\" >> \"$STDIN_DUMP\"\n    rm -f \"$hdr\"\n    exit 0\n  fi\n  cat \"$hdr\" >> \"$STDIN_DUMP\"\n  set -- $(od -An -N4 -t u1 \"$hdr\")\n  len=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))\n  rm -f \"$hdr\"\n\n  payload=\"$(mktemp)\"\n  dd bs=1 count=\"$len\" of=\"$payload\" status=none || true\n  cat \"$payload\" >> \"$STDIN_DUMP\"\n  payload_bytes=$(wc -c < \"$payload\")\n  if [ \"$payload_bytes\" -lt \"$len\" ]; then\n    rm -f \"$payload\"\n    exit 0\n  fi\n\n  if grep -aq '\"type\":\"request\"' \"$payload\"; then\n    rm -f \"$payload\"\n    cat \"$CONTEXT_FRAME\"\n    cat >> \"$STDIN_DUMP\"\n    exit 0\n  fi\n  rm -f \"$payload\"\ndone\n",
+    );
+    write_script(
+        &launcher,
+        "#!/bin/sh\nsleep 0.3\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n[ $# -gt 0 ] && shift\nexec \"$@\"\n",
+    );
+
+    let settings = settings_for(&worker, &launcher, true);
+    let service =
+        ProjectService::with_limits(settings, test_paths(dir.path()), fast_limits()).unwrap();
+    service.set_client_env(env_with(&[
+        ("READY_FRAME", &ready.display().to_string()),
+        ("CONTEXT_FRAME", &context.display().to_string()),
+        ("STDIN_DUMP", &stdin_dump.display().to_string()),
+    ]));
+
+    let root = project_root(dir.path(), true);
+    let id = service.open(root.clone(), OpenMode::Default).await.unwrap();
+
+    let cancel = CancellationToken::new();
+    let cancelled_call = {
+        let service = service.clone();
+        let id = id.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            service
+                .worker(&id, WorkerRequest::Context, None, cancel)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancel.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), cancelled_call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(cancelled, Err(WorkerError::Cancelled)),
+        "{cancelled:?}"
+    );
+
+    wait_for(
+        service.watch(),
+        &id,
+        |s| matches!(s, ProjectState::Ready),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    service.ready(&id).await.unwrap();
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        service.worker(&id, WorkerRequest::Context, None, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response, WorkerResponse::Context { files: Vec::new() });
+
+    let dumped = wait_for_bytes(&stdin_dump, Duration::from_secs(2)).await;
+    let frames = parse_to_worker_frames(&dumped);
+    assert_eq!(
+        frames.len(),
+        2,
+        "unexpected worker dispatch sequence: {frames:?}"
+    );
+    match &frames[0] {
+        ToWorker::Init { init } => {
+            assert_eq!(init.protocol, 1);
+            assert_eq!(init.project, id);
+            assert_eq!(init.root, root);
+            assert!(init.jailed);
+        }
+        other => panic!("expected init frame first, got {other:?}"),
+    }
+    match &frames[1] {
+        ToWorker::Request {
+            id: request_id,
+            req: WorkerRequest::Context,
+        } => {
+            assert_eq!(*request_id, 1);
+        }
+        other => panic!("expected single context request frame second, got {other:?}"),
+    }
 }
 
 /// Fix 5: a worker that crashes right after Ready must not restart forever.

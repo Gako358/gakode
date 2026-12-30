@@ -13,6 +13,8 @@ use gakode_contracts::{
 use gakode_core::config::ModelRef;
 use gakode_core::{ChatId, Paths, ProjectId};
 use serde_json::{Map, json};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -79,13 +81,28 @@ impl ToolGateway for SlowGateway {
 fn test_paths(name: &str) -> Paths {
     let short: String = name.chars().take(3).collect();
     let id = ChatId::new();
-    let unique = &id.as_str()[2..10];
+    // The UUIDv7 prefix is a timestamp shared across successive test runs.
+    let unique = &id.as_str()[id.as_str().len() - 12..];
     let state_base = std::env::temp_dir().join(format!("gc-{short}-{unique}"));
     Paths {
         config_file: state_base.join("config.json"),
         state_dir: state_base.join("state"),
         runtime_dir: PathBuf::from("/tmp").join(format!("gcr-{short}{unique}")),
     }
+}
+
+fn fixture_listener(paths: &Paths) -> UnixListener {
+    let bridge = paths.runtime_dir.join("bridge");
+    std::fs::create_dir_all(&bridge).unwrap();
+    UnixListener::bind(bridge.join("fixture.sock")).unwrap()
+}
+
+async fn fixture_ready(listener: &UnixListener) -> UnixStream {
+    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("fixture must report readiness")
+        .unwrap()
+        .0
 }
 
 fn fixture(
@@ -152,6 +169,18 @@ fn text_message(role: Role, text: &str) -> Message {
 /// files live under a directory per chat, so this walks one level down.
 fn read_marker(paths: &Paths) -> String {
     find_marker(&paths.runtime_dir.join("bridge")).unwrap_or_default()
+}
+
+fn read_marker_json(paths: &Paths) -> serde_json::Value {
+    serde_json::from_str(&read_marker(paths)).expect("expected a JSON marker")
+}
+
+fn marker_received_payload(marker: &str) -> &str {
+    marker
+        .split(" received=")
+        .nth(1)
+        .and_then(|tail| tail.split(" prompt=").next())
+        .unwrap_or_default()
 }
 
 fn find_marker(dir: &std::path::Path) -> Option<String> {
@@ -242,6 +271,120 @@ async fn extra_tool_in_init_fails_closed_without_sending_a_prompt() {
 }
 
 #[tokio::test]
+async fn project_text_is_withheld_until_init_rejects_an_invalid_tool_list() {
+    let sentinel = "WF-M1-T09-sentinel-invalid";
+    let paths = test_paths("siv");
+    let engine = ClaudeCodeEngine::new(
+        paths.clone(),
+        PathBuf::from("/nix/store/placeholder/bin/gakode"),
+    );
+    let mut input = fixture(
+        "gakode-test-sentinel-invalid-init",
+        vec![text_message(Role::User, "hello")],
+        None,
+    );
+    input.system = Arc::from(format!("project-text:{sentinel}"));
+    let (tx, rx) = mpsc::channel(32);
+    let listener = fixture_listener(&paths);
+    // Poll the turn first on this single-thread runtime. The fake holds init
+    // until the engine has yielded and we release its stdin probe.
+    let (outcome, ()) = tokio::join!(
+        biased;
+        engine.run_turn(input, Arc::new(NoTools), tx, CancellationToken::new()),
+        async { fixture_ready(&listener).await.write_all(b"?").await.unwrap() }
+    );
+
+    assert!(matches!(outcome, TurnOutcome::Failed { ref message } if message.contains("Bash")));
+    let marker = read_marker_json(&paths);
+    let args = marker["args"].as_array().unwrap();
+    let args_text = args
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!args_text.contains(sentinel), "{args_text}");
+    let prompt = marker["prompt"].as_str().unwrap();
+    assert!(!prompt.contains(sentinel), "{prompt}");
+    let stdin = marker["stdin"].as_str().unwrap();
+    assert!(stdin.is_empty(), "premature stdin: {stdin:?}");
+
+    let events = drain(rx).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::Committed { .. }))
+    );
+}
+
+#[tokio::test]
+async fn invalid_init_probe_records_even_a_partial_premature_write() {
+    let paths = test_paths("prb");
+    let listener = fixture_listener(&paths);
+    let chat = paths.runtime_dir.join("bridge/test");
+    std::fs::create_dir(&chat).unwrap();
+    let prompt = chat.join("test.prompt");
+    std::fs::write(&prompt, "startup").unwrap();
+    let mut fake = tokio::process::Command::new(env!("CARGO_BIN_EXE_fake-claude"))
+        .args([
+            "--model",
+            "gakode-test-sentinel-invalid-init",
+            "--system-prompt-file",
+        ])
+        .arg(prompt)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut probe = fixture_ready(&listener).await;
+    let mut stdin = fake.stdin.take().unwrap();
+    stdin.write_all(b"early sentinel").await.unwrap();
+    probe.write_all(b"?").await.unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), fake.wait_with_output())
+        .await
+        .expect("probe must not require a newline or EOF")
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(read_marker_json(&paths)["stdin"], "early sentinel");
+}
+
+#[tokio::test]
+async fn project_text_is_sent_over_stdin_only_after_a_validated_init() {
+    let sentinel = "WF-M1-T09-sentinel-valid";
+    let paths = test_paths("svl");
+    let engine = ClaudeCodeEngine::new(
+        paths.clone(),
+        PathBuf::from("/nix/store/placeholder/bin/gakode"),
+    );
+    let mut input = fixture(
+        "gakode-test-sentinel-valid",
+        vec![text_message(Role::User, "hello")],
+        None,
+    );
+    input.system = Arc::from(format!("project-text:{sentinel}"));
+    let (tx, rx) = mpsc::channel(32);
+    let outcome = engine
+        .run_turn(input, Arc::new(NoTools), tx, CancellationToken::new())
+        .await;
+
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let marker = read_marker_json(&paths);
+    let args = marker["args"].as_array().unwrap();
+    let args_text = args
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!args_text.contains(sentinel), "{args_text}");
+    let prompt = marker["prompt"].as_str().unwrap();
+    assert!(!prompt.contains(sentinel), "{prompt}");
+    let stdin = marker["stdin"].as_str().unwrap();
+    assert!(stdin.contains(sentinel), "{stdin}");
+
+    drop(drain(rx).await);
+}
+
+#[tokio::test]
 async fn resume_sends_only_the_last_message() {
     let paths = test_paths("res");
     let engine = ClaudeCodeEngine::new(
@@ -265,10 +408,11 @@ async fn resume_sends_only_the_last_message() {
     assert_eq!(outcome, TurnOutcome::Completed);
     drop(drain(rx).await);
     let marker_text = read_marker(&paths);
+    let received = marker_received_payload(&marker_text);
     assert!(marker_text.contains("resume=Some(\"prior-session\")"));
-    assert!(marker_text.contains("second"));
-    assert!(!marker_text.contains("first"));
-    assert!(!marker_text.contains("reply"));
+    assert!(received.contains("second"));
+    assert!(!received.contains("first"));
+    assert!(!received.contains("reply"));
 }
 
 #[tokio::test]
@@ -440,9 +584,10 @@ async fn a_stale_resume_retries_once_with_the_whole_history() {
             .any(|e| matches!(e, TurnEvent::Notice { text } if text.contains("retrying")))
     );
     let marker_text = read_marker(&paths);
+    let received = marker_received_payload(&marker_text);
     assert!(marker_text.contains("resume=None"), "{marker_text}");
-    assert!(marker_text.contains("first"), "{marker_text}");
-    assert!(marker_text.contains("second"), "{marker_text}");
+    assert!(received.contains("first"), "{marker_text}");
+    assert!(received.contains("second"), "{marker_text}");
 }
 
 #[tokio::test]
@@ -467,12 +612,13 @@ async fn compact_with_an_engine_state_resumes_and_sends_only_the_last_message() 
 
     assert_eq!(summary, "the summary");
     let marker_text = read_marker(&paths);
+    let received = marker_received_payload(&marker_text);
     assert!(
         marker_text.contains("resume=Some(\"to-compact\")"),
         "{marker_text}"
     );
-    assert!(marker_text.contains("please summarize"), "{marker_text}");
-    assert!(!marker_text.contains("first"), "{marker_text}");
+    assert!(received.contains("please summarize"), "{marker_text}");
+    assert!(!received.contains("first"), "{marker_text}");
 }
 
 #[tokio::test]
@@ -490,24 +636,19 @@ async fn cancelling_a_turn_also_kills_a_background_grandchild() {
     let (tx, rx) = mpsc::channel(32);
     let cancel = CancellationToken::new();
     let turn_cancel = cancel.clone();
+    let listener = fixture_listener(&paths);
     let handle = tokio::spawn(async move {
         engine
             .run_turn(input, Arc::new(NoTools), tx, turn_cancel)
             .await
     });
 
-    let pid: u32 = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(text) = find_child_pid(&paths) {
-                return text;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the grandchild pid must be written")
-    .parse()
-    .expect("the grandchild pid file must contain a number");
+    let grandchild = fixture_ready(&listener).await;
+    let pid = grandchild
+        .peer_cred()
+        .unwrap()
+        .pid()
+        .expect("grandchild PID");
     assert!(
         std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "the grandchild must be alive before cancellation"
@@ -528,24 +669,6 @@ async fn cancelling_a_turn_also_kills_a_background_grandchild() {
     .await
     .expect("the grandchild must die with the rest of the process group");
     drop(drain(rx).await);
-}
-
-fn find_child_pid(paths: &Paths) -> Option<String> {
-    fn walk(dir: &std::path::Path) -> Option<String> {
-        let entries = std::fs::read_dir(dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(found) = walk(&path) {
-                    return Some(found);
-                }
-            } else if path.extension().map(|e| e == "child-pid").unwrap_or(false) {
-                return std::fs::read_to_string(path).ok();
-            }
-        }
-        None
-    }
-    walk(&paths.runtime_dir.join("bridge"))
 }
 
 #[tokio::test]

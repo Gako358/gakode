@@ -371,8 +371,16 @@ fn a_response_reaches_the_pane_that_asked_even_after_focus_moves() {
     let mut app = start_requesting(60, 10);
     press(&mut app, "r"); // req-a (focused) requests
     let outbox = app.take_outbox();
-    assert_eq!(outbox.len(), 1, "the request should be queued");
-    let tag = outbox[0].0;
+    let tag = outbox
+        .iter()
+        .find_map(|(tag, req)| {
+            if matches!(req, ClientRequest::Status) {
+                Some(*tag)
+            } else {
+                None
+            }
+        })
+        .expect("the status request should be queued");
     press(&mut app, "o"); // focus moves to req-b
     app.complete(
         tag,
@@ -590,8 +598,17 @@ fn then_open_test(response: ClientResponse, expected_marker: &'static str) {
     // `Place::Current` replaces a view without the pane's rect changing size.
     press(&mut app, "o");
     let outbox = app.take_outbox();
-    assert_eq!(outbox.len(), 1);
-    app.complete(outbox[0].0, ClientResult::Ok { value: response });
+    let tag = outbox
+        .iter()
+        .find_map(|(tag, req)| {
+            if matches!(req, ClientRequest::Status) {
+                Some(*tag)
+            } else {
+                None
+            }
+        })
+        .expect("the status request should be queued");
+    app.complete(tag, ClientResult::Ok { value: response });
     let screen = app.screen(40, 10).join("\n");
     assert!(screen.contains(expected_marker), "screen was:\n{screen}");
     assert!(

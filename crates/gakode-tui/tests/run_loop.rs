@@ -15,14 +15,13 @@ use ratatui::layout::Rect;
 use serde_json::Value;
 use tokio::net::UnixListener;
 
-struct InertFixture;
+struct InertFixture {
+    spec: ViewSpec,
+}
 
 impl View for InertFixture {
     fn spec(&self) -> ViewSpec {
-        ViewSpec {
-            kind: "inert".to_string(),
-            arg: Value::Null,
-        }
+        self.spec.clone()
     }
     fn title(&self) -> String {
         "inert".to_string()
@@ -128,7 +127,14 @@ async fn run_loop_sends_watch_overview_and_catalog_at_start() {
         .expect("handshake should succeed");
 
     let mut registry = Registry::new();
-    registry.view("inert", |_| Box::new(InertFixture));
+    registry.view("inert", |_| {
+        Box::new(InertFixture {
+            spec: ViewSpec {
+                kind: "inert".to_string(),
+                arg: Value::Null,
+            },
+        })
+    });
     let app = gakode_tui::App::new(
         registry,
         ViewSpec {
@@ -300,5 +306,126 @@ fn push_overview_updates_cx_overview_rendercx_and_project() {
     assert!(
         screen.contains(&format!("cx-project={}", project_id.as_str())),
         "cx.project() should resolve the chat's project from the pushed Overview:\n{screen}"
+    );
+}
+
+#[tokio::test]
+async fn run_loop_sends_focus_requests_on_outer_focus_changes() {
+    use gakode_core::ChatId;
+
+    let dir = unique_dir("focus");
+    let socket_path = dir.join("daemon.sock");
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path).expect("bind test socket");
+
+    let focused_chat = ChatId::from("c-focused");
+    let focused_chat_for_server = focused_chat.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _addr) = listener.accept().await.expect("accept");
+        let (mut read_half, mut write_half) = stream.split();
+        let _hello: Option<ClientFrame> = read_frame(&mut read_half).await.expect("read hello");
+        let welcome = ServerFrame::Welcome {
+            protocol: PROTOCOL,
+            build: "test".to_string(),
+            exe: PathBuf::from("/bin/true"),
+            pid: 1,
+        };
+        write_frame(&mut write_half, &welcome)
+            .await
+            .expect("write welcome");
+
+        let mut saw_focus_lost = false;
+        while !saw_focus_lost {
+            let frame: Option<ClientFrame> =
+                read_frame(&mut read_half).await.expect("read request");
+            let Some(ClientFrame::Request { id, req }) = frame else {
+                break;
+            };
+            let result = match req {
+                ClientRequest::Catalog => ClientResult::Ok {
+                    value: ClientResponse::Catalog {
+                        catalog: Catalog::default(),
+                    },
+                },
+                ClientRequest::Focus {
+                    chat: Some(chat),
+                    active,
+                } if chat == focused_chat_for_server && !active => {
+                    saw_focus_lost = true;
+                    ClientResult::Ok {
+                        value: ClientResponse::Done,
+                    }
+                }
+                _ => ClientResult::Ok {
+                    value: ClientResponse::Done,
+                },
+            };
+            let resp = ServerFrame::Response { id, result };
+            write_frame(&mut write_half, &resp)
+                .await
+                .expect("write response");
+        }
+        saw_focus_lost
+    });
+
+    let paths = Paths {
+        config_file: dir.join("config.json"),
+        state_dir: dir.clone(),
+        runtime_dir: dir.clone(),
+    };
+    let client = Client::connect(&paths)
+        .await
+        .expect("handshake should succeed");
+
+    let mut registry = Registry::new();
+    registry.view("inert", |arg| {
+        let chat = arg
+            .get("chat")
+            .and_then(Value::as_str)
+            .map(ChatId::from)
+            .unwrap_or_default();
+        Box::new(InertFixture {
+            spec: ViewSpec::chat(&chat),
+        })
+    });
+    let app = gakode_tui::App::new(
+        registry,
+        ViewSpec {
+            kind: "inert".to_string(),
+            arg: serde_json::json!({"chat": focused_chat.as_str()}),
+        },
+        40,
+        10,
+        Key::from_str("C-SPC").unwrap(),
+    )
+    .expect("inert view registered");
+
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel(8);
+    let (_resize_tx, resize_rx) = tokio::sync::mpsc::channel(8);
+    let mut terminal = ratatui::Terminal::new(TestBackend::new(40, 10)).expect("test backend");
+
+    input_tx
+        .send(InputEvent::Focus { gained: false })
+        .await
+        .expect("queue focus lost event");
+
+    let run_result = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_loop(&mut terminal, client, app, input_rx, resize_rx),
+    )
+    .await
+    .expect("run_loop should exit after the daemon side closes");
+    assert!(
+        run_result.is_ok(),
+        "run_loop should not fail: {run_result:?}"
+    );
+
+    let saw_focus_lost = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server should not hang")
+        .expect("server task panicked");
+    assert!(
+        saw_focus_lost,
+        "run_loop must send ClientRequest::Focus with active=false on outer focus loss"
     );
 }

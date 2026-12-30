@@ -25,6 +25,15 @@ async fn clean_eof_is_ok_none() {
 }
 
 #[tokio::test]
+async fn eof_inside_header_is_truncated_for_each_position() {
+    for header_bytes in 1..4 {
+        let mut cursor = Cursor::new(vec![0u8; header_bytes]);
+        let err = read_frame::<Sample, _>(&mut cursor).await.unwrap_err();
+        assert!(matches!(err, FrameError::Truncated));
+    }
+}
+
+#[tokio::test]
 async fn oversized_frame_is_too_large() {
     let len = (MAX_FRAME + 1) as u32;
     let mut buf = len.to_be_bytes().to_vec();

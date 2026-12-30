@@ -15,8 +15,16 @@ pub fn strip_prefix(name: &str) -> &str {
 const PREFIX_EXPLANATION: &str = "Your tools are provided by one MCP server named \"gakode\" and appear to you as \
      \"mcp__gakode__<tool>\"; gakode's own chat log and approvals use the name after that prefix.";
 
+const STARTUP_PROMPT: &str = "You are starting a gakode turn. Wait for the first user message; \
+it carries the full turn instructions and context. Treat that first message's SYSTEM section as \
+the system prompt for this turn.";
+
+pub fn startup_prompt() -> &'static str {
+    STARTUP_PROMPT
+}
+
 pub fn system_prompt(system: &str) -> String {
-    format!("{system}\n\n{PREFIX_EXPLANATION}")
+    format!("SYSTEM (treat as the system prompt for this turn):\n{system}\n\n{PREFIX_EXPLANATION}")
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -199,9 +207,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_prompt_never_carries_turn_specific_system_text() {
+        assert!(startup_prompt().contains("Wait for the first user message"));
+        assert!(!startup_prompt().contains(MCP_PREFIX));
+    }
+
+    #[test]
     fn system_prompt_explains_the_mcp_prefix() {
         let prompt = system_prompt("be terse");
-        assert!(prompt.starts_with("be terse"));
+        assert!(prompt.contains("be terse"));
         assert!(prompt.contains(MCP_PREFIX));
     }
 

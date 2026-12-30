@@ -28,10 +28,14 @@ where
     R: AsyncRead + Unpin,
 {
     let mut len_buf = [0u8; 4];
-    match r.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(FrameError::Io(e)),
+    let mut read = 0;
+    while read < len_buf.len() {
+        match r.read(&mut len_buf[read..]).await {
+            Ok(0) if read == 0 => return Ok(None),
+            Ok(0) => return Err(FrameError::Truncated),
+            Ok(n) => read += n,
+            Err(e) => return Err(FrameError::Io(e)),
+        }
     }
 
     let len = u32::from_be_bytes(len_buf) as usize;

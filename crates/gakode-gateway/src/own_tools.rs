@@ -159,11 +159,22 @@ pub(crate) async fn spawn_agent(
         .get("chat_id")
         .and_then(Value::as_str)
         .map(ChatId::from);
-    let model = call
-        .args
-        .get("model")
-        .and_then(Value::as_str)
-        .and_then(parse_model_ref);
+    let model = match call.args.get("model") {
+        None => None,
+        Some(value) => {
+            let Some(model_ref) = value.as_str() else {
+                return ToolResult::error(
+                    "invalid model reference: expected provider/model string",
+                );
+            };
+            let Some(model) = parse_model_ref(model_ref) else {
+                return ToolResult::error(format!(
+                    "invalid model reference: {model_ref} (expected provider/model)"
+                ));
+            };
+            Some(model)
+        }
+    };
     let variant = call
         .args
         .get("variant")
@@ -198,6 +209,9 @@ pub(crate) async fn spawn_agent(
 
 fn parse_model_ref(s: &str) -> Option<ModelRef> {
     let (provider, model) = s.split_once('/')?;
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
     Some(ModelRef {
         provider: provider.to_string(),
         model: model.to_string(),

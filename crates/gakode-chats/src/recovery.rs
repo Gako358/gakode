@@ -100,10 +100,12 @@ fn rebuild(
                         ChatChange::Agent { agent } => {
                             d.agent = agent.clone();
                             d.prompt = None;
+                            apply_default_model_or_empty(d);
                         }
                         ChatChange::Profile { profile } => {
                             d.profile = profile.clone();
                             d.prompt = None;
+                            apply_default_model_or_empty(d);
                         }
                         ChatChange::AutoEdit { on } => {
                             svc.auto_edit
@@ -131,8 +133,7 @@ fn rebuild(
                 open_turn = Some(turn.clone());
                 pending_calls.clear();
                 if let Some(d) = &mut data {
-                    d.model = model.clone();
-                    d.variant = variant.clone();
+                    apply_turn_model_or_default_or_empty(d, model, variant.as_deref());
                 }
             }
             LogBody::Message { message, .. } => {
@@ -230,18 +231,8 @@ fn rebuild(
         return Ok(None);
     };
 
-    if data.model.provider.is_empty()
-        && data.model.model.is_empty()
-        && let Ok(choice) = gakode_policy::resolve_model(
-            &data.settings.config,
-            &data.profile,
-            &data.agent,
-            None,
-            None,
-        )
-    {
-        data.model = choice.model;
-        data.variant = choice.variant;
+    if data.model.provider.is_empty() && data.model.model.is_empty() {
+        apply_default_model_or_empty(&mut data);
     }
 
     if let Some(turn) = open_turn.take() {
@@ -289,6 +280,45 @@ fn rebuild(
         .or_insert(false);
 
     Ok(Some(new_cell(data)))
+}
+
+fn apply_default_model_or_empty(data: &mut ChatData) {
+    match gakode_policy::resolve_model(
+        &data.settings.config,
+        &data.profile,
+        &data.agent,
+        None,
+        None,
+    ) {
+        Ok(choice) => {
+            data.model = choice.model;
+            data.variant = choice.variant;
+        }
+        Err(_) => {
+            data.model = crate::chat::empty_model_ref();
+            data.variant = None;
+        }
+    }
+}
+
+fn apply_turn_model_or_default_or_empty(
+    data: &mut ChatData,
+    model: &gakode_core::config::ModelRef,
+    variant: Option<&str>,
+) {
+    match gakode_policy::resolve_model(
+        &data.settings.config,
+        &data.profile,
+        &data.agent,
+        Some(model),
+        variant,
+    ) {
+        Ok(choice) => {
+            data.model = choice.model;
+            data.variant = choice.variant;
+        }
+        Err(_) => apply_default_model_or_empty(data),
+    }
 }
 
 fn load_prompt(

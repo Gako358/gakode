@@ -1,10 +1,10 @@
 mod common;
 
 use common::*;
-use gakode_contracts::testing::FakeProjects;
+use gakode_contracts::testing::{FakeChats, FakeProjects};
 use gakode_contracts::{
-    AgentMode, Attention, DecideOutcome, Decision, HookOutcome, ToolCall, ToolGateway, ToolResult,
-    ToolStatus, WorkerRequest, WorkerResponse,
+    AgentMode, Attention, Chats, DecideOutcome, Decision, HookOutcome, ToolCall, ToolGateway,
+    ToolResult, ToolStatus, WorkerRequest, WorkerResponse,
 };
 use gakode_core::CallId;
 use gakode_core::config::ApprovalMode;
@@ -210,6 +210,47 @@ async fn step8_a_default_allow_tool_asks_when_the_path_is_outside_the_root() {
     assert_eq!(gateway.watch().borrow().len(), 1);
     cancel.cancel();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn auto_edit_runs_edit_tools_confined_when_the_path_is_inside_the_root() {
+    let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+    let settings = settings(json!({"approval": {"byDefault": "ask"}}), agents);
+    let seen_confine = Arc::new(Mutex::new(None));
+    let seen = seen_confine.clone();
+    let projects = FakeProjects::new(ready_empty(), move |req| match req {
+        WorkerRequest::Hooks { .. } => Ok(WorkerResponse::Hooks {
+            outcome: empty_outcome(),
+        }),
+        WorkerRequest::Tool { confine, .. } => {
+            *seen.lock().unwrap() = Some(*confine);
+            Ok(WorkerResponse::Tool {
+                result: ToolResult::text("ok"),
+            })
+        }
+        _ => panic!("unexpected request"),
+    });
+    let gateway = Gateway::new(projects);
+    let fake_chats = FakeChats::new();
+    fake_chats.set_auto_edit(true);
+    let chats_dyn: Arc<dyn Chats> = fake_chats;
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+
+    let ctx = ctx(&settings, "lead");
+    let path = ctx.root.join("src/lib.rs");
+    let call = call(
+        "gakode__edit_file",
+        json!({
+            "path": path.to_string_lossy(),
+            "original_content": "a",
+            "new_content": "b"
+        }),
+    );
+    let r = gateway.call(&ctx, call, CancellationToken::new()).await;
+
+    assert!(matches!(r.status, ToolStatus::Ok));
+    assert_eq!(*seen_confine.lock().unwrap(), Some(true));
+    assert_eq!(gateway.watch().borrow().len(), 0);
 }
 
 #[tokio::test]

@@ -29,6 +29,42 @@ pub fn gakode_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gakode"))
 }
 
+pub fn hang_entered_marker(cancel_marker: &Path) -> PathBuf {
+    cancel_marker.with_extension("entered")
+}
+
+pub async fn wait_for_marker(path: &Path, deadline: Instant, expected: &str) {
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    loop {
+        let present = path.exists();
+        assert!(Instant::now() < deadline, "{expected}: {}", path.display());
+        if present {
+            return;
+        }
+        poll.tick().await;
+    }
+}
+
+pub fn fake_mcp_server_exe() -> PathBuf {
+    let gakode = gakode_exe();
+    let mut candidates = Vec::new();
+    if let Some(dir) = gakode.parent() {
+        candidates.push(dir.join("fake_mcp_server"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("fake_mcp_server"));
+        }
+    }
+    for candidate in candidates {
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    panic!(
+        "fake_mcp_server binary not found beside {} (run workspace `cargo build` first)",
+        gakode.display()
+    );
+}
+
 /// A unique `sleep` duration (seconds, with a nanosecond-derived fraction) so
 /// `pgrep -f "sleep <this>"` cannot match a leftover process from another run.
 pub fn unique_sleep_seconds() -> String {
@@ -47,20 +83,25 @@ pub struct Env {
 
 impl Env {
     pub async fn new(model_server: SocketAddr) -> Self {
-        Self::build(model_server, "lead", "allow").await
+        Self::build(model_server, "lead", "allow", None).await
     }
 
     /// Like `new`, but with a default agent that has no disabled tools and an approval rule
     /// that actually asks (rather than auto-allowing everything), for tests that drive the
     /// real program through a pseudo terminal and need an approval to genuinely appear.
     pub async fn new_for_screen_test(model_server: SocketAddr) -> Self {
-        Self::build(model_server, "test-lead", "ask").await
+        Self::build(model_server, "test-lead", "ask", None).await
+    }
+
+    pub async fn new_with_mcp_cancel_marker(model_server: SocketAddr, marker: PathBuf) -> Self {
+        Self::build(model_server, "lead", "allow", Some(marker)).await
     }
 
     async fn build(
         model_server: SocketAddr,
         default_agent: &str,
         approval_by_default: &str,
+        mcp_cancel_marker: Option<PathBuf>,
     ) -> Self {
         let suffix = format!(
             "{}-{}",
@@ -83,6 +124,7 @@ impl Env {
             model_server,
             default_agent,
             approval_by_default,
+            mcp_cancel_marker.as_deref(),
         );
         write_credentials(&root);
         write_test_agents(&root);
@@ -417,6 +459,7 @@ fn write_config(
     model_server: SocketAddr,
     default_agent: &str,
     approval_by_default: &str,
+    mcp_cancel_marker: Option<&Path>,
 ) {
     let agents_dir = repo_root.join("assets/agents");
     let test_agents_dir = root.join("agents");
@@ -425,6 +468,18 @@ fn write_config(
     let agents_jailed = repo_root.join("assets/AGENTS-jail.md");
     let agents_unjailed = repo_root.join("assets/AGENTS-unjailed.md");
     let base_url = format!("http://{model_server}");
+    let mcp = match mcp_cancel_marker {
+        Some(marker) => serde_json::json!({
+            "fake": {
+                "command": [fake_mcp_server_exe()],
+                "env": {
+                    "GAKODE_TEST_HANG_ENTERED": hang_entered_marker(marker),
+                    "GAKODE_TEST_CANCEL_MARKER": marker
+                }
+            }
+        }),
+        None => serde_json::json!({}),
+    };
     let body = serde_json::json!({
         "schemaVersion": 1,
         "defaultAgent": default_agent,
@@ -458,7 +513,7 @@ fn write_config(
         },
         "approval": { "byDefault": approval_by_default, "deny": {}, "ask": {}, "allow": {} },
         "hooks": {},
-        "mcp": {},
+        "mcp": mcp,
         "projects": { "discover": [], "settings": {} },
         "notifications": {
             "approval": true, "question": true, "finished": true, "failed": true, "minTurnSeconds": 20
@@ -608,6 +663,7 @@ fn extract_arg(body: &str, key: &str) -> Option<String> {
 
 fn render_response(request_body: &str) -> String {
     let has_tool_result = request_body.contains("\"tool_result\"");
+    let has_spawn_agent = request_body.contains("gakode__spawn_agent");
 
     if request_body.contains("CONTINUE_TEST") {
         return text_response("ok");
@@ -653,6 +709,16 @@ fn render_response(request_body: &str) -> String {
             )])
         };
     }
+    if request_body.contains("CANCEL_MCP_TEST_FOLLOWUP") {
+        return text_response("follow up done after mcp cancel");
+    }
+    if request_body.contains("CANCEL_MCP_TEST") {
+        return if has_tool_result {
+            text_response("cancelled the mcp call")
+        } else {
+            tool_use_response(&[("cancel_mcp_call", "fake__hang", r#"{}"#)])
+        };
+    }
     if request_body.contains("CANCEL_TEST_FOLLOWUP") {
         return text_response("follow up done");
     }
@@ -676,7 +742,55 @@ fn render_response(request_body: &str) -> String {
         };
     }
 
-    if !request_body.contains("gakode__spawn_agent") {
+    if request_body.contains("SHIPPED_LEAD_WORKFLOW ship-a") && !has_spawn_agent {
+        return if has_tool_result {
+            text_response("child-a-done-sentinel")
+        } else {
+            tool_use_response(&[
+                (
+                    "ship_a_read",
+                    "gakode__read_file",
+                    r#"{"path":"README.md"}"#,
+                ),
+                (
+                    "ship_a_edit",
+                    "gakode__edit_file",
+                    r#"{"path":"NOTES.md","original_content":"sentinel-cafe\n","new_content":"updated\n","all_occurrences":false}"#,
+                ),
+            ])
+        };
+    }
+    if request_body.contains("SHIPPED_LEAD_WORKFLOW ship-b") && !has_spawn_agent {
+        return if has_tool_result {
+            text_response("child-b-done-sentinel")
+        } else {
+            tool_use_response(&[(
+                "ship_b_shell",
+                "gakode__shell_command",
+                r#"{"command":"touch shell-effect.marker"}"#,
+            )])
+        };
+    }
+    if request_body.contains("SHIPPED_LEAD_WORKFLOW") && has_spawn_agent {
+        return if has_tool_result {
+            text_response("delegated workflow complete")
+        } else {
+            tool_use_response(&[
+                (
+                    "spawn_agent_a",
+                    "gakode__spawn_agent",
+                    r#"{"agent":"implementor","task":"SHIPPED_LEAD_WORKFLOW ship-a"}"#,
+                ),
+                (
+                    "spawn_agent_b",
+                    "gakode__spawn_agent",
+                    r#"{"agent":"implementor","task":"SHIPPED_LEAD_WORKFLOW ship-b"}"#,
+                ),
+            ])
+        };
+    }
+
+    if !has_spawn_agent {
         return text_response("sub-agent report: ok");
     }
     if has_tool_result {

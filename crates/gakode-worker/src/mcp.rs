@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, ServerResult,
+    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientJsonRpcMessage,
+    ClientRequest, ServerJsonRpcMessage, ServerResult,
 };
 use rmcp::service::{PeerRequestOptions, RunningService, ServiceError};
-use rmcp::transport::TokioChildProcess;
+use rmcp::transport::{TokioChildProcess, Transport};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +22,8 @@ use gakode_contracts::{McpStatus, ToolContent, ToolResult, ToolSpec, ToolStatus,
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const HARD_LIMIT: Duration = Duration::from_secs(35 * 60);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RECONNECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 const PARTIAL_OUTPUT_DIR: &str = "/tmp/gakode";
 
 #[derive(Clone)]
@@ -47,6 +50,45 @@ struct CallLimits {
     max_bytes: usize,
 }
 
+// Until discovery succeeds, return the process to the reconnect attempt on drop.
+// rmcp drops the transport directly during initialization, but a running service
+// calls close first, which normally gives a stalled process two 3s grace periods.
+struct ReconnectTransport {
+    inner: Option<(TokioChildProcess, oneshot::Sender<TokioChildProcess>)>,
+}
+
+impl Transport<RoleClient> for ReconnectTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: ClientJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.as_mut().expect("live transport").0.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        let (process, _) = self.inner.as_mut().expect("live transport");
+        process.receive().await
+    }
+
+    async fn close(&mut self) -> std::io::Result<()> {
+        let (process, reclaim) = self.inner.as_mut().expect("live transport");
+        if reclaim.is_closed() {
+            process.graceful_shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReconnectTransport {
+    fn drop(&mut self) {
+        if let Some((process, reclaim)) = self.inner.take() {
+            let _ = reclaim.send(process);
+        }
+    }
+}
+
 pub struct McpClient {
     name: String,
     service: RunningService<RoleClient, ()>,
@@ -54,6 +96,14 @@ pub struct McpClient {
 
 impl McpClient {
     pub async fn connect(name: String, target: &McpTarget) -> Result<Self, String> {
+        Self::connect_inner(name, target, None).await
+    }
+
+    async fn connect_inner(
+        name: String,
+        target: &McpTarget,
+        reclaim: Option<oneshot::Sender<TokioChildProcess>>,
+    ) -> Result<Self, String> {
         let service = match target {
             McpTarget::Spawn { command, env } => {
                 let (program, rest) = command
@@ -71,7 +121,15 @@ impl McpClient {
                     .max_line_length(2 * gakode_core::MAX_FRAME)
                     .spawn()
                     .map_err(|e| e.to_string())?;
-                ().serve(transport).await.map_err(|e| e.to_string())?
+                if let Some(reclaim) = reclaim {
+                    ().serve(ReconnectTransport {
+                        inner: Some((transport, reclaim)),
+                    })
+                    .await
+                } else {
+                    ().serve(transport).await
+                }
+                .map_err(|e| e.to_string())?
             }
             McpTarget::Socket { path } => {
                 let stream = UnixStream::connect(path).await.map_err(|e| e.to_string())?;
@@ -220,6 +278,27 @@ fn map_result(result: rmcp::model::CallToolResult, max_bytes: usize, call_id: &s
     }
 }
 
+async fn cleanup_reconnect_process(
+    server_name: String,
+    process: oneshot::Receiver<TokioChildProcess>,
+) {
+    let Ok(process) = process.await else {
+        return;
+    };
+    let Some(mut child) = process.into_inner() else {
+        return;
+    };
+    if let Err(e) = child.start_kill()
+        && e.kind() != std::io::ErrorKind::InvalidInput
+    {
+        tracing::warn!(%server_name, %e, "failed to kill reconnect process group");
+        return;
+    }
+    if let Err(e) = child.wait().await {
+        tracing::warn!(%server_name, %e, "failed to reap reconnect process group");
+    }
+}
+
 struct McpServer {
     target: McpTarget,
     client: Option<Arc<McpClient>>,
@@ -343,25 +422,22 @@ impl McpPool {
             })));
         };
         match client
-            .call(&short, args.clone(), call_id, cancel.clone(), self.limits)
+            .call(&short, args, call_id, cancel.clone(), self.limits)
             .await
         {
             Ok(result) => Some(CallEvent::Result(Ok(result))),
             Err(CallError::Cancelled) => Some(CallEvent::Result(Err(WorkerError::Cancelled))),
             Err(CallError::Timeout) => Some(CallEvent::Result(Err(WorkerError::Timeout))),
-            Err(CallError::Disconnected(cause)) => Some(
-                self.reconnect(&server_name, &short, args, call_id, cancel, cause)
-                    .await,
-            ),
+            Err(CallError::Disconnected(cause)) => {
+                Some(self.reconnect(&server_name, &client, cancel, cause).await)
+            }
         }
     }
 
     async fn reconnect(
         &self,
         server_name: &str,
-        short: &str,
-        args: Value,
-        call_id: &str,
+        dropped: &Arc<McpClient>,
         cancel: CancellationToken,
         cause: String,
     ) -> CallEvent {
@@ -370,47 +446,84 @@ impl McpPool {
             let Some(server) = servers.get_mut(server_name) else {
                 return CallEvent::Result(Err(WorkerError::Crashed { message: cause }));
             };
-            if server.reconnected {
-                server.client = None;
-                server.tools = Vec::new();
+            // A parallel call may report the old drop after its replacement is live.
+            if server.reconnected
+                || !server
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, dropped))
+            {
                 return CallEvent::Result(Err(WorkerError::Crashed { message: cause }));
             }
             server.reconnected = true;
+            server.client = None;
+            server.tools.clear();
             server.target.clone()
         };
-        let notice_prefix = format!("mcp {server_name} reconnected after a drop");
-        let (client, tools, reconnect_ok) =
-            match McpClient::connect(server_name.to_string(), &target).await {
-                Ok(client) => {
-                    let tools = client.list_tools().await.unwrap_or_default();
-                    (Some(Arc::new(client)), tools, true)
-                }
-                Err(_) => (None, Vec::new(), false),
-            };
-        let result = match &client {
-            Some(client) => match client.call(short, args, call_id, cancel, self.limits).await {
-                Ok(result) => Ok(result),
-                Err(CallError::Cancelled) => Err(WorkerError::Cancelled),
-                Err(CallError::Timeout) => Err(WorkerError::Timeout),
-                Err(CallError::Disconnected(message)) => Err(WorkerError::Crashed { message }),
+        let (reclaim, process) = oneshot::channel();
+        let reconnect_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(WorkerError::Cancelled),
+            reconnect = tokio::time::timeout(RECONNECT_TIMEOUT, async {
+                let client = McpClient::connect_inner(server_name.to_string(), &target, Some(reclaim)).await?;
+                let tools = client.list_tools().await?;
+                Ok::<_, String>((Arc::new(client), tools))
+            }) => match reconnect {
+                Ok(result) => result.map_err(|message| WorkerError::Crashed {
+                    message: format!("mcp {server_name} failed to reconnect: {message}"),
+                }),
+                Err(_) => Err(WorkerError::Crashed {
+                    message: format!("mcp {server_name} reconnect timed out after a drop: {cause}"),
+                }),
             },
-            None => Err(WorkerError::Crashed {
-                message: format!("mcp {server_name} failed to reconnect: {cause}"),
-            }),
         };
-        let all_tools = {
-            let mut servers = self.servers.lock().await;
-            if let Some(server) = servers.get_mut(server_name) {
-                server.client = client;
-                server.tools = tools;
-                server.reconnected = !reconnect_ok;
+        let (error, outcome) = match reconnect_result {
+            Ok((client, tools)) => {
+                drop(process);
+                let mut servers = self.servers.lock().await;
+                if let Some(server) = servers.get_mut(server_name) {
+                    server.client = Some(client);
+                    server.tools = tools;
+                    server.reconnected = false;
+                }
+                (
+                    WorkerError::Crashed {
+                        message: format!(
+                            "mcp {server_name} dropped response: {cause}; operation not replayed"
+                        ),
+                    },
+                    "reconnected",
+                )
             }
-            servers.values().flat_map(|s| s.tools.clone()).collect()
+            Err(error) => {
+                let cleanup =
+                    tokio::spawn(cleanup_reconnect_process(server_name.to_string(), process));
+                match tokio::time::timeout(RECONNECT_CLEANUP_TIMEOUT, cleanup).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(join_error)) => {
+                        tracing::warn!(%server_name, %join_error, "reconnect cleanup task failed");
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            %server_name,
+                            "reconnect cleanup timed out; continuing in background"
+                        );
+                    }
+                }
+                let outcome = if matches!(error, WorkerError::Cancelled) {
+                    "reconnect cancelled"
+                } else {
+                    "reconnect failed"
+                };
+                (error, outcome)
+            }
         };
         CallEvent::Reconnected {
-            result,
-            tools: all_tools,
-            notice: format!("{notice_prefix}; messages sent while it was down are lost"),
+            result: Err(error),
+            tools: self.all_tools().await,
+            notice: format!(
+                "mcp {server_name} {outcome} after a drop; messages sent while it was down are lost"
+            ),
         }
     }
 }

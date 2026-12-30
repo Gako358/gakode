@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use gakode_core::{AttentionId, ChatId, ProjectId};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::{ChatCell, ChatData, Queued, new_cell};
+use crate::chat::{ChatCell, ChatData, Queued, TurnDone, new_cell};
 use crate::recovery;
 
 pub struct ChatDeps {
@@ -31,11 +31,50 @@ pub struct ChatService {
     pub(crate) deps: ChatDeps,
     pub(crate) chats: RwLock<HashMap<ChatId, Arc<ChatCell>>>,
     pub(crate) auto_edit: Mutex<HashMap<ChatId, bool>>,
+    pub(crate) running_subagents: Mutex<HashSet<ChatId>>,
     pub(crate) summaries_tx: watch::Sender<Vec<ChatSummary>>,
     // Keeping one receiver alive is not required by tokio::sync::watch, but costs nothing
     // and removes any doubt about send() on a sender with zero subscribers.
     _summaries_rx: watch::Receiver<Vec<ChatSummary>>,
     pub(crate) self_weak: OnceLock<Weak<ChatService>>,
+}
+
+pub(crate) struct SubagentSlot {
+    service: Arc<ChatService>,
+    id: ChatId,
+}
+
+impl Drop for SubagentSlot {
+    fn drop(&mut self) {
+        self.service
+            .running_subagents
+            .lock()
+            .unwrap()
+            .remove(&self.id);
+    }
+}
+
+struct CompactGuard<'a> {
+    service: &'a ChatService,
+    cell: Arc<ChatCell>,
+}
+
+impl Drop for CompactGuard<'_> {
+    fn drop(&mut self) {
+        let next = {
+            let mut data = self.cell.data.lock().unwrap();
+            data.cancel = None;
+            data.running = !data.queue.is_empty();
+            if !matches!(data.state, ChatState::Failed { .. }) {
+                data.state = ChatState::Idle;
+            }
+            data.running.then(|| data.id.clone())
+        };
+        if let Some(id) = next {
+            tokio::spawn(crate::turn::drive(self.service.arc(), id, None));
+        }
+        self.service.refresh_summaries();
+    }
 }
 
 impl ChatService {
@@ -45,6 +84,7 @@ impl ChatService {
             deps,
             chats: RwLock::new(HashMap::new()),
             auto_edit: Mutex::new(HashMap::new()),
+            running_subagents: Mutex::new(HashSet::new()),
             summaries_tx: tx,
             _summaries_rx: rx,
             self_weak: OnceLock::new(),
@@ -204,9 +244,7 @@ impl ChatService {
         };
         self.refresh_summaries();
         if should_spawn {
-            let svc = self.arc();
-            let id = id.clone();
-            tokio::spawn(async move { crate::turn::drive(svc, id).await });
+            tokio::spawn(crate::turn::drive(self.arc(), id.clone(), None));
         }
     }
 
@@ -230,6 +268,17 @@ impl ChatService {
         data.prompt = None;
         data.engine_state = None;
         Ok(())
+    }
+
+    fn reserve_subagent_slot(&self, id: &ChatId, limit: u32) -> Result<SubagentSlot, ServiceError> {
+        let mut running = self.running_subagents.lock().unwrap();
+        if running.len() >= limit as usize || !running.insert(id.clone()) {
+            return Err(ServiceError::Busy);
+        }
+        Ok(SubagentSlot {
+            service: self.arc(),
+            id: id.clone(),
+        })
     }
 }
 
@@ -329,13 +378,12 @@ impl Chats for ChatService {
         // this moment is dropped (it was part of the flow being stopped). Anything the user
         // sends after cancel() returns queues normally and runs once the cancelled turn's
         // bookkeeping finishes.
-        let token = {
+        {
             let mut data = cell.data.lock().unwrap();
             data.queue.clear();
-            data.cancel.clone()
-        };
-        if let Some(t) = token {
-            t.cancel();
+            if let Some(token) = &data.cancel {
+                token.cancel();
+            }
         }
         self.refresh_summaries();
         Ok(())
@@ -423,10 +471,22 @@ impl Chats for ChatService {
 
     async fn compact(&self, chat: &ChatId) -> Result<(), ServiceError> {
         let cell = self.cell(chat).ok_or(ServiceError::NotFound)?;
-        if cell.data.lock().unwrap().running {
-            return Err(ServiceError::Busy);
-        }
-        self.run_compaction(&cell, chat).await
+        let token = {
+            let mut data = cell.data.lock().unwrap();
+            if data.running {
+                return Err(ServiceError::Busy);
+            }
+            let token = CancellationToken::new();
+            data.running = true;
+            data.cancel = Some(token.clone());
+            token
+        };
+        let guard = CompactGuard {
+            service: self,
+            cell,
+        };
+        self.refresh_summaries();
+        self.run_compaction(&guard.cell, chat, token).await
     }
 
     async fn request_compaction(&self, chat: &ChatId, summary: String) -> Result<(), ServiceError> {
@@ -590,37 +650,45 @@ impl Chats for ChatService {
         let engine = settings
             .engine_kind(&choice.model)
             .unwrap_or(EngineKind::Native);
+        let sub_id = spawn.chat_id.clone().unwrap_or_default();
 
-        // Above the limit, fail at once; it never queues, because a waiting verifier could
-        // deadlock.
         let limit = settings.config.limits.max_parallel_agents;
-        let running = self
-            .chats
-            .read()
-            .unwrap()
-            .values()
-            .filter(|c| c.data.lock().unwrap().running)
-            .count() as u32;
-        if running >= limit {
-            return Err(ServiceError::Busy);
-        }
+        let slot = self.reserve_subagent_slot(&sub_id, limit)?;
+        let (done_tx, done_rx) = oneshot::channel();
+        let first = Queued {
+            parts: vec![Part::Text {
+                text: spawn.task.clone(),
+            }],
+            follow_up: false,
+            command: None,
+            parent_cancel: Some(cancel),
+            done: Some(done_tx),
+        };
 
-        let cell = if let Some(existing_id) = spawn.chat_id.clone() {
-            let cell = self.cell(&existing_id).ok_or(ServiceError::NotFound)?;
-            {
-                let mut data = cell.data.lock().unwrap();
-                if data.root_chat != parent.root_chat || data.agent != spawn.agent {
-                    return Err(ServiceError::Invalid {
-                        message: "resumed chat must share root chat and agent".into(),
-                    });
-                }
-                // A resumed sub-agent follows the same model rules as a new one.
-                data.model = choice.model.clone();
-                data.variant = choice.variant.clone();
+        if spawn.chat_id.is_some() {
+            let cell = self.cell(&sub_id).ok_or(ServiceError::NotFound)?;
+            let mut data = cell.data.lock().unwrap();
+            if data.running {
+                return Err(ServiceError::Busy);
             }
-            cell
+            if data.root_chat != parent.root_chat || data.agent != spawn.agent {
+                return Err(ServiceError::Invalid {
+                    message: "resumed chat must share root chat and agent".into(),
+                });
+            }
+            if data.profile != parent.profile || data.engine != engine {
+                return Err(ServiceError::Invalid {
+                    message: "resumed chat must match profile and engine".into(),
+                });
+            }
+            // A resumed sub-agent follows the same model rules as a new one.
+            data.settings = settings.clone();
+            data.model = choice.model.clone();
+            data.variant = choice.variant.clone();
+            data.prompt = None;
+            data.running = true;
+            data.queue.push_back(first);
         } else {
-            let id = ChatId::new();
             let (root, jailed) = self
                 .project_info(&parent.project)
                 .ok_or(ServiceError::NotFound)?;
@@ -629,7 +697,7 @@ impl Chats for ChatService {
                 .deps
                 .store
                 .create(
-                    &id,
+                    &sub_id,
                     LogBody::ChatCreated {
                         project: parent.project.clone(),
                         root: root.clone(),
@@ -641,8 +709,8 @@ impl Chats for ChatService {
                     },
                 )
                 .map_err(crate::io_err)?;
-            let data = ChatData::new(
-                id.clone(),
+            let mut data = ChatData::new(
+                sub_id.clone(),
                 parent.project.clone(),
                 root,
                 jailed,
@@ -658,56 +726,56 @@ impl Chats for ChatService {
                 choice.model.clone(),
                 choice.variant.clone(),
             );
-            let cell = new_cell(data);
-            self.chats.write().unwrap().insert(id.clone(), cell.clone());
-            cell
-        };
+            data.running = true;
+            data.queue.push_back(first);
+            self.chats
+                .write()
+                .unwrap()
+                .insert(sub_id.clone(), new_cell(data));
+        }
 
-        let sub_id = cell.data.lock().unwrap().id.clone();
-        let (done_tx, done_rx) = oneshot::channel();
-        let parts = vec![Part::Text {
-            text: spawn.task.clone(),
-        }];
-        self.enqueue(
-            &cell,
-            &sub_id,
-            Queued {
-                parts,
-                follow_up: false,
-                command: None,
-                parent_cancel: Some(cancel),
-                done: Some(done_tx),
-            },
-        );
+        tokio::spawn(crate::turn::drive(self.arc(), sub_id.clone(), Some(slot)));
         self.refresh_summaries();
 
-        let outcome = done_rx.await.unwrap_or(TurnOutcome::Cancelled);
+        let TurnDone { turn, outcome } = done_rx.await.unwrap_or(TurnDone {
+            turn: gakode_core::TurnId::new(),
+            outcome: TurnOutcome::Cancelled,
+        });
 
         // A failed sub-agent reports its error text to the parent, not whatever partial
         // assistant text (if any) happened to be committed before it failed.
         let text = match &outcome {
             TurnOutcome::Failed { message } => message.clone(),
-            _ => {
-                let data = cell.data.lock().unwrap();
-                data.history
-                    .iter()
-                    .rev()
-                    .find(|m| matches!(m.role, Role::Assistant))
-                    .map(|m| {
-                        m.parts
-                            .iter()
-                            .filter_map(|p| {
-                                if let Part::Text { text } = p {
-                                    Some(text.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("")
+            _ => self
+                .read_blocking(&sub_id)
+                .await
+                .ok()
+                .and_then(|records| {
+                    records.into_iter().rev().find_map(|r| match r.body {
+                        LogBody::Message { turn: t, message } if t == turn => {
+                            if matches!(message.role, Role::Assistant) {
+                                Some(
+                                    message
+                                        .parts
+                                        .into_iter()
+                                        .filter_map(|p| {
+                                            if let Part::Text { text } = p {
+                                                Some(text)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(""),
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     })
-                    .unwrap_or_default()
-            }
+                })
+                .unwrap_or_default(),
         };
         let status = match outcome {
             TurnOutcome::Completed => ToolStatus::Ok,
@@ -834,5 +902,298 @@ fn state_group(state: &ChatState) -> u8 {
         | ChatState::RateLimited { .. }
         | ChatState::Compacting => 2,
         ChatState::Idle | ChatState::Interrupted => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gakode_contracts::testing::*;
+    use gakode_contracts::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    #[derive(Default)]
+    struct Engine {
+        calls: AtomicUsize,
+        entered: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait]
+    impl TurnEngine for Engine {
+        async fn run_turn(
+            &self,
+            _: TurnInput,
+            _: Arc<dyn ToolGateway>,
+            _: mpsc::Sender<TurnEvent>,
+            _: CancellationToken,
+        ) -> TurnOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.resume.notified().await;
+            TurnOutcome::Completed
+        }
+
+        async fn compact(
+            &self,
+            _: TurnInput,
+            cancel: CancellationToken,
+        ) -> Result<String, ModelError> {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = self.resume.notified() => Ok("summary".into()),
+                _ = cancel.cancelled() => Err(ModelError {
+                    kind: ModelErrorKind::Cancelled,
+                    status: None,
+                    message: "cancelled".into(),
+                }),
+            }
+        }
+    }
+
+    async fn fixture() -> (Arc<ChatService>, ToolCtx, Arc<Engine>) {
+        let agent = |name: &str, mode| AgentDef {
+            name: name.into(),
+            mode,
+            description: String::new(),
+            disabled_tools: vec![],
+            spawnable_by: vec![],
+            prompt: name.into(),
+        };
+        let settings = test_settings(
+            serde_json::json!({
+                "agentsFile": "/dev/null", "agentsFileJailed": "/dev/null",
+                "agentsFileUnjailed": "/dev/null", "limits": {"maxParallelAgents": 1}
+            }),
+            vec![
+                agent("lead", AgentMode::Primary),
+                agent("sub", AgentMode::Subagent),
+            ],
+        );
+        let mut ctx = test_ctx(settings.current(), "lead");
+        let project = project_summary("handoff", ProjectState::Ready);
+        ctx.project = project.id.clone();
+        let projects = FakeProjects::new(
+            WorkerReady {
+                protocol: 1,
+                tools: vec![],
+                mcp: vec![],
+                agents_md: vec![],
+            },
+            |_| {
+                Ok(WorkerResponse::Hooks {
+                    outcome: HookOutcome {
+                        approval: None,
+                        reject: None,
+                        follow_up: None,
+                        system_messages: vec![],
+                        additional_context: vec![],
+                        notices: vec![],
+                    },
+                })
+            },
+        );
+        projects.set_projects(vec![project]);
+        let info = ModelInfo {
+            model: gakode_core::config::ModelRef {
+                provider: "default".into(),
+                model: "test-model".into(),
+            },
+            engine: EngineKind::Native,
+            context_tokens: None,
+            max_output_tokens: 4096,
+            price: None,
+            images: false,
+        };
+        let engine = Arc::new(Engine::default());
+        let svc = ChatService::new(ChatDeps {
+            settings,
+            store: MemoryStore::new(),
+            projects,
+            gateway: FakeGateway::new(vec![], |_| unreachable!()),
+            attention: FakeAttention::new(),
+            engines: Engines {
+                native: engine.clone(),
+                claude: FakeEngine::new(vec![]),
+            },
+            models: FakeRegistry::new(info, FakeModel::new(vec![])),
+        })
+        .unwrap();
+        ctx.chat = svc
+            .create(NewChat {
+                project: ctx.project.clone(),
+                agent: None,
+                profile: None,
+                title: None,
+            })
+            .await
+            .unwrap();
+        ctx.root_chat = ctx.chat.clone();
+        (svc, ctx, engine)
+    }
+
+    #[tokio::test]
+    async fn explicit_compact_hands_off_queued_send() {
+        let (svc, ctx, engine) = fixture().await;
+        let mut compact = svc.compact(&ctx.chat);
+        tokio::select! {
+            result = &mut compact => panic!("unexpected result: {result:?}"),
+            result = timeout(LIMIT, engine.entered.notified()) => result.unwrap(),
+        }
+        svc.send(
+            &ctx.chat,
+            vec![Part::Text {
+                text: "next".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        engine.resume.notify_one();
+        timeout(LIMIT, compact).await.unwrap().unwrap();
+        timeout(LIMIT, engine.entered.notified()).await.unwrap();
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+        engine.resume.notify_one();
+    }
+
+    #[tokio::test]
+    async fn cancelled_preturn_compaction_never_dispatches() {
+        let (svc, ctx, engine) = fixture().await;
+        svc.cell(&ctx.chat)
+            .unwrap()
+            .data
+            .lock()
+            .unwrap()
+            .context_percent = Some(90);
+        let (_, mut rx) = svc.subscribe(&ctx.chat, 1).await.unwrap();
+        svc.send(&ctx.chat, vec![]).await.unwrap();
+        timeout(LIMIT, engine.entered.notified()).await.unwrap();
+        svc.cancel(&ctx.chat).await.unwrap();
+        timeout(LIMIT, async {
+            loop {
+                if let ChatPush::Record { record } = rx.recv().await.unwrap()
+                    && let LogBody::TurnFinished { outcome, .. } = record.body
+                {
+                    assert!(matches!(outcome, FinishKind::Cancelled));
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn child(chat_id: Option<ChatId>) -> SpawnAgent {
+        SpawnAgent {
+            agent: "sub".into(),
+            task: "work".into(),
+            activity: None,
+            chat_id,
+            model: None,
+            variant: None,
+        }
+    }
+
+    async fn finish_child(svc: &ChatService, engine: &Engine, id: &ChatId) {
+        let mut updates = svc.watch();
+        engine.resume.notify_one();
+        timeout(LIMIT, async {
+            updates.changed().await.unwrap();
+            updates
+                .wait_for(|list| {
+                    list.iter()
+                        .any(|s| &s.id == id && matches!(s.state, ChatState::Idle))
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn setup_slot_is_exclusive_before_publication_and_released_on_error() {
+        let (svc, ctx, _) = fixture().await;
+        let id = ChatId::new();
+        let slot = svc.reserve_subagent_slot(&id, 1).unwrap();
+        assert!(matches!(
+            svc.reserve_subagent_slot(&id, 2),
+            Err(ServiceError::Busy)
+        ));
+        assert!(matches!(
+            svc.reserve_subagent_slot(&ChatId::new(), 1),
+            Err(ServiceError::Busy)
+        ));
+        drop(slot);
+        assert!(matches!(
+            svc.run_subagent(&ctx, child(Some(id)), CancellationToken::new())
+                .await,
+            Err(ServiceError::NotFound)
+        ));
+        assert!(svc.running_subagents.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_either_side_of_retirement_suppresses_follow_up() {
+        let (svc, ctx, _) = fixture().await;
+        let cell = svc.cell(&ctx.chat).unwrap();
+        for before in [true, false] {
+            cell.data.lock().unwrap().cancel = Some(CancellationToken::new());
+            if before {
+                svc.cancel(&ctx.chat).await.unwrap();
+            }
+            {
+                let mut data = cell.data.lock().unwrap();
+                ChatService::retire_turn(&mut data, Some("follow-up".into()));
+                assert!(data.cancel.is_none());
+                assert_eq!(data.queue.len(), usize::from(!before));
+            }
+            if !before {
+                svc.cancel(&ctx.chat).await.unwrap();
+            }
+            assert!(cell.data.lock().unwrap().queue.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn late_report_cannot_release_resumed_execution() {
+        let (svc, ctx, engine) = fixture().await;
+        let mut first = svc.run_subagent(&ctx, child(None), CancellationToken::new());
+        tokio::select! {
+            result = &mut first => panic!("unexpected result: {result:?}"),
+            result = timeout(LIMIT, engine.entered.notified()) => result.unwrap(),
+        }
+        let id = svc
+            .watch()
+            .borrow()
+            .iter()
+            .find(|s| s.parent.is_some())
+            .unwrap()
+            .id
+            .clone();
+        finish_child(&svc, &engine, &id).await;
+        let mut second = svc.run_subagent(&ctx, child(Some(id.clone())), CancellationToken::new());
+        tokio::select! {
+            result = &mut second => panic!("unexpected result: {result:?}"),
+            result = timeout(LIMIT, engine.entered.notified()) => result.unwrap(),
+        }
+        drop(second);
+        assert_eq!(
+            timeout(LIMIT, first).await.unwrap().unwrap().status,
+            ToolStatus::Ok
+        );
+        for request in [child(Some(id.clone())), child(None)] {
+            tokio::select! {
+                biased;
+                result = svc.run_subagent(&ctx, request, CancellationToken::new()) => assert!(matches!(result, Err(ServiceError::Busy))),
+                _ = std::future::ready(()) => panic!("admission waited for capacity"),
+            }
+        }
+        finish_child(&svc, &engine, &id).await;
+        assert!(svc.running_subagents.lock().unwrap().is_empty());
     }
 }

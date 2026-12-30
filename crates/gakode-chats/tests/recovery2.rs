@@ -126,6 +126,248 @@ async fn recovery_keeps_interrupted_state_from_a_finished_turn() {
     );
 }
 
+#[tokio::test]
+async fn recovery_replays_profile_and_agent_changes_to_model_choice() {
+    let helper = common::helper_agent();
+    let settings = test_settings(
+        serde_json::json!({
+            "defaultAgent": "lead",
+            "defaultProfile": "p1",
+            "agentsFile": "/dev/null",
+            "agentsFileJailed": "/dev/null",
+            "agentsFileUnjailed": "/dev/null",
+            "providers": {
+                "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null },
+                "alt": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null }
+            },
+            "profiles": {
+                "p1": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": [] },
+                "p2": {
+                    "default": { "model": "fake/model-b", "variant": null },
+                    "agents": { "helper": { "model": "alt/model-c", "variant": "high" } },
+                    "extraModels": []
+                }
+            }
+        }),
+        vec![common::lead_agent(), helper],
+    );
+    let project = common::make_project("recovery2-profile-agent-model");
+    let chat_id = ChatId::new();
+    let store = MemoryStore::new();
+    store
+        .create(
+            &chat_id,
+            LogBody::ChatCreated {
+                project: project.id.clone(),
+                root: project.root.clone(),
+                agent: "lead".into(),
+                profile: "p1".into(),
+                engine: EngineKind::Native,
+                parent: None,
+                title: "t".into(),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &chat_id,
+            LogBody::Changed {
+                change: ChatChange::Profile {
+                    profile: "p2".into(),
+                },
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &chat_id,
+            LogBody::Changed {
+                change: ChatChange::Agent {
+                    agent: "helper".into(),
+                },
+            },
+        )
+        .unwrap();
+
+    let deps =
+        common::make_deps_with_store(settings, &project, Vec::new(), Vec::new(), store.clone());
+    let svc = ChatService::new(deps).expect("recovers");
+    let summary = svc
+        .watch()
+        .borrow()
+        .iter()
+        .find(|s| s.id == chat_id)
+        .cloned()
+        .expect("chat summary present");
+    assert_eq!(summary.profile, "p2");
+    assert_eq!(summary.agent, "helper");
+    assert_eq!(
+        summary.model,
+        gakode_core::config::ModelRef {
+            provider: "alt".into(),
+            model: "model-c".into()
+        }
+    );
+    assert_eq!(summary.variant.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn recovery_does_not_restore_stale_turn_model_when_profile_is_now_removed() {
+    let settings = test_settings(
+        serde_json::json!({
+            "defaultAgent": "lead",
+            "defaultProfile": "p1",
+            "agentsFile": "/dev/null",
+            "agentsFileJailed": "/dev/null",
+            "agentsFileUnjailed": "/dev/null",
+            "providers": {
+                "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null }
+            },
+            "profiles": {
+                "p1": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": [] }
+            }
+        }),
+        vec![common::lead_agent()],
+    );
+    let project = common::make_project("recovery2-stale-model");
+    let chat_id = ChatId::new();
+    let turn = TurnId::new();
+    let store = MemoryStore::new();
+    store
+        .create(
+            &chat_id,
+            LogBody::ChatCreated {
+                project: project.id.clone(),
+                root: project.root.clone(),
+                agent: "lead".into(),
+                profile: "p1".into(),
+                engine: EngineKind::Native,
+                parent: None,
+                title: "t".into(),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &chat_id,
+            LogBody::Changed {
+                change: ChatChange::Profile {
+                    profile: "removed".into(),
+                },
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &chat_id,
+            LogBody::TurnStarted {
+                turn,
+                model: gakode_core::config::ModelRef {
+                    provider: "fake".into(),
+                    model: "model-a".into(),
+                },
+                variant: Some("high".into()),
+                command: None,
+            },
+        )
+        .unwrap();
+
+    let deps =
+        common::make_deps_with_store(settings, &project, Vec::new(), Vec::new(), store.clone());
+    let svc = ChatService::new(deps).expect("recovers");
+    let summary = svc
+        .watch()
+        .borrow()
+        .iter()
+        .find(|s| s.id == chat_id)
+        .cloned()
+        .expect("chat summary present");
+    assert_eq!(summary.profile, "removed");
+    assert_eq!(
+        summary.model,
+        gakode_core::config::ModelRef {
+            provider: String::new(),
+            model: String::new()
+        }
+    );
+    assert_eq!(summary.variant, None);
+}
+
+#[tokio::test]
+async fn recovery_keeps_turn_model_override_when_it_is_still_allowed() {
+    let settings = test_settings(
+        serde_json::json!({
+            "defaultAgent": "lead",
+            "defaultProfile": "p1",
+            "agentsFile": "/dev/null",
+            "agentsFileJailed": "/dev/null",
+            "agentsFileUnjailed": "/dev/null",
+            "providers": {
+                "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null }
+            },
+            "profiles": {
+                "p1": {
+                    "default": { "model": "fake/model-a", "variant": null },
+                    "agents": {},
+                    "extraModels": ["fake/model-b"]
+                }
+            }
+        }),
+        vec![common::lead_agent()],
+    );
+    let project = common::make_project("recovery2-turn-override");
+    let chat_id = ChatId::new();
+    let turn = TurnId::new();
+    let store = MemoryStore::new();
+    store
+        .create(
+            &chat_id,
+            LogBody::ChatCreated {
+                project: project.id.clone(),
+                root: project.root.clone(),
+                agent: "lead".into(),
+                profile: "p1".into(),
+                engine: EngineKind::Native,
+                parent: None,
+                title: "t".into(),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &chat_id,
+            LogBody::TurnStarted {
+                turn,
+                model: gakode_core::config::ModelRef {
+                    provider: "fake".into(),
+                    model: "model-b".into(),
+                },
+                variant: Some("high".into()),
+                command: None,
+            },
+        )
+        .unwrap();
+
+    let deps =
+        common::make_deps_with_store(settings, &project, Vec::new(), Vec::new(), store.clone());
+    let svc = ChatService::new(deps).expect("recovers");
+    let summary = svc
+        .watch()
+        .borrow()
+        .iter()
+        .find(|s| s.id == chat_id)
+        .cloned()
+        .expect("chat summary present");
+    assert_eq!(
+        summary.model,
+        gakode_core::config::ModelRef {
+            provider: "fake".into(),
+            model: "model-b".into()
+        }
+    );
+    assert_eq!(summary.variant.as_deref(), Some("high"));
+}
+
 // A Compacted event from the engine (mid-turn, distinct from compact()/request_compaction())
 // clears engine_state and resets the frozen prompt, in memory and in recovery.
 #[tokio::test]

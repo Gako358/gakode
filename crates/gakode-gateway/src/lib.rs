@@ -54,6 +54,14 @@ impl Gateway {
         self.chats.read().unwrap().as_ref().and_then(Weak::upgrade)
     }
 
+    fn auto_edit_confine(&self, ctx: &ToolCtx, call: &ToolCall) -> bool {
+        decision::is_edit_tool(&call.name)
+            && self
+                .chats()
+                .is_some_and(|chats| chats.auto_edit(&ctx.root_chat))
+            && gakode_policy::inside(&ctx.root, &call.args)
+    }
+
     async fn decide_call(
         &self,
         ctx: &ToolCtx,
@@ -107,12 +115,8 @@ impl Gateway {
         {
             return Decided::Run { confine: false };
         }
-        if decision::is_edit_tool(&call.name)
-            && let Some(chats) = self.chats()
-            && chats.auto_edit(&ctx.root_chat)
-            && gakode_policy::inside(&ctx.root, &call.args)
-        {
-            return Decided::Run { confine: false };
+        if self.auto_edit_confine(ctx, call) {
+            return Decided::Run { confine: true };
         }
         match rule {
             gakode_policy::Rule::Ask => return Decided::Ask { reason: None },
@@ -420,7 +424,7 @@ impl ToolGateway for Gateway {
                     .ask_approval(ctx, &call, reason, preview, &cancel)
                     .await
                 {
-                    ApprovalOutcome::Allow => false,
+                    ApprovalOutcome::Allow => self.auto_edit_confine(ctx, &call),
                     ApprovalOutcome::AllowAndRemember => {
                         self.remembered
                             .remember(&ctx.root_chat, &call.name, &call.args);

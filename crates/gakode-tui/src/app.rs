@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use gakode_contracts::{
     Catalog, ClientRequest, ClientResponse, ClientResult, NoticeLevel, Overview, Push,
 };
-use gakode_core::{InputEvent, Key, Mods, MouseButton, MouseKind, ProjectId};
+use gakode_core::{ChatId, InputEvent, Key, Mods, MouseButton, MouseKind, ProjectId};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Direction, Rect};
 use ratatui::style::Style;
@@ -63,11 +63,19 @@ enum ActionSource {
     Float(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ReqTarget {
     Pane(PaneId),
     Float,
+    Focus(FocusSnapshot),
     Then(crate::view::Then),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FocusSnapshot {
+    active: bool,
+    chat: Option<ChatId>,
+    view: ViewSpec,
 }
 
 fn now_ms() -> u64 {
@@ -114,6 +122,9 @@ pub struct App {
     area: Rect,
     pane_sizes: HashMap<PaneId, (u16, u16)>,
     float_sizes: Vec<(u16, u16)>,
+    outer_focus_active: bool,
+    last_focus_snapshot: Option<FocusSnapshot>,
+    focus_request_in_flight: bool,
 }
 
 impl App {
@@ -150,9 +161,13 @@ impl App {
             area: Rect::new(0, 0, cols, rows),
             pane_sizes: HashMap::new(),
             float_sizes: Vec::new(),
+            outer_focus_active: true,
+            last_focus_snapshot: None,
+            focus_request_in_flight: false,
         };
         app.open_pane(app.windows.focused_id());
         app.sync_sizes();
+        app.queue_focus_request_if_changed();
         Ok(app)
     }
 
@@ -283,6 +298,56 @@ impl App {
         buffer_to_lines(&buf, area)
     }
 
+    fn focused_view_spec(&self) -> Option<ViewSpec> {
+        self.windows
+            .pane(self.windows.focused_id())
+            .map(|pane| pane.view.spec())
+    }
+
+    fn focused_chat(spec: &ViewSpec) -> Option<ChatId> {
+        if spec.kind != "chat" {
+            return None;
+        }
+        spec.arg
+            .get("chat")
+            .and_then(serde_json::Value::as_str)
+            .map(ChatId::from)
+    }
+
+    fn queue_focus_request_if_changed(&mut self) {
+        let Some(view) = self.focused_view_spec() else {
+            return;
+        };
+        let snapshot = FocusSnapshot {
+            active: self.outer_focus_active,
+            chat: Self::focused_chat(&view),
+            view,
+        };
+        if self.last_focus_snapshot.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.last_focus_snapshot = Some(snapshot.clone());
+        if self.focus_request_in_flight {
+            return;
+        }
+        self.send_focus_request(snapshot);
+    }
+
+    fn send_focus_request(&mut self, snapshot: FocusSnapshot) {
+        let tag = self.next_tag;
+        self.next_tag += 1;
+        self.outbox.push((
+            tag,
+            ClientRequest::Focus {
+                chat: snapshot.chat.clone(),
+                active: snapshot.active,
+            },
+        ));
+        self.pending_requests
+            .insert(tag, ReqTarget::Focus(snapshot));
+        self.focus_request_in_flight = true;
+    }
+
     fn run_in_cx<R>(
         overview: &Overview,
         catalog: &Catalog,
@@ -375,7 +440,7 @@ impl App {
     ) {
         for (tag, req) in requests {
             self.outbox.push((tag, req));
-            self.pending_requests.insert(tag, target);
+            self.pending_requests.insert(tag, target.clone());
         }
         for action in actions {
             self.apply_action(source, action);
@@ -383,6 +448,10 @@ impl App {
     }
 
     pub fn handle_input(&mut self, ev: InputEvent) {
+        if let InputEvent::Focus { gained } = &ev {
+            self.outer_focus_active = *gained;
+        }
+
         if let InputEvent::Mouse {
             kind,
             button,
@@ -392,17 +461,15 @@ impl App {
         } = &ev
         {
             self.handle_mouse(*kind, *button, *row, *col, *mods);
-            return;
-        }
-        if !self.floats.is_empty() {
+        } else if !self.floats.is_empty() {
             self.dispatch_float(&ev);
-            return;
-        }
-        if let InputEvent::Key { key } = &ev {
+        } else if let InputEvent::Key { key } = &ev {
             self.handle_key(*key);
         } else {
             self.dispatch_focused(ev);
         }
+
+        self.queue_focus_request_if_changed();
     }
 
     /// Routes a mouse event to the pane (or float) under it, translating the coordinates
@@ -620,13 +687,10 @@ impl App {
             requests,
             ReqTarget::Pane(pid),
         );
-        if handled == Handled::Yes {
-            return;
-        }
-        if self.handle_window_command(id) {
-            return;
-        }
-        if let Some(f) = self.registry.global_fn(id) {
+        if handled == Handled::No
+            && !self.handle_window_command(id)
+            && let Some(f) = self.registry.global_fn(id)
+        {
             let pane = self.windows.pane(pid).expect("focused pane exists");
             let project = pane_project(&pane.view.spec(), &self.overview);
             let (_, actions, requests) = Self::run_in_cx(
@@ -643,6 +707,7 @@ impl App {
                 ReqTarget::Pane(pid),
             );
         }
+        self.queue_focus_request_if_changed();
     }
 
     fn handle_window_command(&mut self, id: &str) -> bool {
@@ -892,6 +957,7 @@ impl App {
                 ReqTarget::Float,
             );
         }
+        self.queue_focus_request_if_changed();
     }
 
     pub fn complete(&mut self, tag: u64, result: ClientResult) {
@@ -942,6 +1008,17 @@ impl App {
                     ReqTarget::Float,
                 );
             }
+            ReqTarget::Focus(sent_snapshot) => {
+                self.focus_request_in_flight = false;
+                if let ClientResult::Err { error } = &result {
+                    self.show_notice(NoticeLevel::Error, format!("{error}"));
+                }
+                if self.last_focus_snapshot.as_ref() != Some(&sent_snapshot)
+                    && let Some(snapshot) = self.last_focus_snapshot.clone()
+                {
+                    self.send_focus_request(snapshot);
+                }
+            }
             ReqTarget::Then(then) => match (&result, then) {
                 (ClientResult::Ok { value }, crate::view::Then::Open { place }) => {
                     if let Some(spec) = response_spec(value) {
@@ -955,6 +1032,7 @@ impl App {
                 _ => {}
             },
         }
+        self.queue_focus_request_if_changed();
     }
 
     fn render_into(&mut self, area: Rect, buf: &mut Buffer) {
@@ -1064,14 +1142,45 @@ trait TerminalIo {
 
 struct RealTerminalIo;
 
+fn finish_leave(restore: io::Result<()>, disable_raw: io::Result<()>) -> io::Result<()> {
+    restore?;
+    disable_raw
+}
+
+fn leave_with_best_effort(
+    restore: impl FnOnce() -> io::Result<()>,
+    disable_raw: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let restore = restore();
+    let disable_raw = disable_raw();
+    finish_leave(restore, disable_raw)
+}
+
 impl TerminalIo for RealTerminalIo {
     fn enter(&mut self) -> io::Result<()> {
         crossterm::terminal::enable_raw_mode()?;
-        crossterm::execute!(
+        if let Err(error) = crossterm::execute!(
             io::stdout(),
             crossterm::terminal::EnterAlternateScreen,
-            crossterm::event::EnableMouseCapture
-        )?;
+            crossterm::event::EnableMouseCapture,
+            crossterm::event::EnableFocusChange,
+            crossterm::event::EnableBracketedPaste
+        ) {
+            let _ = leave_with_best_effort(
+                || {
+                    crossterm::execute!(
+                        io::stdout(),
+                        crossterm::event::DisableBracketedPaste,
+                        crossterm::event::DisableFocusChange,
+                        crossterm::event::DisableMouseCapture,
+                        crossterm::terminal::LeaveAlternateScreen
+                    )
+                    .map(|_| ())
+                },
+                crossterm::terminal::disable_raw_mode,
+            );
+            return Err(error);
+        }
         // Best effort: a terminal without the kitty keyboard protocol ignores this
         // sequence, which is why C-RET needs it (Keys, "dropped").
         let _ = crossterm::execute!(
@@ -1084,12 +1193,19 @@ impl TerminalIo for RealTerminalIo {
     }
     fn leave(&mut self) -> io::Result<()> {
         let _ = crossterm::execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
-        crossterm::execute!(
-            io::stdout(),
-            crossterm::event::DisableMouseCapture,
-            crossterm::terminal::LeaveAlternateScreen
-        )?;
-        crossterm::terminal::disable_raw_mode()
+        leave_with_best_effort(
+            || {
+                crossterm::execute!(
+                    io::stdout(),
+                    crossterm::event::DisableBracketedPaste,
+                    crossterm::event::DisableFocusChange,
+                    crossterm::event::DisableMouseCapture,
+                    crossterm::terminal::LeaveAlternateScreen
+                )
+                .map(|_| ())
+            },
+            crossterm::terminal::disable_raw_mode,
+        )
     }
 }
 
@@ -1100,7 +1216,10 @@ struct TerminalGuard<T: TerminalIo> {
 
 impl<T: TerminalIo> TerminalGuard<T> {
     fn engage(mut io: T) -> io::Result<Self> {
-        io.enter()?;
+        if let Err(error) = io.enter() {
+            let _ = io.leave();
+            return Err(error);
+        }
         Ok(TerminalGuard { io, active: true })
     }
 }
@@ -1394,8 +1513,16 @@ fn base64_encode(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TerminalGuard, TerminalIo, load_terminal_leader, translate_event};
-    use gakode_core::{InputEvent, Key};
+    use super::{
+        App, TerminalGuard, TerminalIo, leave_with_best_effort, load_terminal_leader,
+        translate_event,
+    };
+    use crate::view::{Capture, Cx, Handled, Registry, RenderCx, View, ViewSpec};
+    use gakode_contracts::{ClientRequest, ClientResponse, ClientResult};
+    use gakode_core::{InputEvent, Key, TermId};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use serde_json::Value;
     use std::str::FromStr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1458,14 +1585,20 @@ mod tests {
         assert_eq!(load_terminal_leader(&paths), Key::from_str("C-x").unwrap());
     }
 
-    struct FakeTerminalIo(Arc<AtomicBool>);
+    struct FakeTerminalIo {
+        leave_called: Arc<AtomicBool>,
+        fail_enter: bool,
+    }
 
     impl TerminalIo for FakeTerminalIo {
         fn enter(&mut self) -> std::io::Result<()> {
+            if self.fail_enter {
+                return Err(std::io::Error::other("enter failed"));
+            }
             Ok(())
         }
         fn leave(&mut self) -> std::io::Result<()> {
-            self.0.store(true, Ordering::SeqCst);
+            self.leave_called.store(true, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1487,7 +1620,11 @@ mod tests {
         let left = Arc::new(AtomicBool::new(false));
         let flag = left.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = TerminalGuard::engage(FakeTerminalIo(flag)).unwrap();
+            let _guard = TerminalGuard::engage(FakeTerminalIo {
+                leave_called: flag,
+                fail_enter: false,
+            })
+            .unwrap();
             panic!("simulated panic while the guard is held");
         }));
         assert!(result.is_err());
@@ -1495,5 +1632,274 @@ mod tests {
             left.load(Ordering::SeqCst),
             "the guard's Drop impl must run during unwind"
         );
+    }
+
+    #[test]
+    fn engage_rolls_back_if_enter_fails_after_partial_setup() {
+        let left = Arc::new(AtomicBool::new(false));
+        let result = TerminalGuard::engage(FakeTerminalIo {
+            leave_called: left.clone(),
+            fail_enter: true,
+        });
+        assert!(result.is_err(), "enter should fail");
+        assert!(
+            left.load(Ordering::SeqCst),
+            "failed enter should still attempt leave/rollback"
+        );
+    }
+
+    #[test]
+    fn leave_attempts_to_disable_raw_mode_even_if_restore_write_fails() {
+        let disabled_raw = Arc::new(AtomicBool::new(false));
+        let disabled_raw_flag = disabled_raw.clone();
+        let err = leave_with_best_effort(
+            || Err(std::io::Error::other("restore failed")),
+            || {
+                disabled_raw_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect_err("restore error should surface");
+        assert_eq!(err.to_string(), "restore failed");
+        assert!(
+            disabled_raw.load(Ordering::SeqCst),
+            "raw mode restoration must still be attempted"
+        );
+    }
+
+    struct InertView {
+        spec: ViewSpec,
+    }
+
+    impl View for InertView {
+        fn spec(&self) -> ViewSpec {
+            self.spec.clone()
+        }
+        fn title(&self) -> String {
+            "inert".to_string()
+        }
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+        fn open(&mut self, _cx: &mut Cx) {}
+        fn close(&mut self, _cx: &mut Cx) {}
+        fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+        fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            None
+        }
+    }
+
+    #[test]
+    fn app_reports_focus_at_start_and_when_the_focused_terminal_changes() {
+        let term_1 = TermId::from("t-1");
+        let term_2 = TermId::from("t-2");
+        let mut registry = Registry::new();
+        registry.view("inert", |arg| {
+            Box::new(InertView {
+                spec: ViewSpec {
+                    kind: "term".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        let mut app = App::new(
+            registry,
+            ViewSpec {
+                kind: "inert".to_string(),
+                arg: serde_json::json!({"term": term_1.as_str()}),
+            },
+            80,
+            20,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("inert view registered");
+
+        let requests = app.take_outbox();
+        let initial_tag = requests[0].0;
+        assert!(matches!(
+            requests.first().map(|(_, req)| req),
+            Some(ClientRequest::Focus {
+                chat: None,
+                active: true
+            })
+        ));
+        app.complete(
+            initial_tag,
+            ClientResult::Ok {
+                value: ClientResponse::Done,
+            },
+        );
+        let _ = app.take_outbox();
+
+        app.open_action(
+            super::ActionSource::Pane(app.windows.focused_id()),
+            ViewSpec {
+                kind: "inert".to_string(),
+                arg: serde_json::json!({"term": term_2.as_str()}),
+            },
+            crate::view::Place::Split,
+        );
+        app.queue_focus_request_if_changed();
+        let requests = app.take_outbox();
+        assert!(
+            requests.iter().any(|(_, req)| matches!(
+                req,
+                ClientRequest::Focus {
+                    chat: None,
+                    active: true
+                }
+            )),
+            "changing the focused terminal should emit a focus request"
+        );
+    }
+
+    #[test]
+    fn focus_changes_are_serialized_and_send_the_latest_observed_state() {
+        let chat = gakode_core::ChatId::from("c-focus");
+        let mut registry = Registry::new();
+        registry.view("inert", |arg| {
+            Box::new(InertView {
+                spec: ViewSpec {
+                    kind: "chat".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        let mut app = App::new(
+            registry,
+            ViewSpec {
+                kind: "inert".to_string(),
+                arg: serde_json::json!({"chat": chat.as_str()}),
+            },
+            80,
+            20,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("inert view registered");
+
+        let initial_focus = app.take_outbox();
+        let initial_tag = initial_focus[0].0;
+
+        app.handle_input(InputEvent::Focus { gained: false });
+        app.handle_input(InputEvent::Focus { gained: true });
+        app.handle_input(InputEvent::Focus { gained: false });
+        assert!(
+            app.take_outbox().is_empty(),
+            "focus changes should wait for the in-flight acknowledgement"
+        );
+
+        app.complete(
+            initial_tag,
+            ClientResult::Ok {
+                value: ClientResponse::Done,
+            },
+        );
+        let queued = app.take_outbox();
+        assert!(matches!(
+            queued.first().map(|(_, req)| req),
+            Some(ClientRequest::Focus {
+                chat: Some(id),
+                active: false
+            }) if id == &chat
+        ));
+
+        let second_tag = queued[0].0;
+        app.handle_input(InputEvent::Focus { gained: true });
+        assert!(
+            app.take_outbox().is_empty(),
+            "new focus should wait for the next acknowledgement too"
+        );
+
+        app.complete(
+            second_tag,
+            ClientResult::Ok {
+                value: ClientResponse::Done,
+            },
+        );
+        let queued = app.take_outbox();
+        assert!(matches!(
+            queued.first().map(|(_, req)| req),
+            Some(ClientRequest::Focus {
+                chat: Some(id),
+                active: true
+            }) if id == &chat
+        ));
+    }
+
+    #[test]
+    fn app_reports_outer_focus_gain_and_loss() {
+        let chat = gakode_core::ChatId::from("c-focus");
+        let mut registry = Registry::new();
+        registry.view("inert", |arg| {
+            Box::new(InertView {
+                spec: ViewSpec {
+                    kind: "chat".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        let mut app = App::new(
+            registry,
+            ViewSpec {
+                kind: "inert".to_string(),
+                arg: serde_json::json!({"chat": chat.as_str()}),
+            },
+            80,
+            20,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("inert view registered");
+
+        let initial_focus = app.take_outbox();
+        app.complete(
+            initial_focus[0].0,
+            ClientResult::Ok {
+                value: ClientResponse::Done,
+            },
+        );
+        let _ = app.take_outbox();
+
+        app.handle_input(InputEvent::Focus { gained: false });
+        let requests = app.take_outbox();
+        let focus_lost_tag = requests[0].0;
+        assert!(requests.iter().any(|(_, req)| {
+            matches!(
+                req,
+                ClientRequest::Focus {
+                    chat: Some(id),
+                    active: false
+                } if id == &chat
+            )
+        }));
+
+        app.handle_input(InputEvent::Focus { gained: true });
+        assert!(
+            app.take_outbox().is_empty(),
+            "focus gain waits for the focus-lost acknowledgement"
+        );
+        app.complete(
+            focus_lost_tag,
+            ClientResult::Ok {
+                value: ClientResponse::Done,
+            },
+        );
+        let requests = app.take_outbox();
+        assert!(requests.iter().any(|(_, req)| {
+            matches!(
+                req,
+                ClientRequest::Focus {
+                    chat: Some(id),
+                    active: true
+                } if id == &chat
+            )
+        }));
     }
 }

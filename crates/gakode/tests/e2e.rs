@@ -287,6 +287,101 @@ async fn ac05_lead_chat_reads_edits_runs_and_spawns_two_concurrent_subagents() {
 }
 
 #[tokio::test]
+async fn ac05_shipped_lead_delegates_edits_and_command_to_parallel_subagents() {
+    let (addr, log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    std::fs::write(env.project_root().join("README.md"), "sentinel-read-xyz\n")
+        .expect("seed README.md");
+    std::fs::write(env.project_root().join("NOTES.md"), "sentinel-cafe\n").expect("seed NOTES.md");
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat(&client, &project, "test").await;
+
+    support::send_text(
+        &client,
+        &chat,
+        "SHIPPED_LEAD_WORKFLOW: delegate read/edit and shell work to two parallel sub-agents",
+    )
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(5), |summary| {
+        !matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(30), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+
+    let notes = std::fs::read_to_string(env.project_root().join("NOTES.md")).expect("NOTES.md");
+    assert_eq!(notes, "updated\n");
+    assert!(env.project_root().join("shell-effect.marker").exists());
+    assert!(
+        log.any_contains("sentinel-read-xyz"),
+        "the delegated read_file result must reach the model"
+    );
+
+    let snapshot = log.snapshot();
+    let ship_a = snapshot
+        .iter()
+        .find(|r| {
+            !r.body.contains("\"tool_result\"")
+                && !r.body.contains("gakode__spawn_agent")
+                && r.body.contains("SHIPPED_LEAD_WORKFLOW ship-a")
+        })
+        .expect("a first sub-agent request for ship-a");
+    let ship_b = snapshot
+        .iter()
+        .find(|r| {
+            !r.body.contains("\"tool_result\"")
+                && !r.body.contains("gakode__spawn_agent")
+                && r.body.contains("SHIPPED_LEAD_WORKFLOW ship-b")
+        })
+        .expect("a first sub-agent request for ship-b");
+    assert!(
+        ship_a.started_at < ship_b.finished_at && ship_b.started_at < ship_a.finished_at,
+        "the shipped lead's two delegated sub-agents must run concurrently"
+    );
+
+    let final_request = snapshot
+        .iter()
+        .rfind(|r| r.body.contains("gakode__spawn_agent"))
+        .expect("a final lead request");
+    let body: serde_json::Value = serde_json::from_str(&final_request.body).expect("lead JSON");
+    let results: Vec<_> = body["messages"]
+        .as_array()
+        .expect("lead messages")
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| message["content"].as_array().expect("message content"))
+        .filter(|block| block["type"] == "tool_result")
+        .collect();
+    for (id, sentinel) in [
+        ("spawn_agent_a", "child-a-done-sentinel"),
+        ("spawn_agent_b", "child-b-done-sentinel"),
+    ] {
+        let result = results
+            .iter()
+            .find(|block| block["tool_use_id"] == id)
+            .unwrap_or_else(|| panic!("missing tool_result for {id}"));
+        assert_eq!(result["is_error"], false, "failed tool_result for {id}");
+        let content = result["content"].as_array().expect("report content");
+        assert!(
+            content.iter().any(|part| {
+                part["type"] == "text"
+                    && part["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(sentinel))
+            }),
+            "expected {sentinel} in tool_result for {id}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ac08_private_profile_denies_a_disallowed_model_and_sends_no_request() {
     let (addr, log) = support::spawn_fake_model_server().await;
     let mut env = support::Env::new(addr).await;
@@ -409,6 +504,107 @@ async fn ac11_cancel_stops_a_unique_command_within_3s_and_the_next_message_still
     })
     .await;
     let _ = project;
+}
+
+#[tokio::test]
+async fn ac11_cancel_reaches_mcp_server_within_3s_and_next_turn_works() {
+    use gakode_contracts::{LogBody, Role};
+    use tokio::time::{Instant, timeout_at};
+
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let marker = std::env::temp_dir().join(format!(
+        "gakode-mcp-cancelled-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos()
+    ));
+    let mut env = support::Env::new_with_mcp_cancel_marker(addr, marker.clone()).await;
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat(&client, &project, "test").await;
+
+    support::send_text(
+        &client,
+        &chat,
+        "CANCEL_MCP_TEST: call fake mcp hang then cancel",
+    )
+    .await;
+    // Tool state can precede dispatch; only the server can confirm the call is in flight.
+    let entered = support::hang_entered_marker(&marker);
+    let ready_by = Instant::now() + Duration::from_secs(10);
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Tool)
+    })
+    .await;
+    support::wait_for_marker(&entered, ready_by, "the fake MCP server must enter hang").await;
+    assert!(
+        !marker.exists(),
+        "unexpected cancellation before ChatCancel"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let response = timeout_at(
+        deadline,
+        support::request(&client, ClientRequest::ChatCancel { chat: chat.clone() }),
+    )
+    .await
+    .expect("ChatCancel must return within 3 seconds");
+    assert!(matches!(response, ClientResponse::Done));
+    support::wait_for_chat(&mut pushes, &chat, deadline - Instant::now(), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    support::wait_for_marker(
+        &marker,
+        deadline,
+        "the fake MCP server must acknowledge notifications/cancelled",
+    )
+    .await;
+    assert!(
+        Instant::now() < deadline,
+        "MCP cancellation must settle within 3 seconds"
+    );
+
+    support::send_text(&client, &chat, "CANCEL_MCP_TEST_FOLLOWUP: still there?").await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(5), |summary| {
+        !matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Idle)
+    })
+    .await;
+
+    let history = support::request(
+        &client,
+        ClientRequest::ChatHistory {
+            chat,
+            before: u64::MAX,
+        },
+    )
+    .await;
+    let ClientResponse::Records { records } = history else {
+        panic!("expected chat history, got {history:?}");
+    };
+    let reply = records.iter().rev().find_map(|record| match &record.body {
+        LogBody::Message { message, .. } if message.role == Role::Assistant => Some(message),
+        _ => None,
+    });
+    assert!(
+        reply.is_some_and(|message| message.parts.iter().any(|part| {
+            matches!(part, Part::Text { text } if text == "follow up done after mcp cancel")
+        })),
+        "expected the assistant's reply to the follow-up, got {reply:?}"
+    );
+
+    let _ = std::fs::remove_file(&entered);
+    let _ = std::fs::remove_file(&marker);
 }
 
 #[tokio::test]

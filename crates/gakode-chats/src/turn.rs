@@ -10,7 +10,7 @@ use gakode_core::{ChatId, TurnId};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::{ChatCell, Queued, clone_outcome, prepare_history};
+use crate::chat::{ChatCell, Queued, TurnDone, clone_outcome, prepare_history};
 use crate::service::ChatService;
 use crate::time::now_ms;
 
@@ -19,74 +19,68 @@ pub(crate) struct TurnMeta {
     pub(crate) context_cap: Option<u32>,
 }
 
-pub(crate) async fn drive(svc: Arc<ChatService>, id: ChatId) {
-    loop {
-        // Pop-or-go-idle must be one atomic step: otherwise a send() landing between
-        // an empty pop_front() and clearing `running` would queue an item nobody drains.
-        let next = match svc.cell(&id) {
-            Some(cell) => {
-                let mut data = cell.data.lock().unwrap();
-                match data.queue.pop_front() {
-                    Some(q) => Some(q),
-                    None => {
-                        data.running = false;
-                        // A failed turn stays Failed until the next message starts a new one.
-                        if !matches!(data.state, ChatState::Failed { .. }) {
-                            data.state = ChatState::Idle;
-                        }
-                        None
-                    }
+pub(crate) async fn drive(
+    svc: Arc<ChatService>,
+    id: ChatId,
+    mut slot: Option<crate::service::SubagentSlot>,
+) {
+    let mut completed: Option<(oneshot::Sender<TurnDone>, TurnDone)> = None;
+    while let Some(cell) = svc.cell(&id) {
+        // A message must be either queued or cancellable, including the first follow-up.
+        let next = {
+            let mut data = cell.data.lock().unwrap();
+            let next = data.queue.pop_front();
+            // Only the first, reserved request has a waiter. Cancel can clear it before
+            // we start, leaving an ordinary send at the front instead.
+            if next.as_ref().is_none_or(|q| q.done.is_none()) {
+                drop(slot.take());
+            }
+            if let Some(q) = next {
+                let token = q
+                    .parent_cancel
+                    .as_ref()
+                    .map(CancellationToken::child_token)
+                    .unwrap_or_default();
+                data.cancel = Some(token.clone());
+                Some((q, token))
+            } else {
+                data.cancel = None;
+                data.running = false;
+                if !matches!(data.state, ChatState::Failed { .. }) {
+                    data.state = ChatState::Idle;
                 }
+                None
             }
-            None => return,
         };
-        match next {
-            Some(q) => {
-                svc.run_one_turn(
-                    &id,
-                    q.parts,
-                    q.follow_up,
-                    q.command,
-                    q.parent_cancel,
-                    q.done,
-                )
-                .await
-            }
-            None => {
-                svc.refresh_summaries();
-                return;
-            }
+        if let Some((sender, report)) = completed.take() {
+            let _ = sender.send(report);
         }
+        let Some((q, token)) = next else {
+            svc.refresh_summaries();
+            return;
+        };
+        let result = svc
+            .run_one_turn(cell, &id, q.parts, q.follow_up, q.command, token)
+            .await;
+        completed = q.done.map(|sender| (sender, result));
     }
 }
 
 impl ChatService {
-    pub(crate) async fn run_one_turn(
+    async fn run_one_turn(
         self: &Arc<Self>,
+        cell: Arc<ChatCell>,
         id: &ChatId,
         parts: Vec<Part>,
         follow_up: bool,
         command: Option<String>,
-        parent_cancel: Option<CancellationToken>,
-        done: Option<oneshot::Sender<TurnOutcome>>,
-    ) {
-        let cell = match self.cell(id) {
-            Some(c) => c,
-            None => return,
-        };
+        token: CancellationToken,
+    ) -> TurnDone {
         let turn = TurnId::new();
-        // The token must exist before ensure_prompt (which can wait on a project start for up
-        // to 21 minutes), so cancel() reaches the wait and not just the engine call after it.
-        let token = parent_cancel
-            .as_ref()
-            .map(|p| p.child_token())
-            .unwrap_or_default();
 
         let (model_choice, engine_kind, is_primary) = {
             let mut data = cell.data.lock().unwrap();
-            data.running = true;
             data.state = ChatState::Starting;
-            data.cancel = Some(token.clone());
             data.turn_started = Some(now_ms());
             data.running_calls.clear();
             (
@@ -107,71 +101,31 @@ impl ChatService {
                 .context_percent
                 .is_some_and(|p| p >= 80);
             if should_compact {
-                let _ = self.run_compaction(&cell, id).await;
+                let _ = self.run_compaction(&cell, id, token.clone()).await;
             }
         }
 
-        let ensure = tokio::select! {
-            r = self.ensure_prompt(&cell) => Some(r),
+        let prepared = tokio::select! {
+            biased;
             _ = token.cancelled() => None,
+            result = async {
+                self.ensure_prompt(&cell).await.map_err(|e| e.to_string())?;
+                self.deps.models.info(&model_choice.model).await.map_err(|e| e.message)
+            } => Some(result),
         };
-
-        let Some(ensure) = ensure else {
-            self.finish_without_turn(
-                &cell,
-                id,
-                &turn,
-                parts,
-                &model_choice,
-                command,
-                FinishKind::Cancelled,
-                None,
-                None,
-                done,
-                TurnOutcome::Cancelled,
-            );
-            return;
-        };
-        if let Err(e) = ensure {
-            let message = e.to_string();
-            self.finish_without_turn(
-                &cell,
-                id,
-                &turn,
-                parts,
-                &model_choice,
-                command,
-                FinishKind::Failed,
-                Some(message.clone()),
-                Some(ChatState::Failed {
-                    message: message.clone(),
-                }),
-                done,
-                TurnOutcome::Failed { message },
-            );
-            return;
-        }
-
-        let info = match self.deps.models.info(&model_choice.model).await {
-            Ok(i) => i,
-            Err(e) => {
-                let message = e.message;
-                self.finish_without_turn(
+        let info = match prepared.filter(|_| !token.is_cancelled()) {
+            Some(Ok(info)) => info,
+            other => {
+                let error = other.and_then(Result::err);
+                return self.finish_without_turn(
                     &cell,
                     id,
-                    &turn,
+                    turn,
                     parts,
                     &model_choice,
                     command,
-                    FinishKind::Failed,
-                    Some(message.clone()),
-                    Some(ChatState::Failed {
-                        message: message.clone(),
-                    }),
-                    done,
-                    TurnOutcome::Failed { message },
+                    error,
                 );
-                return;
             }
         };
 
@@ -203,12 +157,12 @@ impl ChatService {
             .is_none()
         {
             self.refresh_summaries();
-            if let Some(d) = done {
-                let _ = d.send(TurnOutcome::Failed {
+            return TurnDone {
+                turn,
+                outcome: TurnOutcome::Failed {
                     message: "store append failed".into(),
-                });
-            }
-            return;
+                },
+            };
         }
 
         if !parts.is_empty() {
@@ -254,12 +208,12 @@ impl ChatService {
                     },
                 );
                 self.refresh_summaries();
-                if let Some(d) = done {
-                    let _ = d.send(TurnOutcome::Failed {
+                return TurnDone {
+                    turn,
+                    outcome: TurnOutcome::Failed {
                         message: "store append failed".into(),
-                    });
-                }
-                return;
+                    },
+                };
             }
         }
 
@@ -309,10 +263,12 @@ impl ChatService {
         let gateway = self.deps.gateway.clone();
         let (events_tx, mut events_rx) = mpsc::channel(256);
         let run_token = token.clone();
-        let join =
-            tokio::spawn(
-                async move { engine.run_turn(input, gateway, events_tx, run_token).await },
-            );
+        let join = tokio::spawn(async move {
+            if run_token.is_cancelled() {
+                return TurnOutcome::Cancelled;
+            }
+            engine.run_turn(input, gateway, events_tx, run_token).await
+        });
 
         let meta = TurnMeta {
             price: resolved_model.info.price.clone(),
@@ -341,8 +297,12 @@ impl ChatService {
         let mut follow_up_text: Option<String> = None;
         if matches!(outcome, TurnOutcome::Completed)
             && is_primary
-            && let Some(text) = self.run_post_request_hook(&cell, id, follow_up).await
+            && !token.is_cancelled()
+            && let Some(text) = self
+                .run_post_request_hook(&cell, id, follow_up, token.clone())
+                .await
             && !follow_up
+            && !token.is_cancelled()
         {
             follow_up_text = Some(text);
         }
@@ -363,7 +323,7 @@ impl ChatService {
 
         let pending_compaction = {
             let mut data = cell.data.lock().unwrap();
-            data.cancel = None;
+            Self::retire_turn(&mut data, follow_up_text);
             data.step = None;
             data.running_calls.clear();
             data.rate_limit_until = None;
@@ -379,23 +339,25 @@ impl ChatService {
             let _ = self.apply_compaction(id, summary);
         }
 
-        if let Some(text) = follow_up_text {
-            self.enqueue(
-                &cell,
-                id,
-                Queued {
-                    parts: vec![Part::Text { text }],
-                    follow_up: true,
-                    command: None,
-                    parent_cancel: None,
-                    done: None,
-                },
-            );
-        }
-
         self.refresh_summaries();
-        if let Some(d) = done {
-            let _ = d.send(clone_outcome(&outcome));
+        TurnDone {
+            turn,
+            outcome: clone_outcome(&outcome),
+        }
+    }
+
+    pub(crate) fn retire_turn(data: &mut crate::chat::ChatData, follow_up: Option<String>) {
+        if let Some(token) = data.cancel.take()
+            && !token.is_cancelled()
+            && let Some(text) = follow_up
+        {
+            data.queue.push_front(Queued {
+                parts: vec![Part::Text { text }],
+                follow_up: true,
+                command: None,
+                parent_cancel: None,
+                done: None,
+            });
         }
     }
 
@@ -407,16 +369,17 @@ impl ChatService {
         &self,
         cell: &Arc<ChatCell>,
         id: &ChatId,
-        turn: &TurnId,
+        turn: TurnId,
         parts: Vec<Part>,
         model_choice: &ModelChoice,
         command: Option<String>,
-        finish: FinishKind,
         error: Option<String>,
-        state: Option<ChatState>,
-        done: Option<oneshot::Sender<TurnOutcome>>,
-        outcome: TurnOutcome,
-    ) {
+    ) -> TurnDone {
+        let finish = if error.is_some() {
+            FinishKind::Failed
+        } else {
+            FinishKind::Cancelled
+        };
         let _ = self.append(
             id,
             LogBody::TurnStarted {
@@ -445,21 +408,25 @@ impl ChatService {
             LogBody::TurnFinished {
                 turn: turn.clone(),
                 outcome: finish,
-                error,
+                error: error.clone(),
             },
         );
         {
             let mut data = cell.data.lock().unwrap();
             data.cancel = None;
             data.running_calls.clear();
-            if let Some(state) = state {
-                data.state = state;
+            if let Some(message) = &error {
+                data.state = ChatState::Failed {
+                    message: message.clone(),
+                };
             }
         }
         self.refresh_summaries();
-        if let Some(d) = done {
-            let _ = d.send(outcome);
-        }
+        let outcome = match error {
+            Some(message) => TurnOutcome::Failed { message },
+            None => TurnOutcome::Cancelled,
+        };
+        TurnDone { turn, outcome }
     }
 
     /// Shared by the public `compact()` and the proactive pre-turn compaction (native engine,
@@ -470,8 +437,13 @@ impl ChatService {
         &self,
         cell: &Arc<ChatCell>,
         chat: &ChatId,
+        cancel: CancellationToken,
     ) -> Result<(), ServiceError> {
-        self.ensure_prompt(cell).await?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ServiceError::Failed { message: "cancelled".into() }),
+            r = self.ensure_prompt(cell) => r,
+        }?;
         let (ctx, system, tools, history, model_choice, engine, settings) = {
             let data = cell.data.lock().unwrap();
             let prompt = data.prompt.as_ref().expect("ensure_prompt ran");
@@ -509,12 +481,13 @@ impl ChatService {
                 data.settings.clone(),
             )
         };
-        let info = self
-            .deps
-            .models
-            .info(&model_choice.model)
-            .await
-            .map_err(|e| ServiceError::Failed { message: e.message })?;
+        let info = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ServiceError::Failed { message: "cancelled".into() }),
+            r = self.deps.models.info(&model_choice.model) => {
+                r.map_err(|e| ServiceError::Failed { message: e.message })
+            }
+        }?;
         let resolved_model = gakode_policy::resolved(&settings.config, info, &model_choice);
         let input = TurnInput {
             ctx,
@@ -529,10 +502,18 @@ impl ChatService {
             let mut d = cell.data.lock().unwrap();
             std::mem::replace(&mut d.state, ChatState::Compacting)
         };
-        let result = engine.compact(input, CancellationToken::new()).await;
+        let result = engine.compact(input, cancel.clone()).await;
         let outcome = match result {
+            _ if cancel.is_cancelled() => Err(ServiceError::Failed {
+                message: "cancelled".into(),
+            }),
             Ok(summary) => self.apply_compaction(chat, summary),
-            Err(e) => Err(ServiceError::Failed { message: e.message }),
+            Err(e) => {
+                if matches!(e.kind, gakode_contracts::ModelErrorKind::Cancelled) {
+                    cancel.cancel();
+                }
+                Err(ServiceError::Failed { message: e.message })
+            }
         };
         cell.data.lock().unwrap().state = previous;
         outcome
@@ -752,6 +733,7 @@ impl ChatService {
         cell: &Arc<ChatCell>,
         chat: &ChatId,
         follow_up_active: bool,
+        cancel: CancellationToken,
     ) -> Option<String> {
         let (project, agent, root_chat, parent) = {
             let d = cell.data.lock().unwrap();
@@ -775,7 +757,6 @@ impl ChatService {
             tool_response: None,
             follow_up_active,
         };
-        let cancel = CancellationToken::new();
         let resp = self
             .deps
             .projects

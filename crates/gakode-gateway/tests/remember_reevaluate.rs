@@ -10,7 +10,7 @@ use gakode_core::{CallId, ChatId};
 use gakode_gateway::Gateway;
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -87,7 +87,22 @@ async fn remembering_a_shell_command_covers_only_the_exact_command() {
 async fn reevaluate_approves_pending_edits_but_not_one_in_git() {
     let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
     let settings = settings(json!({"approval": {"byDefault": "ask"}}), agents);
-    let gateway = Gateway::new(asking_projects());
+    let seen_confine = Arc::new(Mutex::new(Vec::new()));
+    let seen = seen_confine.clone();
+    let projects = FakeProjects::new(ready_empty(), move |req| match req {
+        WorkerRequest::Hooks { .. } => Ok(WorkerResponse::Hooks {
+            outcome: empty_outcome(),
+        }),
+        WorkerRequest::Preview { .. } => Ok(WorkerResponse::Preview { display: None }),
+        WorkerRequest::Tool { confine, .. } => {
+            seen.lock().unwrap().push(*confine);
+            Ok(WorkerResponse::Tool {
+                result: gakode_contracts::ToolResult::text("ok"),
+            })
+        }
+        _ => panic!("unexpected request"),
+    });
+    let gateway = Gateway::new(projects);
     let fake_chats = FakeChats::new();
     let chats_dyn: Arc<dyn Chats> = fake_chats.clone();
     gateway.set_chats(Arc::downgrade(&chats_dyn));
@@ -138,6 +153,7 @@ async fn reevaluate_approves_pending_edits_but_not_one_in_git() {
         .expect("the edit outside .git must be approved")
         .unwrap();
     assert!(matches!(r1.status, ToolStatus::Ok));
+    assert_eq!(*seen_confine.lock().unwrap(), vec![true]);
 
     assert_eq!(
         gateway.watch().borrow().len(),

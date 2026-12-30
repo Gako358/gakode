@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use gakode_chats::{ChatDeps, ChatService};
 use gakode_contracts::testing::*;
 use gakode_contracts::*;
-use gakode_core::{CallId, ChatId};
+use gakode_core::{CallId, ChatId, ProjectId};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -44,6 +45,93 @@ async fn cancel_ends_the_wait_for_project_start() {
         result.is_ok(),
         "cancelling must end the wait for the project, not hang forever"
     );
+
+    let history = svc.history(&chat, u64::MAX, 100).await.expect("history");
+    let finished = history
+        .iter()
+        .find_map(|r| match &r.body {
+            LogBody::TurnFinished { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .expect("TurnFinished logged");
+    assert!(
+        matches!(finished, FinishKind::Cancelled),
+        "got {finished:?}"
+    );
+}
+
+struct StalledInfoRegistry {
+    info: ModelInfo,
+    client: Arc<dyn ModelClient>,
+    started: Mutex<Option<oneshot::Sender<()>>>,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait::async_trait]
+impl ModelRegistry for StalledInfoRegistry {
+    async fn info(&self, _model: &gakode_core::config::ModelRef) -> Result<ModelInfo, ModelError> {
+        if let Some(tx) = self.started.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let release = { self.release.lock().unwrap().take() };
+        if let Some(release) = release {
+            let _ = release.await;
+        }
+        Ok(self.info.clone())
+    }
+
+    async fn client(
+        &self,
+        _model: &gakode_core::config::ModelRef,
+    ) -> Result<Arc<dyn ModelClient>, ModelError> {
+        Ok(self.client.clone())
+    }
+
+    fn refresh(&self) {}
+}
+
+#[tokio::test]
+async fn cancel_ends_stalled_model_lookup_before_engine_run() {
+    let settings = common::settings_for("test", "fake", "model-a", vec![common::lead_agent()]);
+    let project = common::make_project("turn-cancel-model-info");
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_release_tx, release_rx) = oneshot::channel::<()>();
+    let stalled: Arc<dyn ModelRegistry> = Arc::new(StalledInfoRegistry {
+        info: common::model_info("fake", "model-a", EngineKind::Native),
+        client: FakeModel::new(Vec::new()) as Arc<dyn ModelClient>,
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps = ChatDeps {
+        models: stalled,
+        ..base
+    };
+    let svc = ChatService::new(deps).expect("constructs");
+    let chat = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+
+    let (_, mut rx) = svc.subscribe(&chat, 20).await.expect("subscribe");
+    svc.send(&chat, vec![Part::Text { text: "go".into() }])
+        .await
+        .expect("send");
+    started_rx.await.expect("stalled model lookup reached");
+    svc.cancel(&chat).await.expect("cancel");
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        common::wait_for_turn_finished(&mut rx),
+    )
+    .await;
+    assert!(result.is_ok(), "cancel must end stalled model lookup");
 
     let history = svc.history(&chat, u64::MAX, 100).await.expect("history");
     let finished = history
@@ -526,6 +614,119 @@ async fn request_compaction_during_turn_is_applied_after() {
     );
 }
 
+struct CancelAwareCompactionEngine {
+    compact_started: tokio::sync::Mutex<Option<oneshot::Sender<()>>>,
+    run_count: tokio::sync::Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl TurnEngine for CancelAwareCompactionEngine {
+    async fn run_turn(
+        &self,
+        _input: TurnInput,
+        _gateway: Arc<dyn ToolGateway>,
+        events: mpsc::Sender<TurnEvent>,
+        _cancel: CancellationToken,
+    ) -> TurnOutcome {
+        *self.run_count.lock().await += 1;
+        let _ = events.send(common::committed_assistant("after")).await;
+        TurnOutcome::Completed
+    }
+
+    async fn compact(
+        &self,
+        _input: TurnInput,
+        cancel: CancellationToken,
+    ) -> Result<String, ModelError> {
+        if let Some(tx) = self.compact_started.lock().await.take() {
+            let _ = tx.send(());
+        }
+        cancel.cancelled().await;
+        Err(ModelError {
+            kind: ModelErrorKind::Cancelled,
+            status: None,
+            message: "cancelled".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn explicit_compact_is_serialized_with_send_and_cancel() {
+    let settings = common::settings_for("test", "fake", "model-a", vec![common::lead_agent()]);
+    let project = common::make_project("turn-compact-serialize");
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+    let engine = Arc::new(CancelAwareCompactionEngine {
+        compact_started: tokio::sync::Mutex::new(Some(compact_started_tx)),
+        run_count: tokio::sync::Mutex::new(0),
+    });
+    let native = engine.clone() as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+    let svc = ChatService::new(deps).expect("constructs");
+    let chat = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+
+    let svc2 = svc.clone();
+    let chat2 = chat.clone();
+    let compact_task = tokio::spawn(async move { svc2.compact(&chat2).await });
+    compact_started_rx.await.expect("explicit compact started");
+
+    svc.send(
+        &chat,
+        vec![Part::Text {
+            text: "during compact".into(),
+        }],
+    )
+    .await
+    .expect("send during compact");
+    svc.cancel(&chat).await.expect("cancel");
+
+    let compact_result = tokio::time::timeout(Duration::from_secs(3), compact_task)
+        .await
+        .expect("compact task completes")
+        .expect("join");
+    assert!(
+        matches!(compact_result, Err(ServiceError::Failed { .. })),
+        "cancelling explicit compact should surface as a cancelled failure, got {compact_result:?}"
+    );
+
+    let (_, mut rx) = svc.subscribe(&chat, 100).await.expect("subscribe");
+    svc.send(
+        &chat,
+        vec![Part::Text {
+            text: "after cancel".into(),
+        }],
+    )
+    .await
+    .expect("send after cancel");
+    common::wait_for_turn_finished(&mut rx).await;
+
+    let runs = *engine.run_count.lock().await;
+    assert_eq!(runs, 1, "only the post-cancel message should run");
+
+    let history = svc.history(&chat, u64::MAX, 200).await.expect("history");
+    let during_compact_logged = history.iter().any(|r| {
+        matches!(&r.body, LogBody::Message { message, .. }
+            if message.parts.iter().any(|p| matches!(p, Part::Text { text } if text == "during compact")))
+    });
+    assert!(
+        !during_compact_logged,
+        "cancel must drop sends queued during explicit compaction"
+    );
+}
+
 // 13. History handed to an engine is always repaired: every ToolCall gets a ToolOutput,
 // Interrupted if it never got one.
 #[tokio::test]
@@ -680,4 +881,282 @@ async fn store_errors_fail_the_turn_visibly() {
         .await
         .expect("send");
     wait_for_state(&svc, &chat, |s| matches!(s, ChatState::Failed { .. })).await;
+}
+
+struct CancelableCompactionEngine {
+    run_count: tokio::sync::Mutex<u32>,
+    compact_started: tokio::sync::Mutex<Option<oneshot::Sender<()>>>,
+    compact_blocks_remaining: tokio::sync::Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl TurnEngine for CancelableCompactionEngine {
+    async fn run_turn(
+        &self,
+        _input: TurnInput,
+        _gateway: Arc<dyn ToolGateway>,
+        events: mpsc::Sender<TurnEvent>,
+        _cancel: CancellationToken,
+    ) -> TurnOutcome {
+        let mut count = self.run_count.lock().await;
+        let idx = *count;
+        *count += 1;
+        drop(count);
+        if idx == 0 {
+            let _ = events
+                .send(TurnEvent::Usage {
+                    usage: Usage {
+                        input: 1,
+                        output: 1,
+                        cache_read: 0,
+                        cache_write: 0,
+                    },
+                    cost_usd: None,
+                    context_tokens: Some(90_000),
+                })
+                .await;
+        }
+        let _ = events.send(common::committed_assistant("ok")).await;
+        TurnOutcome::Completed
+    }
+
+    async fn compact(
+        &self,
+        _input: TurnInput,
+        cancel: CancellationToken,
+    ) -> Result<String, ModelError> {
+        let mut blocks_remaining = self.compact_blocks_remaining.lock().await;
+        if *blocks_remaining > 0 {
+            *blocks_remaining -= 1;
+            drop(blocks_remaining);
+            if let Some(tx) = self.compact_started.lock().await.take() {
+                let _ = tx.send(());
+            }
+            cancel.cancelled().await;
+            return Err(ModelError {
+                kind: ModelErrorKind::Cancelled,
+                status: None,
+                message: "cancelled".into(),
+            });
+        }
+        Ok("summary".into())
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_preturn_compaction_allows_next_message() {
+    let settings = common::settings_for("test", "fake", "model-a", vec![common::lead_agent()]);
+    let project = common::make_project("turn-cancel-preturn-compaction");
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+    let engine = Arc::new(CancelableCompactionEngine {
+        run_count: tokio::sync::Mutex::new(0),
+        compact_started: tokio::sync::Mutex::new(Some(compact_started_tx)),
+        compact_blocks_remaining: tokio::sync::Mutex::new(1),
+    });
+    let native = engine as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+    let svc = ChatService::new(deps).expect("constructs");
+
+    let chat = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+    let (_, mut rx) = svc.subscribe(&chat, 20).await.expect("subscribe");
+
+    svc.send(&chat, vec![Part::Text { text: "one".into() }])
+        .await
+        .expect("send one");
+    common::wait_for_turn_finished(&mut rx).await;
+
+    svc.send(&chat, vec![Part::Text { text: "two".into() }])
+        .await
+        .expect("send two");
+    compact_started_rx.await.expect("compaction started");
+    svc.cancel(&chat).await.expect("cancel");
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        common::wait_for_turn_finished(&mut rx),
+    )
+    .await
+    .expect("cancel should stop the preturn compaction wait");
+
+    svc.send(
+        &chat,
+        vec![Part::Text {
+            text: "three".into(),
+        }],
+    )
+    .await
+    .expect("send three");
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        common::wait_for_turn_finished(&mut rx),
+    )
+    .await
+    .expect("next message should still run");
+}
+
+struct HookCancelProjects {
+    projects: tokio::sync::watch::Sender<Vec<ProjectSummary>>,
+    hook_started: tokio::sync::Mutex<Option<oneshot::Sender<()>>>,
+    blocked_once: tokio::sync::Mutex<bool>,
+}
+
+impl HookCancelProjects {
+    fn new(project: &ProjectSummary, hook_started: oneshot::Sender<()>) -> Arc<Self> {
+        let (projects, _rx) = tokio::sync::watch::channel(vec![project.clone()]);
+        Arc::new(Self {
+            projects,
+            hook_started: tokio::sync::Mutex::new(Some(hook_started)),
+            blocked_once: tokio::sync::Mutex::new(false),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Projects for HookCancelProjects {
+    fn watch(&self) -> tokio::sync::watch::Receiver<Vec<ProjectSummary>> {
+        self.projects.subscribe()
+    }
+
+    async fn open(
+        &self,
+        root: std::path::PathBuf,
+        _mode: OpenMode,
+    ) -> Result<ProjectId, ServiceError> {
+        Ok(ProjectId::from_root(&root))
+    }
+
+    async fn close(&self, _id: &ProjectId) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn restart(&self, _id: &ProjectId) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn forget(&self, _id: &ProjectId) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn discover(&self) -> Result<Vec<std::path::PathBuf>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    async fn worker(
+        &self,
+        _id: &ProjectId,
+        req: WorkerRequest,
+        _progress: Option<tokio::sync::mpsc::Sender<ToolProgress>>,
+        cancel: CancellationToken,
+    ) -> Result<WorkerResponse, WorkerError> {
+        if let WorkerRequest::Hooks {
+            kind: gakode_core::config::HookKind::PostRequest,
+            ..
+        } = req
+        {
+            let mut blocked_once = self.blocked_once.lock().await;
+            if !*blocked_once {
+                *blocked_once = true;
+                drop(blocked_once);
+                if let Some(tx) = self.hook_started.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                cancel.cancelled().await;
+                return Err(WorkerError::Cancelled);
+            }
+            return Ok(WorkerResponse::Hooks {
+                outcome: HookOutcome {
+                    follow_up: Some("allowed follow-up".into()),
+                    ..common::empty_hook_outcome()
+                },
+            });
+        }
+        Ok(WorkerResponse::Hooks {
+            outcome: common::empty_hook_outcome(),
+        })
+    }
+
+    async fn ready(&self, _id: &ProjectId) -> Result<WorkerReady, WorkerError> {
+        Ok(WorkerReady {
+            protocol: 1,
+            tools: Vec::new(),
+            mcp: Vec::new(),
+            agents_md: Vec::new(),
+        })
+    }
+
+    fn set_client_env(&self, _env: BTreeMap<String, String>) {}
+
+    async fn shutdown(&self) {}
+}
+
+#[tokio::test]
+async fn cancel_during_post_request_hook_suppresses_follow_up() {
+    let settings = common::settings_for("test", "fake", "model-a", vec![common::lead_agent()]);
+    let project = common::make_project("turn-cancel-post-hook");
+    let (hook_started_tx, hook_started_rx) = oneshot::channel();
+    let projects = HookCancelProjects::new(&project, hook_started_tx) as Arc<dyn Projects>;
+    let deps = common::make_deps_with_projects(
+        settings.clone(),
+        projects,
+        vec![
+            common::completed_step("ok"),
+            common::completed_step("after"),
+        ],
+        Vec::new(),
+    );
+    let svc = ChatService::new(deps).expect("constructs");
+
+    let chat = svc
+        .create(NewChat {
+            project: project.id.clone(),
+            agent: Some("lead".into()),
+            profile: Some("test".into()),
+            title: None,
+        })
+        .await
+        .expect("create");
+    let (_, mut rx) = svc.subscribe(&chat, 20).await.expect("subscribe");
+
+    svc.send(&chat, vec![Part::Text { text: "go".into() }])
+        .await
+        .expect("send");
+    hook_started_rx.await.expect("hook started");
+    svc.cancel(&chat).await.expect("cancel");
+    common::wait_for_turn_finished(&mut rx).await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let finished_before = svc
+        .history(&chat, u64::MAX, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| matches!(r.body, LogBody::TurnFinished { .. }))
+        .count();
+    assert_eq!(
+        finished_before, 1,
+        "cancelled hook must not enqueue follow-up"
+    );
+
+    svc.send(
+        &chat,
+        vec![Part::Text {
+            text: "next".into(),
+        }],
+    )
+    .await
+    .expect("send next");
+    common::wait_for_turn_finished(&mut rx).await;
 }

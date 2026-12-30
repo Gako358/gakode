@@ -125,6 +125,76 @@ async fn spawn_agent_denied_keeps_denied_status_with_the_allowed_models() {
 }
 
 #[tokio::test]
+async fn malformed_explicit_spawn_model_is_rejected_before_chat_service() {
+    let agents = vec![
+        agent("lead", AgentMode::Primary, &[], &[]),
+        agent("worker", AgentMode::Subagent, &[], &["lead"]),
+    ];
+    let settings = settings(json!({}), agents);
+    let projects = FakeProjects::new(ready_empty(), echo_handler());
+    let gateway = Gateway::new(projects);
+    let chats = RecordingChats::new();
+    chats.set_subagent(Ok(gakode_contracts::SubagentReport {
+        chat: ChatId::new(),
+        text: "should not run".into(),
+        status: ToolStatus::Ok,
+    }));
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let ctx = ctx(&settings, "lead");
+
+    let r = gateway
+        .call(
+            &ctx,
+            call(
+                "gakode__spawn_agent",
+                json!({"agent": "worker", "task": "do it", "model": "malformed"}),
+            ),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(matches!(r.status, ToolStatus::Error));
+    assert!(result_text(&r).contains("invalid model reference"));
+    assert_eq!(chats.subagent_calls(), 0, "chat service must not be called");
+}
+
+#[tokio::test]
+async fn spawn_agent_without_explicit_model_preserves_default_resolution() {
+    let agents = vec![
+        agent("lead", AgentMode::Primary, &[], &[]),
+        agent("worker", AgentMode::Subagent, &[], &["lead"]),
+    ];
+    let settings = settings(json!({}), agents);
+    let projects = FakeProjects::new(ready_empty(), echo_handler());
+    let gateway = Gateway::new(projects);
+    let chats = RecordingChats::new();
+    chats.set_subagent(Ok(gakode_contracts::SubagentReport {
+        chat: ChatId::new(),
+        text: "ok".into(),
+        status: ToolStatus::Ok,
+    }));
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let ctx = ctx(&settings, "lead");
+
+    let r = gateway
+        .call(
+            &ctx,
+            call(
+                "gakode__spawn_agent",
+                json!({"agent": "worker", "task": "do it"}),
+            ),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(matches!(r.status, ToolStatus::Ok));
+    assert_eq!(chats.subagent_calls(), 1);
+    assert_eq!(chats.last_spawn().and_then(|spawn| spawn.model), None);
+}
+
+#[tokio::test]
 async fn post_tool_call_hook_runs_after_a_daemon_side_tool() {
     let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
     let settings = settings(json!({}), agents);

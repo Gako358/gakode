@@ -178,9 +178,16 @@ impl ProjectService {
         }
     }
 
-    async fn await_ready_or_fail(&self, shared: &Arc<Shared>) -> Result<(), WorkerError> {
+    async fn await_ready_or_fail(
+        &self,
+        shared: &Arc<Shared>,
+        cancel: &CancellationToken,
+    ) -> Result<(), WorkerError> {
         let mut rx = shared.state_tx.subscribe();
         loop {
+            if cancel.is_cancelled() {
+                return Err(WorkerError::Cancelled);
+            }
             let state = rx.borrow().clone();
             match state {
                 ProjectState::Ready => return Ok(()),
@@ -196,10 +203,15 @@ impl ProjectService {
                 }
                 ProjectState::Starting { .. } => {}
             }
-            if rx.changed().await.is_err() {
-                return Err(WorkerError::Crashed {
-                    message: "project service stopped".into(),
-                });
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(WorkerError::Crashed {
+                            message: "project service stopped".into(),
+                        });
+                    }
+                }
+                _ = cancel.cancelled() => return Err(WorkerError::Cancelled),
             }
         }
     }
@@ -326,8 +338,14 @@ impl Projects for ProjectService {
         let shared = self.get(id).map_err(|_| WorkerError::Crashed {
             message: "unknown project".into(),
         })?;
+        if cancel.is_cancelled() {
+            return Err(WorkerError::Cancelled);
+        }
         self.ensure_started(&shared).await;
-        self.await_ready_or_fail(&shared).await?;
+        self.await_ready_or_fail(&shared, &cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(WorkerError::Cancelled);
+        }
         let call_id = shared
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -342,6 +360,10 @@ impl Projects for ProjectService {
             // across the await below, it would keep write_rx.recv() from ever seeing
             // None, so a dead worker's writer_loop (and finish()'s drain_pending)
             // would never run and this call would hang forever instead of crashing.
+            if cancel.is_cancelled() {
+                shared.pending.lock().unwrap().remove(&call_id);
+                return Err(WorkerError::Cancelled);
+            }
             let sender = shared.to_worker.lock().unwrap().clone();
             let Some(sender) = sender else {
                 shared.pending.lock().unwrap().remove(&call_id);
@@ -379,7 +401,8 @@ impl Projects for ProjectService {
             message: "unknown project".into(),
         })?;
         self.ensure_started(&shared).await;
-        self.await_ready_or_fail(&shared).await?;
+        self.await_ready_or_fail(&shared, &CancellationToken::new())
+            .await?;
         shared
             .mutable
             .lock()

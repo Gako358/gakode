@@ -5,7 +5,7 @@
 // what stdin content, if any, this process received.
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -15,6 +15,11 @@ use serde_json::{Value, json};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--grandchild") {
+        let _ready = UnixStream::connect(&args[2]).unwrap();
+        thread::sleep(Duration::from_secs(100));
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("auth") {
         return;
     }
@@ -57,6 +62,47 @@ fn main() {
                 write_marker(&marker, &format!("unexpected-input:{line}"));
             }
         }
+        "gakode-test-sentinel-invalid-init" => {
+            let mut probe = UnixStream::connect(fixture_socket(&marker)).unwrap();
+            let mut request = [0];
+            probe.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"?");
+            // The pipe stays open. Capture even partial lines before the
+            // invalid init can cause the engine to terminate this process.
+            let stdin = io::stdin();
+            let available = rustix::io::ioctl_fionread(&stdin).unwrap();
+            let mut bytes = vec![0; available as usize];
+            stdin.lock().read_exact(&mut bytes).unwrap();
+            write_marker_json(
+                &marker,
+                startup_snapshot_json(
+                    &args,
+                    prompt_file.as_deref(),
+                    &String::from_utf8_lossy(&bytes),
+                ),
+            );
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__read_file", "Bash"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+        }
+        "gakode-test-sentinel-valid" => {
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__read_file"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+            let stdin_line = read_one_stdin_line(&None);
+            write_marker_json(
+                &marker,
+                startup_snapshot_json(&args, prompt_file.as_deref(), &stdin_line),
+            );
+            emit(
+                &json!({"type": "result", "subtype": "success", "session_id": session_id,
+                "total_cost_usd": 0.0, "usage": {}}),
+            );
+        }
         "gakode-test-premature-call" => {
             if let Some(path) = &mcp_config {
                 call_tool_raw(path, "read_file", json!({"path": "/x"}));
@@ -82,24 +128,17 @@ fn main() {
             eprintln!("fake-claude: simulated crash, no API key configured");
         }
         "gakode-test-orphan-child" => {
-            if let Some(path) = &marker
-                && let Ok(grandchild) = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg("sleep 100")
-                    .spawn()
-            {
-                let _ = fs::write(
-                    path.with_extension("child-pid"),
-                    grandchild.id().to_string(),
-                );
-            }
             emit(&json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__read_file"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
             }));
             read_one_stdin_line(&marker);
-            thread::sleep(Duration::from_secs(100));
+            std::process::Command::new(env::current_exe().unwrap())
+                .arg("--grandchild")
+                .arg(fixture_socket(&marker))
+                .status()
+                .unwrap();
         }
         "gakode-test-stale-resume" => {
             if resume.is_some() {
@@ -189,6 +228,24 @@ fn write_marker(marker: &Option<PathBuf>, content: &str) {
     if let Some(path) = marker {
         let _ = fs::write(path, content);
     }
+}
+
+fn fixture_socket(marker: &Option<PathBuf>) -> PathBuf {
+    let chat = marker.as_ref().unwrap().parent().unwrap();
+    chat.parent().unwrap().join("fixture.sock")
+}
+
+fn write_marker_json(marker: &Option<PathBuf>, value: Value) {
+    fs::write(marker.as_ref().unwrap(), value.to_string()).unwrap();
+}
+
+fn startup_snapshot_json(args: &[String], prompt_file: Option<&str>, stdin: &str) -> Value {
+    let prompt = fs::read_to_string(prompt_file.unwrap()).unwrap();
+    json!({
+        "args": args,
+        "prompt": prompt,
+        "stdin": stdin,
+    })
 }
 
 fn call_tool_raw(mcp_config_path: &Path, name: &str, arguments: Value) {

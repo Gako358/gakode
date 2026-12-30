@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -8,12 +9,13 @@ use tokio_util::sync::CancellationToken;
 
 use gakode_contracts::testing::{FakeGateway, FakeModel, FakeRegistry, test_ctx, test_settings};
 use gakode_contracts::{
-    EngineKind, Initiator, Message, ModelClient, ModelError, ModelErrorKind, ModelEvent, ModelInfo,
-    ModelRequest, ModelStream, Part, ResolvedModel, Role, ToolCall, ToolResult, ToolSpec,
-    ToolStatus, TurnEngine, TurnEvent, TurnInput, TurnOutcome, Usage,
+    AgentDef, ChatKind, EngineKind, Initiator, Message, ModelClient, ModelError, ModelErrorKind,
+    ModelEvent, ModelInfo, ModelRequest, ModelStream, Part, ResolvedModel, Role, ServiceError,
+    Settings, ToolCall, ToolCtx, ToolGateway, ToolResult, ToolSpec, ToolStatus, TurnEngine,
+    TurnEvent, TurnInput, TurnOutcome, Usage,
 };
-use gakode_core::CallId;
 use gakode_core::config::ModelRef;
+use gakode_core::{CallId, ProjectId};
 use gakode_engine::NativeEngine;
 
 /// A `ModelClient` whose stream yields a fixed, possibly empty sequence of items and then
@@ -44,6 +46,59 @@ impl ModelClient for ScriptedThenSilentModel {
                 None => Poll::Pending,
             },
         )))
+    }
+}
+
+struct BlockingGateway {
+    active: Arc<AtomicUsize>,
+}
+
+impl BlockingGateway {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn active_calls(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+}
+
+struct ActiveCallGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolGateway for BlockingGateway {
+    async fn call(
+        &self,
+        _ctx: &ToolCtx,
+        _call: ToolCall,
+        _cancel: CancellationToken,
+    ) -> ToolResult {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let _active_guard = ActiveCallGuard {
+            active: Arc::clone(&self.active),
+        };
+        futures_util::future::pending::<()>().await;
+        ToolResult::text("unreachable")
+    }
+
+    async fn tools(
+        &self,
+        _project: &ProjectId,
+        _settings: &Settings,
+        _agent: &AgentDef,
+        _kind: ChatKind,
+    ) -> Result<Arc<[ToolSpec]>, ServiceError> {
+        Ok(Vec::<ToolSpec>::new().into())
     }
 }
 
@@ -585,6 +640,172 @@ async fn cancel_while_the_gateway_ignores_the_token_still_gives_every_call_a_res
         }
         other => panic!("unexpected parts: {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_a_blocked_first_call_keeps_completed_later_results() {
+    let (blocked_call, blocked_part) = tool_call_part("blocked", json!({}));
+    let (fast_a_call, fast_a_part) = tool_call_part("fast-a", json!({}));
+    let (fast_b_call, fast_b_part) = tool_call_part("fast-b", json!({}));
+    let fake_model = FakeModel::new(vec![vec![
+        Ok(ModelEvent::PartDone {
+            index: 0,
+            part: blocked_part,
+        }),
+        Ok(ModelEvent::PartDone {
+            index: 1,
+            part: fast_a_part,
+        }),
+        Ok(ModelEvent::PartDone {
+            index: 2,
+            part: fast_b_part,
+        }),
+        Ok(ModelEvent::Stop {
+            reason: gakode_contracts::StopReason::ToolUse,
+        }),
+    ]]);
+    let registry = FakeRegistry::new(model_info(None), fake_model.clone());
+    let engine = NativeEngine::new(registry);
+
+    let gateway = FakeGateway::new(vec![], |call| {
+        if call.name == "blocked" {
+            std::thread::sleep(Duration::from_millis(900));
+            ToolResult::text("blocked-done")
+        } else {
+            std::thread::sleep(Duration::from_millis(40));
+            ToolResult::text(format!("{}-done", call.name))
+        }
+    });
+
+    let cancel = CancellationToken::new();
+    let cancel_in_background = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_in_background.cancel();
+    });
+
+    let input = turn_input(resolved(model_info(None)));
+    let started = Instant::now();
+    let (outcome, events) =
+        run_within(Duration::from_secs(5), &engine, input, gateway, cancel).await;
+    let elapsed = started.elapsed();
+
+    assert!(matches!(outcome, TurnOutcome::Cancelled));
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "did not stop after one shared cancellation grace window: {elapsed:?}"
+    );
+    assert_eq!(fake_model.requests().len(), 1, "must not start a new step");
+
+    let committed: Vec<Message> = events
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::Committed { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    let tool_outputs = &committed[1];
+    match (
+        &tool_outputs.parts[0],
+        &tool_outputs.parts[1],
+        &tool_outputs.parts[2],
+    ) {
+        (
+            Part::ToolOutput {
+                call_id: blocked_id,
+                result: blocked_result,
+                ..
+            },
+            Part::ToolOutput {
+                call_id: fast_a_id,
+                result: fast_a_result,
+                ..
+            },
+            Part::ToolOutput {
+                call_id: fast_b_id,
+                result: fast_b_result,
+                ..
+            },
+        ) => {
+            assert_eq!(*blocked_id, blocked_call.id);
+            assert_eq!(blocked_result.status, ToolStatus::Cancelled);
+            assert_eq!(*fast_a_id, fast_a_call.id);
+            assert_eq!(fast_a_result.status, ToolStatus::Ok);
+            assert_eq!(*fast_b_id, fast_b_call.id);
+            assert_eq!(fast_b_result.status, ToolStatus::Ok);
+        }
+        other => panic!("unexpected parts: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_with_many_blocked_calls_uses_one_grace_window_and_aborts_leftovers() {
+    let mut first_step = Vec::new();
+    let mut expected_call_ids = Vec::new();
+    for index in 0..8 {
+        let (call, part) = tool_call_part(&format!("blocked-{index}"), json!({}));
+        expected_call_ids.push(call.id);
+        first_step.push(Ok(ModelEvent::PartDone { index, part }));
+    }
+    first_step.push(Ok(ModelEvent::Stop {
+        reason: gakode_contracts::StopReason::ToolUse,
+    }));
+
+    let fake_model = FakeModel::new(vec![first_step]);
+    let registry = FakeRegistry::new(model_info(None), fake_model.clone());
+    let engine = NativeEngine::new(registry);
+
+    let blocking_gateway = BlockingGateway::new();
+    let gateway: Arc<dyn ToolGateway> = blocking_gateway.clone();
+
+    let cancel = CancellationToken::new();
+    let cancel_in_background = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_in_background.cancel();
+    });
+
+    let input = turn_input(resolved(model_info(None)));
+    let started = Instant::now();
+    let (outcome, events) =
+        run_within(Duration::from_secs(5), &engine, input, gateway, cancel).await;
+
+    assert!(matches!(outcome, TurnOutcome::Cancelled));
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "cancel with many blocked calls took too long: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(fake_model.requests().len(), 1, "must not start a new step");
+
+    let committed: Vec<Message> = events
+        .into_iter()
+        .filter_map(|e| match e {
+            TurnEvent::Committed { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    let tool_outputs = &committed[1];
+    assert_eq!(tool_outputs.parts.len(), 8);
+    for (part, expected_id) in tool_outputs.parts.iter().zip(expected_call_ids.iter()) {
+        match part {
+            Part::ToolOutput {
+                call_id, result, ..
+            } => {
+                assert_eq!(call_id, expected_id);
+                assert_eq!(result.status, ToolStatus::Cancelled);
+            }
+            other => panic!("unexpected part: {other:?}"),
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while blocking_gateway.active_calls() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("aborted blocked calls should clean up quickly");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
