@@ -14,6 +14,7 @@ let
     import re
     import shutil
     import signal
+    import subprocess
     import tempfile
     import time
     from pathlib import Path
@@ -27,6 +28,11 @@ let
 
     LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
     OWNER = re.compile(rf"^{LOGIN}$")
+    REMOTE_URL_PATTERNS = (
+        re.compile(rf"^git@github\.com:({LOGIN})/[A-Za-z0-9._-]+$"),
+        re.compile(rf"^ssh://git@github\.com(?::22)?/({LOGIN})/[A-Za-z0-9._-]+$"),
+        re.compile(rf"^https://github\.com/({LOGIN})/[A-Za-z0-9._-]+$"),
+    )
     REPO = re.compile(rf"^({LOGIN})/((?!\.+$)[A-Za-z0-9._-]{{1,100}})$")
     ISSUE_URL = re.compile(rf"^https://github\.com/({LOGIN})/(?!\.+/)[A-Za-z0-9._-]{{1,100}}/(?:issues|pull)/[1-9][0-9]{{0,9}}$")
     NODE_ID = re.compile(r"^[A-Za-z0-9_=-]{1,128}$")
@@ -100,7 +106,7 @@ let
         "project_item_add": ("Add an issue or pull request to a project", {**PROJECT_ARG, "url": "url"}, ["owner", "number", "url"]),
         "project_item_edit": ("Set one field value on a project item by field name", {**PROJECT_ARG, "url": "url", "field": "line", "value": "line", "text": "line", "numberValue": "float", "date": "date", "iterationId": "nodeid", "clear": "bool"}, ["owner", "number", "url", "field"]),
         "pr_list": ("List pull requests, optionally only those whose head is one branch", {**REPO_ARG, "head": "branch", "state": "prstate", "limit": "limit"}, ["repo"]),
-        "pr_inbox": ("List open pull requests of all configured owners that request the authenticated user's review, with size, CI state, mergeability and the user's latest review; truncated is true when a search matched more than it returned", {}, []),
+        "pr_inbox": ("List open pull requests of the session's allowed owners that request the authenticated user's review, with size, CI state, mergeability and the user's latest review; truncated is true when a search matched more than it returned", {}, []),
         "pr_view": ("View a pull request's description, state, head and base commits", ISSUE_ARG, ["repo", "number"]),
         "pr_diff": ("Show a pull request's full unified diff as stdout text", ISSUE_ARG, ["repo", "number"]),
         "pr_compare": ("Compare two commits of a repository with per-file patches", {**REPO_ARG, "base": "sha", "head": "sha"}, ["repo", "base", "head"]),
@@ -642,14 +648,49 @@ let
             await server.run(streams[0], streams[1], server.create_initialization_options())
 
 
+    def remote_owners(git):
+        cwd = os.getcwd()
+        env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CEILING_DIRECTORIES": str(Path(cwd).parent)}
+        try:
+            result = subprocess.run([git, "config", "--local", "--no-includes", "-z", "--get-regexp", r"^remote\..*\.url$"], cwd=cwd, env=env, capture_output=True, text=True)
+        except OSError:
+            return set()
+        if result.returncode != 0:
+            return set()
+        owners = set()
+        # -z NUL-terminates each "key\nvalue" record, so a value with an embedded
+        # newline cannot be mistaken for a second config line.
+        for record in result.stdout.split("\0"):
+            if not record:
+                continue
+            _, _, url = record.partition("\n")
+            for pattern in REMOTE_URL_PATTERNS:
+                match = pattern.fullmatch(url)
+                if match:
+                    owners.add(match.group(1).lower())
+                    break
+        return owners
+
+
     def cli():
         parser = argparse.ArgumentParser()
         parser.add_argument("--config", required=True)
         ns = parser.parse_args()
         with open(ns.config, encoding="utf-8") as f: config = json.load(f)
-        if set(config) != {"owners"} or not isinstance(config["owners"], list) or not config["owners"] or any(not isinstance(x, str) or not OWNER.fullmatch(x) for x in config["owners"]) or len({x.lower() for x in config["owners"]}) != len(config["owners"]):
+        if set(config) - {"owners", "ownersFromCwd"}:
             raise SystemExit("invalid config")
-        asyncio.run(main(config, "__PACKAGED_GH__", "__PACKAGED_GH_STACK__", "__PACKAGED_GIT__"))
+        owners = config.get("owners", [])
+        if not isinstance(owners, list) or any(not isinstance(x, str) or not OWNER.fullmatch(x) for x in owners) or len({x.lower() for x in owners}) != len(owners):
+            raise SystemExit("invalid config")
+        owners_from_cwd = config.get("ownersFromCwd", False)
+        if not isinstance(owners_from_cwd, bool):
+            raise SystemExit("invalid config")
+        merged = {x.lower() for x in owners}
+        if owners_from_cwd:
+            merged |= remote_owners("__PACKAGED_GIT__")
+        if not merged:
+            raise SystemExit("gh-mcp has no owners")
+        asyncio.run(main({"owners": sorted(merged)}, "__PACKAGED_GH__", "__PACKAGED_GH_STACK__", "__PACKAGED_GIT__"))
 
 
     if __name__ == "__main__": cli()

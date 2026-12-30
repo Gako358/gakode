@@ -170,7 +170,13 @@ impl View for ProjectView {
             ProjectState::Closed => {
                 lines.push(Line::raw("press r to open, U to open unjailed"));
             }
-            ProjectState::Starting { .. } | ProjectState::Ready => {}
+            ProjectState::Ready => {
+                lines.push(Line::styled(
+                    "SPC e e: open last or new chat, then i to write",
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            ProjectState::Starting { .. } => {}
         }
         for warning in &summary.warnings {
             lines.push(Line::styled(

@@ -1,10 +1,19 @@
 use serde_json::Value;
 
-use gakode_contracts::{AgentMode, ClientRequest, NewChat};
+use gakode_contracts::{AgentMode, ClientRequest, NewChat, NoticeLevel};
 use gakode_core::ChatId;
 use gakode_tui::{Action, Cx, PickItem, Place, Then, View, ViewSpec};
 
 use crate::view::ChatView;
+
+/// Shown instead of silently doing nothing when a command needs a project and there is none
+/// (the Overview has no project).
+fn warn_no_project(cx: &mut Cx) {
+    cx.act(Action::Notice {
+        level: NoticeLevel::Warn,
+        text: "No project selected: SPC p p to switch, SPC p r to add one".into(),
+    });
+}
 
 pub const BINDINGS: &[(&str, &str, &str)] = &[
     ("e e", "Open last chat", "chat.open-last-or-new"),
@@ -64,6 +73,7 @@ pub fn open_last_or_new(cx: &mut Cx) {
 
 pub fn new_chat(cx: &mut Cx) {
     let Some(project) = cx.project().cloned() else {
+        warn_no_project(cx);
         return;
     };
     cx.act(Action::Request {
@@ -83,6 +93,7 @@ pub fn new_chat(cx: &mut Cx) {
 
 pub fn new_lead_github(cx: &mut Cx) {
     let Some(project) = cx.project().cloned() else {
+        warn_no_project(cx);
         return;
     };
     cx.act(Action::Request {
@@ -102,6 +113,7 @@ pub fn new_lead_github(cx: &mut Cx) {
 
 pub fn pick_agent_private(cx: &mut Cx) {
     let Some(project) = cx.project().cloned() else {
+        warn_no_project(cx);
         return;
     };
     let items = cx
@@ -155,4 +167,43 @@ pub fn find_chat(cx: &mut Cx) {
         title: "Find chat".into(),
         items,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gakode_tui::Harness;
+
+    const NO_PROJECT_NOTICE: &str = "No project selected: SPC p p to switch, SPC p r to add one";
+
+    fn shows_no_project_notice(f: gakode_tui::CommandFn) -> bool {
+        let mut harness = Harness::new(Box::new(ChatView::new(ChatId::default())), 80, 24);
+        harness.global(f);
+        harness.actions().iter().any(|a| {
+            matches!(
+                a,
+                Action::Notice { level: NoticeLevel::Warn, text } if text.as_str() == NO_PROJECT_NOTICE
+            )
+        })
+    }
+
+    #[test]
+    fn new_chat_without_a_project_shows_the_no_project_notice() {
+        assert!(shows_no_project_notice(new_chat));
+    }
+
+    #[test]
+    fn new_lead_github_without_a_project_shows_the_no_project_notice() {
+        assert!(shows_no_project_notice(new_lead_github));
+    }
+
+    #[test]
+    fn pick_agent_private_without_a_project_shows_the_no_project_notice() {
+        assert!(shows_no_project_notice(pick_agent_private));
+    }
+
+    #[test]
+    fn open_last_or_new_without_a_project_shows_the_no_project_notice() {
+        assert!(shows_no_project_notice(open_last_or_new));
+    }
 }

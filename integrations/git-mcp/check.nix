@@ -237,6 +237,20 @@ let
             self.assertEqual(result2["status"], "unauthorized_remote")
             self.assertEqual(result2["argv"], [])
 
+        async def test_empty_owners_allows_commit_and_switch_but_refuses_fetch_and_push(self):
+            app = GitMcp({**self.config, "owners": []}, self.gitBin, self.sshBin, self.trueBin, self.falseBin)
+            (self.client / "new.txt").write_text("new\n")
+            committed = await app.execute("commit", {"root": str(self.client), "branch": "layer", "base": self.branch, "paths": ["new.txt"], "message": "feat: layer"})
+            self.assertEqual(committed["status"], "ok", committed)
+            switched = await app.execute("switch", {"root": str(self.client), "branch": "layer"})
+            self.assertEqual(switched["status"], "ok", switched)
+            fetched = await app.execute("fetch", {"root": str(self.client)})
+            self.assertEqual(fetched["status"], "unauthorized_remote")
+            self.assertEqual(fetched["argv"], [])
+            pushed = await app.execute("push", {"root": str(self.client), "branch": self.branch})
+            self.assertEqual(pushed["status"], "unauthorized_remote")
+            self.assertEqual(pushed["argv"], [])
+
         async def test_remote_not_found(self):
             result = await self.app.execute("fetch", {"root": str(self.client), "remote": "upstream"})
             self.assertEqual(result["status"], "remote_not_found")
@@ -576,7 +590,6 @@ let
                 {},
                 {"repos": [], "owners": ["a"], "knownHosts": "/dev/null"},
                 {"repos": [{"root": "rel", "gitDir": "/g", "commonDir": "/c"}], "owners": ["a"], "knownHosts": "/dev/null"},
-                {"repos": self.config["repos"], "owners": [], "knownHosts": "/dev/null"},
                 {"repos": self.config["repos"], "owners": ["a", "A"], "knownHosts": "/dev/null"},
                 {"repos": self.config["repos"], "owners": ["a"], "knownHosts": "relative"},
                 {"repos": self.config["repos"], "owners": ["a"], "knownHosts": "/dev/null", "sshAuthSock": "relative"},

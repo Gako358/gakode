@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -48,6 +49,9 @@ pub(crate) fn build_command(
     };
     cmd.current_dir(root);
     cmd.env_clear();
+    for (k, v) in daemon_env(|name| std::env::var_os(name)) {
+        cmd.env(k, v);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -56,6 +60,26 @@ pub(crate) fn build_command(
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
     cmd
+}
+
+/// HOME and the XDG directories must come from the daemon's own
+/// environment, not the client's, so the client allowlist stays a trust
+/// boundary. Applied after `env_clear()` and before the client environment.
+fn daemon_env(lookup: impl Fn(&str) -> Option<OsString>) -> BTreeMap<&'static str, OsString> {
+    const VARS: [&str; 6] = [
+        "HOME",
+        "XDG_RUNTIME_DIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ];
+    VARS.into_iter()
+        .filter_map(|name| {
+            let value = lookup(name)?;
+            (!value.is_empty()).then_some((name, value))
+        })
+        .collect()
 }
 
 /// Signals only the direct child; the launcher owns cleanup of anything below it (Orphans row).
@@ -103,5 +127,32 @@ pub(crate) async fn stderr_loop(
         if changed && let Some(svc) = ps.upgrade() {
             svc.republish();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_env_skips_unset_and_empty_values_and_never_reads_other_names() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let result = daemon_env(|name| {
+            seen.borrow_mut().push(name.to_string());
+            match name {
+                "HOME" => Some(OsString::from("/home/x")),
+                "XDG_RUNTIME_DIR" => Some(OsString::from("")),
+                _ => None,
+            }
+        });
+        assert_eq!(result.get("HOME"), Some(&OsString::from("/home/x")));
+        assert!(!result.contains_key("XDG_RUNTIME_DIR"));
+        let seen = seen.into_inner();
+        assert_eq!(
+            seen.len(),
+            6,
+            "must look up exactly the daemon-env variables"
+        );
+        assert!(!seen.contains(&"GH_TOKEN".to_string()));
     }
 }

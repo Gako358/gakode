@@ -108,7 +108,7 @@ let
             # Persistent so dependency caches (coursier, sbt, cabal, nix eval) survive between calls.
             self.home = Path(cache) / "home"
             self.roots: dict[str, str] = {}
-            for raw in config["roots"]:
+            for raw in config.get("roots", []):
                 if not isinstance(raw, str) or not Path(raw).is_absolute() or CONTROL.search(raw) or any(c in raw for c in "#?"):
                     raise ValueError("invalid root")
                 path = Path(raw)
@@ -119,6 +119,13 @@ let
                     raise ValueError("duplicate root")
                 self.roots[raw] = canonical
             self.canonical = set(self.roots.values())
+            cwd_root = config.get("cwdRoot", False)
+            if not isinstance(cwd_root, bool):
+                raise ValueError("invalid cwdRoot")
+            cwd = str(Path.cwd().resolve())
+            if cwd_root and cwd not in self.canonical and not CONTROL.search(cwd) and not any(c in cwd for c in "#?") and Path(cwd, "flake.nix").is_file():
+                self.roots[cwd] = cwd
+                self.canonical.add(cwd)
             parents = []
             for raw in config.get("rootParents", []):
                 if not isinstance(raw, str) or not Path(raw).is_absolute() or CONTROL.search(raw) or any(c in raw for c in "#?"):
@@ -127,7 +134,6 @@ let
                     raise ValueError("root parents must be unique canonical directories")
                 parents.append(raw)
             self.parents = tuple(parents)
-            cwd = str(Path.cwd().resolve())
             candidates = [root for root in self.canonical if cwd == root or cwd.startswith(root + os.sep)]
             self.active = max(candidates, key=len) if candidates else None
             self.locks: dict[str, asyncio.Lock] = {}
@@ -270,6 +276,9 @@ let
                 return str(Path(raw).resolve(strict=True)) == raw and Path(raw, "flake.nix").is_file()
             except OSError:
                 return False
+
+        def tools(self):
+            return TOOLS if (self.canonical or self.parents) else ()
 
         @staticmethod
         def valid_emacs_arguments(args):
@@ -710,7 +719,7 @@ let
 
     def make_server(app):
         async def list_tools(ctx, params):
-            return ListToolsResult(tools=[Tool(name=t, description="Safe Nix operation", input_schema=app.schema(t)) for t in TOOLS])
+            return ListToolsResult(tools=[Tool(name=t, description="Safe Nix operation", input_schema=app.schema(t)) for t in app.tools()])
         async def call_tool(ctx, params):
             if params.name not in TOOLS:
                 result = app.envelope(params.name, status="invalid_arguments", error={"message": "unknown tool"})
@@ -735,7 +744,7 @@ let
         parser.add_argument("--config", required=True)
         ns = parser.parse_args()
         with open(ns.config, encoding="utf-8") as f: config = json.load(f)
-        if not {"roots"} <= set(config) <= {"roots", "rootParents", "maxConcurrentJobs", "slice", "jail"} or not config["roots"]:
+        if set(config) - {"roots", "rootParents", "cwdRoot", "maxConcurrentJobs", "slice", "jail"}:
             raise SystemExit("invalid config")
         for key in ("roots", "rootParents"):
             values = config.get(key, [])

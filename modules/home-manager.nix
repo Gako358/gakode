@@ -21,6 +21,7 @@ let
     builtins.toJSON (
       {
         inherit (cfg.nixMcp) roots;
+        cwdRoot = true;
       }
       // lib.optionalAttrs (cfg.nixMcp.rootParents != [ ]) { rootParents = cfg.nixMcp.rootParents; }
       // lib.optionalAttrs (cfg.nixMcp.maxConcurrentJobs != null) {
@@ -31,7 +32,10 @@ let
   );
 
   ghOwnersFile = pkgs.writeText "gakode-gh-mcp-owners.json" (
-    builtins.toJSON { inherit (cfg.ghMcp) owners; }
+    builtins.toJSON {
+      inherit (cfg.ghMcp) owners;
+      ownersFromCwd = true;
+    }
   );
 
   mcpUnjailed =
@@ -58,12 +62,6 @@ let
     // lib.optionalAttrs busManaged {
       bus = {
         command = [ (lib.getExe cfg.agentBus.package) ];
-        env = { };
-      };
-    }
-    // lib.optionalAttrs gitMcpManaged {
-      git = {
-        command = [ (lib.getExe cfg.gitMcp.package) ];
         env = { };
       };
     };
@@ -352,11 +350,18 @@ let
           {
             command = [ (lib.getExe cfg.nixMcp.package) ];
             slice = if cfg.nixMcp.slice != null then "gakode-nix-mcp.slice" else null;
-            inherit (cfg.nixMcp) roots rootParents maxConcurrentJobs;
+            inherit (cfg.nixMcp) maxConcurrentJobs;
           }
         else
           null;
-      gh = if ghMcpManaged then { command = [ (lib.getExe cfg.ghMcp.package) ]; } else null;
+      gh =
+        if ghMcpManaged then
+          {
+            command = [ (lib.getExe cfg.ghMcp.package) ];
+            inherit (cfg.ghMcp) owners;
+          }
+        else
+          null;
       bus = if busManaged then { command = [ (lib.getExe cfg.agentBus.package) ]; } else null;
       git =
         if gitMcpManaged then
@@ -558,12 +563,21 @@ in
       roots = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Absolute canonical flake roots exposed to the Nix MCP server.";
+        description = ''
+          Extra absolute canonical flake roots exposed to the Nix MCP server
+          for unjailed sessions, in addition to the project that opened it.
+          Jailed sessions get their own project automatically and ignore
+          this option.
+        '';
       };
       rootParents = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Absolute canonical directories whose descendant flake directories are also exposed to the Nix MCP server.";
+        description = ''
+          Extra absolute canonical directories whose descendant flake
+          directories are also exposed to the Nix MCP server for unjailed
+          sessions. Jailed sessions ignore this option.
+        '';
       };
       maxConcurrentJobs = lib.mkOption {
         type = lib.types.nullOr (lib.types.ints.between 1 64);
@@ -603,7 +617,11 @@ in
       owners = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "GitHub users or organizations whose repositories and Projects the GitHub MCP server may access.";
+        description = ''
+          Extra GitHub users or organizations, beyond the owners of the
+          opened project's github.com remotes, whose repositories and
+          Projects the GitHub MCP server may access.
+        '';
       };
     };
 
@@ -624,7 +642,11 @@ in
         type = lib.types.listOf lib.types.str;
         default = cfg.ghMcp.owners;
         defaultText = lib.literalExpression "cfg.ghMcp.owners";
-        description = "GitHub users or organizations whose remotes the git MCP server may fetch from and push to.";
+        description = ''
+          Extra GitHub users or organizations, beyond the owners of the
+          opened project's github.com remotes, whose remotes the git MCP
+          server may fetch from and push to.
+        '';
       };
     };
 
@@ -673,23 +695,21 @@ in
         assertion =
           !nixMcpManaged
           || (
-            cfg.nixMcp.roots != [ ]
-            && lib.all (root: lib.hasPrefix "/" root) cfg.nixMcp.roots
+            lib.all (root: lib.hasPrefix "/" root) cfg.nixMcp.roots
             && lib.length (lib.unique cfg.nixMcp.roots) == lib.length cfg.nixMcp.roots
             && lib.all (parent: lib.hasPrefix "/" parent) cfg.nixMcp.rootParents
             && lib.length (lib.unique cfg.nixMcp.rootParents) == lib.length cfg.nixMcp.rootParents
           );
-        message = "programs.gakode.nixMcp.roots must be nonempty, unique, and absolute, and rootParents unique and absolute, when the Nix MCP server is enabled.";
+        message = "programs.gakode.nixMcp.roots must be unique and absolute, and rootParents unique and absolute, when the Nix MCP server is enabled.";
       }
       {
         assertion =
           !ghMcpManaged
           || (
-            cfg.ghMcp.owners != [ ]
-            && lib.all (owner: builtins.match "[A-Za-z0-9][A-Za-z0-9-]{0,38}" owner != null) cfg.ghMcp.owners
+            lib.all (owner: builtins.match "[A-Za-z0-9][A-Za-z0-9-]{0,38}" owner != null) cfg.ghMcp.owners
             && lib.length (lib.unique (map lib.toLower cfg.ghMcp.owners)) == lib.length cfg.ghMcp.owners
           );
-        message = "programs.gakode.ghMcp.owners must be a nonempty list of unique GitHub logins when the GitHub MCP server is enabled.";
+        message = "programs.gakode.ghMcp.owners must be a list of unique GitHub logins when the GitHub MCP server is enabled.";
       }
       {
         assertion = cfg.reviewStandardsFile == null || lib.hasPrefix "/" cfg.reviewStandardsFile;
@@ -707,11 +727,10 @@ in
         assertion =
           !gitMcpManaged
           || (
-            cfg.gitMcp.owners != [ ]
-            && lib.all (owner: builtins.match "[A-Za-z0-9][A-Za-z0-9-]{0,38}" owner != null) cfg.gitMcp.owners
+            lib.all (owner: builtins.match "[A-Za-z0-9][A-Za-z0-9-]{0,38}" owner != null) cfg.gitMcp.owners
             && lib.length (lib.unique (map lib.toLower cfg.gitMcp.owners)) == lib.length cfg.gitMcp.owners
           );
-        message = "programs.gakode.gitMcp.owners must be a nonempty list of unique GitHub logins when the git MCP server is managed.";
+        message = "programs.gakode.gitMcp.owners must be a list of unique GitHub logins when the git MCP server is managed.";
       }
       {
         assertion = !cfg.dockerMcp.enable || cfg.jail.enable;

@@ -12,7 +12,7 @@ use gakode_core::{ChatId, InputEvent, Key, Mods, MouseButton, MouseKind, Project
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Direction, Rect};
 use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -296,7 +296,7 @@ impl App {
     pub fn screen(&mut self, cols: u16, rows: u16) -> Vec<String> {
         let area = Rect::new(0, 0, cols, rows);
         let mut buf = Buffer::empty(area);
-        self.render_into(area, &mut buf);
+        let _ = self.render_into(area, &mut buf);
         buffer_to_lines(&buf, area)
     }
 
@@ -432,6 +432,7 @@ impl App {
             return;
         };
         let _ = self.float_ids.pop();
+        self.float_sizes.truncate(self.floats.len());
         let (_, actions, requests) = Self::run_in_cx(
             &self.overview,
             &self.catalog,
@@ -1066,10 +1067,14 @@ impl App {
         self.queue_focus_request_if_changed();
     }
 
-    fn render_into(&mut self, area: Rect, buf: &mut Buffer) {
+    /// Returns the absolute cursor position to draw: the topmost float's result if any
+    /// float is open (even `None`, which then hides the cursor), otherwise the focused
+    /// pane's. A position outside the view's own render rect is dropped.
+    fn render_into(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
         let rects = self.windows.layout_rects(area);
         let focused = self.windows.focused_id();
         let theme = self.theme;
+        let mut focused_cursor = None;
         for (pid, rect) in rects {
             if rect.width == 0 || rect.height == 0 {
                 continue;
@@ -1095,7 +1100,10 @@ impl App {
                 overview,
                 now: now_ms(),
             };
-            pane.view.render(inner, buf, &rendercx);
+            let cursor = pane.view.render(inner, buf, &rendercx);
+            if pid == focused {
+                focused_cursor = clamp_cursor(cursor, inner);
+            }
         }
         let now = now_ms();
         if let Some((_, _, until)) = &self.notice
@@ -1108,15 +1116,23 @@ impl App {
         } else if let Some((_, text, _)) = &self.notice {
             Self::render_status(area, buf, &theme, text);
         }
+        let mut float_cursor = None;
         for float in &mut self.floats {
             let float_area = centered_rect(area, 60, 50);
+            Clear.render(float_area, buf);
             let rendercx = RenderCx {
                 theme: &theme,
                 focused: true,
                 overview: &self.overview,
                 now: now_ms(),
             };
-            float.render(float_area, buf, &rendercx);
+            let cursor = float.render(float_area, buf, &rendercx);
+            float_cursor = clamp_cursor(cursor, float_area);
+        }
+        if self.floats.is_empty() {
+            focused_cursor
+        } else {
+            float_cursor
         }
     }
 
@@ -1153,6 +1169,12 @@ impl App {
             .style(Style::default().fg(theme.white).bg(theme.bg_alt))
             .render(rect, buf);
     }
+}
+
+fn clamp_cursor(cursor: Option<(u16, u16)>, rect: Rect) -> Option<(u16, u16)> {
+    cursor.filter(|&(x, y)| {
+        x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+    })
 }
 
 fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
@@ -1418,6 +1440,19 @@ pub async fn run(client: Client, registry: Registry, start: ViewSpec) -> Result<
     run_loop(&mut terminal, client, app, input_rx, resize_rx).await
 }
 
+fn draw<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut App,
+) -> io::Result<()> {
+    terminal.draw(|frame| {
+        let cursor = app.render_into(frame.area(), frame.buffer_mut());
+        if let Some(cursor) = cursor {
+            frame.set_cursor_position(cursor);
+        }
+    })?;
+    Ok(())
+}
+
 /// The event loop itself, independent of the real terminal and of crossterm's own event
 /// source, so it can be driven against a real daemon socket without a real terminal
 /// (round 5, items A and D).
@@ -1442,7 +1477,7 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
     }
     send_catalog_request(&client, &resp_tx);
 
-    terminal.draw(|frame| app.render_into(frame.area(), frame.buffer_mut()))?;
+    draw(terminal, &mut app)?;
     let exit = loop {
         if let Some(exit) = app.exit.take() {
             break exit;
@@ -1504,7 +1539,7 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
             }
         }
         // Draw after every handled event, push and response (round 5, item D).
-        terminal.draw(|frame| app.render_into(frame.area(), frame.buffer_mut()))?;
+        draw(terminal, &mut app)?;
     };
     Ok(exit)
 }
@@ -1932,5 +1967,335 @@ mod tests {
                 } if id == &chat
             )
         }));
+    }
+
+    struct CursorView {
+        spec: ViewSpec,
+        cursor: Option<(u16, u16)>,
+    }
+
+    impl View for CursorView {
+        fn spec(&self) -> ViewSpec {
+            self.spec.clone()
+        }
+        fn title(&self) -> String {
+            "cursor".to_string()
+        }
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+        fn open(&mut self, _cx: &mut Cx) {}
+        fn close(&mut self, _cx: &mut Cx) {}
+        fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+        fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            self.cursor
+        }
+    }
+
+    fn cursor_view_spec(kind: &str) -> ViewSpec {
+        ViewSpec {
+            kind: kind.to_string(),
+            arg: Value::Null,
+        }
+    }
+
+    /// The pane's desired cursor rides in the view's `arg`, not in a closure capture:
+    /// `Registry::view` takes a plain `fn` pointer, which cannot close over a local.
+    fn pane_cursor_spec(cursor: Option<(u16, u16)>) -> ViewSpec {
+        let arg = match cursor {
+            Some((x, y)) => serde_json::json!({ "cursor": [x, y] }),
+            None => Value::Null,
+        };
+        ViewSpec {
+            kind: "cursor".to_string(),
+            arg,
+        }
+    }
+
+    fn cursor_from_arg(arg: &Value) -> Option<(u16, u16)> {
+        let pair = arg.get("cursor")?.as_array()?;
+        let x = u16::try_from(pair.first()?.as_u64()?).ok()?;
+        let y = u16::try_from(pair.get(1)?.as_u64()?).ok()?;
+        Some((x, y))
+    }
+
+    fn app_with_cursor_pane(cursor: Option<(u16, u16)>, cols: u16, rows: u16) -> App {
+        let mut registry = Registry::new();
+        registry.view("cursor", |arg| {
+            Box::new(CursorView {
+                spec: ViewSpec {
+                    kind: "cursor".to_string(),
+                    arg: arg.clone(),
+                },
+                cursor: cursor_from_arg(arg),
+            })
+        });
+        App::new(
+            registry,
+            pane_cursor_spec(cursor),
+            cols,
+            rows,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("cursor view registered")
+    }
+
+    #[test]
+    fn render_into_returns_the_focused_panes_cursor() {
+        let mut app = app_with_cursor_pane(Some((2, 1)), 10, 5);
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        assert_eq!(app.render_into(area, &mut buf), Some((2, 1)));
+    }
+
+    #[test]
+    fn render_into_ignores_a_cursor_outside_the_panes_own_rect() {
+        // The pane's inner rect at 10x5 with a border on every side is (1,1,8,3); (0, 0)
+        // is the border cell, outside it.
+        let mut app = app_with_cursor_pane(Some((0, 0)), 10, 5);
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        assert_eq!(app.render_into(area, &mut buf), None);
+    }
+
+    #[test]
+    fn render_into_prefers_the_topmost_floats_cursor_over_the_panes() {
+        let mut app = app_with_cursor_pane(Some((2, 1)), 10, 5);
+        app.push_float(Box::new(CursorView {
+            spec: cursor_view_spec("float"),
+            cursor: Some((3, 1)),
+        }));
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        assert_eq!(app.render_into(area, &mut buf), Some((3, 1)));
+    }
+
+    #[test]
+    fn render_into_gives_none_when_the_topmost_float_has_no_cursor() {
+        let mut app = app_with_cursor_pane(Some((2, 1)), 10, 5);
+        app.push_float(Box::new(CursorView {
+            spec: cursor_view_spec("float"),
+            cursor: None,
+        }));
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        assert_eq!(
+            app.render_into(area, &mut buf),
+            None,
+            "a float without its own cursor must hide it, not fall back to the pane behind it"
+        );
+    }
+
+    #[test]
+    fn draw_sets_the_terminal_cursor_from_render_into() {
+        let mut app = app_with_cursor_pane(Some((2, 1)), 10, 5);
+        let backend = ratatui::backend::TestBackend::new(10, 5);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        super::draw(&mut terminal, &mut app).unwrap();
+        let position = terminal.get_cursor_position().unwrap();
+        assert_eq!((position.x, position.y), (2, 1));
+    }
+
+    struct FillView {
+        spec: ViewSpec,
+    }
+
+    impl View for FillView {
+        fn spec(&self) -> ViewSpec {
+            self.spec.clone()
+        }
+        fn title(&self) -> String {
+            "fill".to_string()
+        }
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+        fn open(&mut self, _cx: &mut Cx) {}
+        fn close(&mut self, _cx: &mut Cx) {}
+        fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+        fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+        fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            for y in area.y..area.y + area.height {
+                buf.set_string(
+                    area.x,
+                    y,
+                    "X".repeat(area.width as usize),
+                    ratatui::style::Style::default(),
+                );
+            }
+            None
+        }
+    }
+
+    struct SparseFloatView {
+        spec: ViewSpec,
+    }
+
+    impl View for SparseFloatView {
+        fn spec(&self) -> ViewSpec {
+            self.spec.clone()
+        }
+        fn title(&self) -> String {
+            "sparse".to_string()
+        }
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+        fn open(&mut self, _cx: &mut Cx) {}
+        fn close(&mut self, _cx: &mut Cx) {}
+        fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+        fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+        fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            buf.set_string(area.x, area.y, "F", ratatui::style::Style::default());
+            None
+        }
+    }
+
+    #[test]
+    fn a_float_clears_the_panes_text_behind_it() {
+        let mut registry = Registry::new();
+        registry.view("fill", |arg| {
+            Box::new(FillView {
+                spec: ViewSpec {
+                    kind: "fill".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        let mut app = App::new(
+            registry,
+            cursor_view_spec("fill"),
+            10,
+            5,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("fill view registered");
+        app.push_float(Box::new(SparseFloatView {
+            spec: cursor_view_spec("sparse"),
+        }));
+
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        let _ = app.render_into(area, &mut buf);
+
+        let float_area = super::centered_rect(area, 60, 50);
+        let untouched = buf
+            .cell((float_area.x + float_area.width - 1, float_area.y))
+            .map(|cell| cell.symbol())
+            .unwrap_or(" ");
+        assert_ne!(
+            untouched, "X",
+            "the pane's text must not show through the float"
+        );
+    }
+
+    #[test]
+    fn pop_float_lets_the_next_float_of_the_same_size_get_its_area_message() {
+        let mut registry = Registry::new();
+        registry.view("inert", |arg| {
+            Box::new(InertView {
+                spec: ViewSpec {
+                    kind: "inert".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        let mut app = App::new(
+            registry,
+            cursor_view_spec("inert"),
+            20,
+            10,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("inert view registered");
+        let _ = app.take_outbox();
+
+        let messages_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct RecordingView {
+            spec: ViewSpec,
+            messages: Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+        impl View for RecordingView {
+            fn spec(&self) -> ViewSpec {
+                self.spec.clone()
+            }
+            fn title(&self) -> String {
+                "recording".to_string()
+            }
+            fn capture(&self) -> Capture {
+                Capture::Normal
+            }
+            fn open(&mut self, _cx: &mut Cx) {}
+            fn close(&mut self, _cx: &mut Cx) {}
+            fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+                Handled::No
+            }
+            fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+                Handled::No
+            }
+            fn message(&mut self, value: Value, _cx: &mut Cx) {
+                self.messages.lock().unwrap().push(value);
+            }
+            fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+            fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+            fn render(
+                &mut self,
+                _area: Rect,
+                _buf: &mut Buffer,
+                _cx: &RenderCx,
+            ) -> Option<(u16, u16)> {
+                None
+            }
+        }
+
+        app.push_float(Box::new(RecordingView {
+            spec: cursor_view_spec("a"),
+            messages: messages_a.clone(),
+        }));
+        assert!(
+            messages_a
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v.get("area").is_some()),
+            "the first float must get its area message"
+        );
+
+        app.pop_float();
+        let messages_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.push_float(Box::new(RecordingView {
+            spec: cursor_view_spec("b"),
+            messages: messages_b.clone(),
+        }));
+        assert!(
+            messages_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v.get("area").is_some()),
+            "a float of the same size opened after the previous one closed must still get its area message"
+        );
     }
 }

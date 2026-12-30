@@ -96,6 +96,26 @@ fn open_unjailed_asks_for_confirmation_mentioning_the_daemon_socket() {
 }
 
 #[test]
+fn ready_project_shows_the_chat_hint() {
+    let id = ProjectId::from("p-1");
+    let arg = serde_json::json!({ "project": id.as_str() });
+    let mut h = Harness::new(gakode_views::project::create(&arg), 80, 24);
+    h.overview(overview_with(project(&id, ProjectState::Ready)));
+    let screen = h.screen().join("\n");
+    assert!(screen.contains("SPC e e: open last or new chat, then i to write"));
+}
+
+#[test]
+fn a_non_ready_project_does_not_show_the_chat_hint() {
+    let id = ProjectId::from("p-1");
+    let arg = serde_json::json!({ "project": id.as_str() });
+    let mut h = Harness::new(gakode_views::project::create(&arg), 80, 24);
+    h.overview(overview_with(project(&id, ProjectState::Closed)));
+    let screen = h.screen().join("\n");
+    assert!(!screen.contains("SPC e e: open last or new chat, then i to write"));
+}
+
+#[test]
 fn a_failed_mcp_server_is_listed_and_marked() {
     let id = ProjectId::from("p-1");
     let arg = serde_json::json!({ "project": id.as_str() });

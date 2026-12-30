@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use gakode_contracts::{ClientRequest, ClientResponse, ClientResult, OpenMode};
+use gakode_contracts::{
+    ClientRequest, ClientResponse, ClientResult, NoticeLevel, OpenMode, ServiceError,
+};
 use gakode_core::{InputEvent, KeyCode};
 use gakode_tui::{Action, Capture, Cx, Handled, Place, RenderCx, Then, View, ViewSpec};
 use ratatui::{
@@ -11,6 +13,27 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use serde_json::Value;
+
+const NO_ROOTS_MESSAGE: &str = "no project roots set (projects.discover)";
+
+// A path in the message, or control bytes from an untrusted source, must not reach the
+// status line's Paragraph unsanitized; \n/\t are also flattened since this is single-line.
+fn display_text(s: &str) -> String {
+    gakode_core::sanitize(s).replace(['\n', '\t'], " ")
+}
+
+fn notice_for_error(error: &ServiceError) -> (NoticeLevel, String) {
+    match error {
+        ServiceError::Invalid { message } if message == NO_ROOTS_MESSAGE => (
+            NoticeLevel::Warn,
+            format!("{message}; SPC p r adds a project"),
+        ),
+        ServiceError::Invalid { message } | ServiceError::Failed { message } => {
+            (NoticeLevel::Error, display_text(message))
+        }
+        other => (NoticeLevel::Error, display_text(&other.to_string())),
+    }
+}
 
 pub struct DiscoverView {
     paths: Vec<PathBuf>,
@@ -95,16 +118,31 @@ impl View for DiscoverView {
 
     fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
 
-    fn response(&mut self, _tag: u64, result: &ClientResult, _cx: &mut Cx) {
+    fn response(&mut self, _tag: u64, result: &ClientResult, cx: &mut Cx) {
         if !self.pending {
             return;
         }
         self.pending = false;
-        if let ClientResult::Ok {
-            value: ClientResponse::Paths { paths },
-        } = result
-        {
-            self.paths = paths.clone();
+        match result {
+            ClientResult::Ok {
+                value: ClientResponse::Paths { paths },
+            } => {
+                if paths.is_empty() {
+                    cx.act(Action::CloseWindow);
+                    cx.act(Action::Notice {
+                        level: NoticeLevel::Info,
+                        text: "no new projects found; SPC p r adds a project".into(),
+                    });
+                } else {
+                    self.paths = paths.clone();
+                }
+            }
+            ClientResult::Err { error } => {
+                cx.act(Action::CloseWindow);
+                let (level, text) = notice_for_error(error);
+                cx.act(Action::Notice { level, text });
+            }
+            _ => {}
         }
     }
 
@@ -122,7 +160,17 @@ impl View for DiscoverView {
                 Style::default().fg(theme.muted),
             ));
         } else {
-            for (i, path) in self.paths.iter().enumerate() {
+            let height = usize::from(area.height);
+            let start = if height == 0 || self.paths.len() <= height {
+                0
+            } else {
+                self.selected
+                    .saturating_sub(height - 1)
+                    .min(self.paths.len() - height)
+            };
+            let end = (start + height).min(self.paths.len());
+            for (i, path) in self.paths[start..end].iter().enumerate() {
+                let i = start + i;
                 let style = if i == self.selected {
                     Style::default()
                         .fg(theme.white)
@@ -131,7 +179,10 @@ impl View for DiscoverView {
                 } else {
                     Style::default().fg(theme.fg)
                 };
-                lines.push(Line::styled(path.display().to_string(), style));
+                lines.push(Line::styled(
+                    display_text(&path.display().to_string()),
+                    style,
+                ));
             }
         }
         Paragraph::new(lines).render(area, buf);

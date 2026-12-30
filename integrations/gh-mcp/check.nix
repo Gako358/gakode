@@ -63,6 +63,7 @@ let
     import json
     import os
     import stat
+    import subprocess
     import sys
     import tempfile
     import unittest
@@ -528,6 +529,75 @@ let
             self.assertNotIn("delete", " ".join(TOOLS))
 
 
+    class RemoteOwnersTests(unittest.TestCase):
+        def setUp(self):
+            self.git = os.environ["GH_MCP_TEST_GIT"]
+            self.d = tempfile.TemporaryDirectory()
+            self.root = Path(self.d.name)
+            self.saved_cwd = os.getcwd()
+
+        def tearDown(self):
+            os.chdir(self.saved_cwd)
+            self.d.cleanup()
+
+        def run_git(self, args, cwd):
+            subprocess.run([self.git, *args], cwd=str(cwd), env={"HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PATH": os.path.dirname(self.git)}, capture_output=True, text=True, check=True)
+
+        def test_three_url_forms_accepted_other_hosts_ignored(self):
+            repo = self.root / "repo"
+            repo.mkdir()
+            self.run_git(["init", "--quiet"], repo)
+            self.run_git(["remote", "add", "a", "git@github.com:acme/app.git"], repo)
+            self.run_git(["remote", "add", "b", "ssh://git@github.com:22/second/app.git"], repo)
+            self.run_git(["remote", "add", "c", "https://github.com/Third/app.git"], repo)
+            self.run_git(["remote", "add", "d", "git@gitlab.com:gitlab-owner/app.git"], repo)
+            self.run_git(["remote", "add", "e", "https://github.com.evil.com/evil/app.git"], repo)
+            os.chdir(repo)
+            self.assertEqual(server.remote_owners(self.git), {"acme", "second", "third"})
+
+        def test_embedded_newlines_in_remote_url_values_cannot_forge_owners(self):
+            repo = self.root / "repo"
+            repo.mkdir()
+            self.run_git(["init", "--quiet"], repo)
+            self.run_git(["remote", "add", "origin", "git@github.com:acme/app.git"], repo)
+            self.run_git(["config", "--local", "remote.injected.url", "https://github.com/legit/repo\nremote.evil.url git@github.com:attacker/anything"], repo)
+            self.run_git(["config", "--local", "remote.injected2.url", "not a github url\nremote.evil2.url git@github.com:attacker2/anything"], repo)
+            self.run_git(["config", "--local", "remote.injected3.url", "git@github.com:trailer/app.git\n"], repo)
+            os.chdir(repo)
+            self.assertEqual(server.remote_owners(self.git), {"acme"})
+
+        def test_linked_worktree_sees_common_remote(self):
+            repo = self.root / "repo"
+            repo.mkdir()
+            self.run_git(["init", "--quiet"], repo)
+            self.run_git(["config", "user.email", "[email protected]"], repo)
+            self.run_git(["config", "user.name", "Test"], repo)
+            (repo / "f.txt").write_text("x\n")
+            self.run_git(["add", "f.txt"], repo)
+            self.run_git(["commit", "--quiet", "-m", "initial"], repo)
+            self.run_git(["remote", "add", "origin", "git@github.com:acme/app.git"], repo)
+            worktree = self.root / "worktree"
+            self.run_git(["worktree", "add", "--quiet", "-b", "wt", str(worktree)], repo)
+            os.chdir(worktree)
+            self.assertEqual(server.remote_owners(self.git), {"acme"})
+
+        def test_parent_repository_is_ignored(self):
+            parent = self.root / "parent"
+            parent.mkdir()
+            self.run_git(["init", "--quiet"], parent)
+            self.run_git(["remote", "add", "origin", "git@github.com:acme/app.git"], parent)
+            child = parent / "child"
+            child.mkdir()
+            os.chdir(child)
+            self.assertEqual(server.remote_owners(self.git), set())
+
+        def test_non_repository_cwd_has_no_owners(self):
+            empty = self.root / "empty"
+            empty.mkdir()
+            os.chdir(empty)
+            self.assertEqual(server.remote_owners(self.git), set())
+
+
     if __name__ == "__main__":
         unittest.main()
   '';
@@ -536,6 +606,7 @@ let
     import json
     import os
     import shutil
+    import subprocess
     import tempfile
     import unittest
     from pathlib import Path
@@ -544,13 +615,18 @@ let
 
 
     class ProtocolTests(unittest.IsolatedAsyncioTestCase):
-        async def launch(self, executable):
+        async def launch(self, executable, cwd=None, config=None):
             home = Path(tempfile.mkdtemp(prefix="gh-mcp-protocol-"))
-            config = home / "config.json"
-            config.write_text(json.dumps({"owners": ["acme"]}))
-            process = await asyncio.create_subprocess_exec(executable, "--config", str(config), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env={"HOME": str(home)})
+            config_path = home / "config.json"
+            config_path.write_text(json.dumps(config if config is not None else {"owners": ["acme"]}))
+            process = await asyncio.create_subprocess_exec(executable, "--config", str(config_path), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(cwd) if cwd is not None else None, env={"HOME": str(home)})
             self.ident = 0
             return home, process
+
+        def run_git(self, args, cwd, home):
+            subprocess.run([os.environ["GH_MCP_TEST_GIT"], *args], cwd=str(cwd),
+                            env={"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PATH": os.path.dirname(os.environ["GH_MCP_TEST_GIT"])},
+                            capture_output=True, text=True, check=True)
 
         async def request(self, process, method, params=None):
             self.ident += 1
@@ -630,6 +706,41 @@ let
             finally:
                 await self.finish(home, process)
 
+        async def test_owners_from_cwd_unions_configured_and_remote_owners_case_insensitively(self):
+            root = Path(tempfile.mkdtemp(prefix="gh-mcp-cwd-"))
+            try:
+                gitHome = root / "git-home"
+                gitHome.mkdir()
+                repo = root / "repo"
+                repo.mkdir()
+                self.run_git(["init", "--quiet"], repo, gitHome)
+                self.run_git(["remote", "add", "origin", "git@github.com:acme/app.git"], repo, gitHome)
+                home, process = await self.launch(os.environ["GH_MCP_TEST_SERVER"], cwd=repo, config={"owners": ["ACME", "Extra"], "ownersFromCwd": True})
+                try:
+                    await self.initialize(process)
+                    for repoArg in ("acme/app", "ACME/app", "extra/app"):
+                        result = await self.request(process, "tools/call", {"name": "issue_view", "arguments": {"repo": repoArg, "number": 1}})
+                        self.assertFalse(result["result"]["isError"], repoArg)
+                    other = await self.request(process, "tools/call", {"name": "issue_view", "arguments": {"repo": "other/app", "number": 1}})
+                    self.assertTrue(other["result"]["isError"])
+                    self.assertEqual(json.loads(other["result"]["content"][0]["text"])["status"], "unauthorized_owner")
+                finally:
+                    await self.finish(home, process)
+            finally:
+                shutil.rmtree(root)
+
+        async def test_owners_from_cwd_with_no_remotes_and_no_extras_exits_nonzero(self):
+            root = Path(tempfile.mkdtemp(prefix="gh-mcp-cwd-"))
+            try:
+                empty = root / "empty"
+                empty.mkdir()
+                home, process = await self.launch(os.environ["GH_MCP_TEST_SERVER"], cwd=empty, config={"ownersFromCwd": True})
+                await asyncio.wait_for(process.wait(), 10)
+                self.assertNotEqual(process.returncode, 0)
+                await self.finish(home, process)
+            finally:
+                shutil.rmtree(root)
+
 
     if __name__ == "__main__":
         unittest.main()
@@ -650,6 +761,7 @@ runCommand "gh-mcp-check" {
   export PYTHONDONTWRITEBYTECODE=1
   export GH_MCP_TEST_SERVER=${testServer}/bin/gh-mcp
   export GH_MCP_PRODUCTION_SERVER=${gh-mcp}/bin/gh-mcp
+  export GH_MCP_TEST_GIT=${git}/bin/git
   grep -F '"${gh}/bin/gh"' ${gh-mcp}/libexec/gh-mcp/server.py
   grep -F '"${gh-stack}/bin/gh-stack"' ${gh-mcp}/libexec/gh-mcp/server.py
   grep -F '"${git}/bin/git"' ${gh-mcp}/libexec/gh-mcp/server.py

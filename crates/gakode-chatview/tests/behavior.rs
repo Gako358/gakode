@@ -621,6 +621,137 @@ fn ctrl_x_ctrl_e_opens_an_editor_and_reloads_on_close() {
     assert!(!path.exists());
 }
 
+// --- prompt border titles by state and typed text visibility ---
+
+#[test]
+fn not_editing_shows_the_write_a_message_hint() {
+    let chat = ChatId::from("c-prompt-hint");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("i: write a message"));
+}
+
+#[test]
+fn a_freeform_question_shows_the_answer_hint_instead() {
+    let chat = ChatId::from("c-prompt-freeform");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.overview(Overview {
+        attention: vec![question_item(&chat, "what now?", Vec::new(), true)],
+        ..Default::default()
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("answer the question above"));
+}
+
+#[test]
+fn a_question_with_options_and_freeform_shows_the_answer_hint_before_i_is_pressed() {
+    let chat = ChatId::from("c-prompt-options-freeform");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let options = vec![QuestionOption {
+        label: "Yes".into(),
+        description: None,
+    }];
+    harness.overview(Overview {
+        attention: vec![question_item(&chat, "Proceed?", options, true)],
+        ..Default::default()
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("answer the question above"));
+    assert!(!screen.contains("i: write a message"));
+}
+
+#[test]
+fn a_question_with_options_and_no_freeform_keeps_the_write_a_message_hint() {
+    let chat = ChatId::from("c-prompt-options-no-freeform");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let options = vec![QuestionOption {
+        label: "Yes".into(),
+        description: None,
+    }];
+    harness.overview(Overview {
+        attention: vec![question_item(&chat, "Proceed?", options, false)],
+        ..Default::default()
+    });
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("i: write a message"));
+    assert!(!screen.contains("answer the question above"));
+}
+
+#[test]
+fn the_answer_hint_does_not_stick_after_the_question_disappears_unanswered() {
+    let chat = ChatId::from("c-prompt-question-gone");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.overview(Overview {
+        attention: vec![question_item(&chat, "what now?", Vec::new(), true)],
+        ..Default::default()
+    });
+    assert!(
+        harness
+            .screen()
+            .join("\n")
+            .contains("answer the question above")
+    );
+
+    harness.overview(Overview::default());
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("i: write a message"));
+    assert!(!screen.contains("answer the question above"));
+}
+
+#[test]
+fn pressing_i_shows_the_insert_hint() {
+    let chat = ChatId::from("c-prompt-insert");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+
+    harness.key("i");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("INSERT"));
+    assert!(screen.contains("ESC RET: send"));
+    assert!(screen.contains("C-RET: send"));
+}
+
+#[test]
+fn leaving_insert_mode_shows_the_normal_hint() {
+    let chat = ChatId::from("c-prompt-normal");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+
+    harness.key("i ESC");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("NORMAL"));
+    assert!(screen.contains("RET: send"));
+    assert!(screen.contains("i: insert"));
+    assert!(screen.contains("ESC: transcript"));
+}
+
+#[test]
+fn visual_mode_in_the_prompt_shows_the_back_to_normal_hint() {
+    let chat = ChatId::from("c-prompt-visual");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+
+    harness.key("i ESC v");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("ESC: back to normal mode"));
+}
+
+#[test]
+fn typed_text_is_visible_after_entering_insert_mode() {
+    let chat = ChatId::from("c-prompt-typed");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+
+    harness.key("i h e l l o");
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("hello"));
+}
+
 // --- 1. commands that could not be tested before Harness::command()/message() existed ---
 
 #[test]

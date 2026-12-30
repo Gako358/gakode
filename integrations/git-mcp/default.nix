@@ -105,7 +105,7 @@ let
                     raise ValueError("duplicate root")
                 self.roots[repo["root"]] = {"gitDir": repo["gitDir"], "commonDir": repo["commonDir"]}
             owners = config["owners"]
-            if not isinstance(owners, list) or not owners or any(not isinstance(o, str) or not o for o in owners):
+            if not isinstance(owners, list) or any(not isinstance(o, str) or not o for o in owners):
                 raise ValueError("invalid owners")
             lowered = [o.lower() for o in owners]
             if len(set(lowered)) != len(lowered):

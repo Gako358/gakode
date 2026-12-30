@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 
 use gakode_contracts::{
     AgentMode, AttentionBody, AttentionItem, ChatChange, ChatPush, ChatSnapshot, ChatState,
@@ -1057,24 +1057,81 @@ impl ChatView {
         Widget::render(Paragraph::new(lines).wrap(Wrap { trim: false }), area, buf);
     }
 
-    fn render_prompt(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
-        let mut lines: Vec<Line> = self
-            .prompt
-            .buffer
-            .lines()
-            .iter()
-            .map(|l| Line::styled(l.clone(), Style::default().fg(theme.fg)))
-            .collect();
-        if let Some(image) = &self.prompt.pending_image {
-            lines.push(Line::styled(
-                format!("[image: {}]", image.path),
-                Style::default().fg(theme.coral),
+    /// Title text by prompt state; a pending image is folded in here instead of taking its
+    /// own text row.
+    fn prompt_title(&self, question_free_text: bool) -> String {
+        let base = if self.editing {
+            match self.prompt.buffer.mode() {
+                VimMode::Insert => " INSERT  ESC RET: send  C-RET: send ",
+                VimMode::Normal => " NORMAL  RET: send  i: insert  ESC: transcript ",
+                _ => " ESC: back to normal mode ",
+            }
+        } else if question_free_text {
+            " answer the question above "
+        } else {
+            " i: write a message "
+        };
+        match &self.prompt.pending_image {
+            Some(image) => {
+                // Titles render raw, unfiltered-for-control-characters text (ratatui 0.29), so
+                // the displayed path is sanitized and \n/\t are also flattened; the stored path
+                // is untouched.
+                let shown = gakode_core::sanitize(&image.path).replace(['\n', '\t'], " ");
+                format!("{} [image: {}] ", base.trim_end(), shown)
+            }
+            None => base.to_string(),
+        }
+    }
+
+    /// Draws the bordered prompt and its wrapped text, returning the cursor: scrolled to
+    /// follow the cursor only while editing, otherwise always from the top, and only reported
+    /// when there is editable text area to put it in.
+    fn render_prompt(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        cx: &RenderCx,
+        question_free_text: bool,
+    ) -> Option<(u16, u16)> {
+        let theme = cx.theme;
+        let border_style = Style::default().fg(if self.editing { theme.blue } else { theme.gray });
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(border_style)
+            .title(Span::styled(
+                self.prompt_title(question_free_text),
+                border_style,
             ));
+        let inner = block.inner(area);
+        Widget::render(block, area, buf);
+
+        let (rows, (cursor_row, cursor_col)) = wrap_prompt_lines(
+            self.prompt.buffer.lines(),
+            inner.width,
+            self.prompt.buffer.cursor(),
+        );
+        let scroll = if self.editing {
+            (cursor_row + 1).saturating_sub(inner.height as usize)
+        } else {
+            0
+        };
+        let lines: Vec<Line> = rows
+            .iter()
+            .skip(scroll)
+            .take(inner.height as usize)
+            .map(|row| Line::styled(row.clone(), Style::default().fg(theme.fg)))
+            .collect();
+        Widget::render(Paragraph::new(lines), inner, buf);
+
+        if self.editing && cx.focused && inner.width > 0 && inner.height > 0 {
+            // `cursor_row - scroll` is always below `inner.height` by construction of `scroll`.
+            Some((
+                inner.x + cursor_col as u16,
+                inner.y + (cursor_row - scroll) as u16,
+            ))
+        } else {
+            None
         }
-        if lines.is_empty() {
-            lines.push(Line::from(""));
-        }
-        Widget::render(Paragraph::new(lines), area, buf);
     }
 }
 
@@ -1084,21 +1141,111 @@ impl Default for ChatView {
     }
 }
 
-/// Heights `message()`'s area update reserves for the transcript and the prompt, using the same
-/// constraints `render()` splits the real area with, minus the (unknown at that point) attention
-/// panel; a pending approval still gets its own space once the next `render()` actually draws it.
+/// Row heights for the header, transcript, attention panel and the (bordered) prompt block,
+/// shared by `render()` and `message()`'s area update. Saturating so a pane shorter than the
+/// header and prompt never underflows or panics.
+struct ChatLayout {
+    header: u16,
+    transcript: u16,
+    attention: u16,
+    prompt: u16,
+}
+
+fn chat_layout(rows: u16, attention_present: bool) -> ChatLayout {
+    let header = rows.min(1);
+    let remaining = rows.saturating_sub(header);
+    let prompt = remaining.min(4);
+    let remaining = remaining.saturating_sub(prompt);
+    let attention = if attention_present {
+        remaining.min(6)
+    } else {
+        0
+    };
+    let transcript = remaining.saturating_sub(attention);
+    ChatLayout {
+        header,
+        transcript,
+        attention,
+        prompt,
+    }
+}
+
+/// Heights `message()`'s area update reserves for the transcript and the prompt's inner text
+/// rows (the vim page size), minus the (unknown at that point) attention panel; a pending
+/// approval still gets its own space once the next `render()` actually draws it.
 fn layout_heights_without_attention(rows: u16) -> (u16, u16) {
-    let area = Rect::new(0, 0, 1, rows);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(0),
-            Constraint::Length(3),
-        ])
-        .split(area);
-    (chunks[1].height, chunks[3].height)
+    let layout = chat_layout(rows, false);
+    (layout.transcript, layout.prompt.saturating_sub(1))
+}
+
+/// Maps one logical prompt line to visual rows wrapped at `width` cells, and, when `cursor_col`
+/// (a grapheme index into this line) is given, the `(row, column)` it lands at.
+fn wrap_line(
+    text: &str,
+    width: u16,
+    cursor_col: Option<usize>,
+) -> (Vec<String>, Option<(usize, usize)>) {
+    let width = width.max(1) as usize;
+    let mut rows = vec![String::new()];
+    let mut row_width = 0usize;
+    let mut cursor_pos = None;
+    let mut index = 0usize;
+    let line = Line::styled(text.to_string(), Style::default());
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        let is_control = symbol.chars().next().is_some_and(char::is_control);
+        let draw = if is_control { " " } else { symbol };
+        let cell_width = Span::raw(draw).width();
+        if cell_width > 0 && row_width > 0 && row_width + cell_width > width {
+            rows.push(String::new());
+            row_width = 0;
+        }
+        if cursor_col == Some(index) {
+            // A zero-width grapheme (e.g. U+200B) never triggers the row push above, so a
+            // cursor on one that ends an exactly full row would otherwise land at column
+            // `width`, one past the last valid cell.
+            cursor_pos = Some((rows.len() - 1, row_width.min(width - 1)));
+        }
+        if cell_width > 0 {
+            let last = rows.len() - 1;
+            rows[last].push_str(draw);
+            row_width += cell_width;
+        }
+        index += 1;
+    }
+    if cursor_col == Some(index) {
+        cursor_pos = Some(if row_width >= width {
+            rows.push(String::new());
+            (rows.len() - 1, 0)
+        } else {
+            (rows.len() - 1, row_width)
+        });
+    }
+    (rows, cursor_pos)
+}
+
+/// Wraps every buffer line and locates `cursor` (a `TextBuffer::cursor()` position) across the
+/// resulting visual rows. Row and column stay `usize`: a huge paste can produce more visual
+/// rows than fit in a `u16`, and callers convert only the bounded on-screen offset.
+fn wrap_prompt_lines(lines: &[String], width: u16, cursor: Pos) -> (Vec<String>, (usize, usize)) {
+    let mut rows: Vec<String> = Vec::new();
+    let mut cursor_pos = (0usize, 0usize);
+    for (i, line) in lines.iter().enumerate() {
+        let col = if i == cursor.line {
+            Some(cursor.col)
+        } else {
+            None
+        };
+        let (line_rows, pos) = wrap_line(line, width, col);
+        if let Some((row, column)) = pos {
+            cursor_pos = (rows.len() + row, column);
+        }
+        rows.extend(line_rows);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    (rows, cursor_pos)
 }
 
 fn state_label(state: &ChatState) -> String {
@@ -1491,33 +1638,47 @@ impl View for ChatView {
         if let Some(item) = &attention_item {
             self.sync_attention_state(item);
         }
-        let attention_height = if attention_item.is_some() { 6 } else { 0 };
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(3),
-                Constraint::Length(attention_height),
-                Constraint::Length(3),
-            ])
-            .split(area);
-        self.transcript_rows = chunks[1].height;
-        self.prompt_rows = chunks[3].height;
+        let layout = chat_layout(area.height, attention_item.is_some());
+        let header_area = Rect::new(area.x, area.y, area.width, layout.header);
+        let transcript_area = Rect::new(
+            area.x,
+            area.y + layout.header,
+            area.width,
+            layout.transcript,
+        );
+        let attention_area = Rect::new(
+            area.x,
+            area.y + layout.header + layout.transcript,
+            area.width,
+            layout.attention,
+        );
+        let prompt_area = Rect::new(
+            area.x,
+            area.y + layout.header + layout.transcript + layout.attention,
+            area.width,
+            layout.prompt,
+        );
+        self.transcript_rows = layout.transcript;
+        self.prompt_rows = layout.prompt.saturating_sub(1);
         self.sync_transcript_view();
-        self.render_header(chunks[0], buf, cx.theme);
-        self.render_transcript(chunks[1], buf, cx.theme);
+        self.render_header(header_area, buf, cx.theme);
+        self.render_transcript(transcript_area, buf, cx.theme);
         if let Some(item) = &attention_item {
             let pending_count = self.pending_count(cx);
-            self.render_attention(item, chunks[2], buf, cx.theme, pending_count);
+            self.render_attention(item, attention_area, buf, cx.theme, pending_count);
         }
-        self.render_prompt(chunks[3], buf, cx.theme);
-        None
+        let question_free_text = matches!(
+            &attention_item,
+            Some(item) if matches!(&item.body, AttentionBody::Question { allow_freeform: true, .. })
+        );
+        self.render_prompt(prompt_area, buf, cx, question_free_text)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gakode_contracts::Overview;
 
     #[test]
     fn needs_unjailed_confirmation_only_when_turning_on_in_an_unjailed_project() {
@@ -1648,9 +1809,255 @@ mod tests {
     }
 
     #[test]
-    fn layout_heights_reserve_the_header_and_prompt_rows() {
+    fn layout_heights_reserve_the_header_and_bordered_prompt_rows() {
         let (transcript, prompt) = layout_heights_without_attention(24);
         assert_eq!(prompt, 3);
-        assert_eq!(transcript, 24 - 1 - 3);
+        assert_eq!(transcript, 19);
+    }
+
+    #[test]
+    fn wrap_line_wraps_at_the_exact_width() {
+        let (rows, cursor) = wrap_line("abcdef", 3, Some(3));
+        assert_eq!(rows, vec!["abc".to_string(), "def".to_string()]);
+        assert_eq!(cursor, Some((1, 0)));
+    }
+
+    #[test]
+    fn wrap_line_wraps_by_cell_width_not_grapheme_count() {
+        let (rows, _) = wrap_line("ab你cd", 3, None);
+        assert_eq!(
+            rows,
+            vec!["ab".to_string(), "你c".to_string(), "d".to_string()]
+        );
+    }
+
+    #[test]
+    fn wrap_line_draws_a_tab_as_one_space() {
+        let (rows, cursor) = wrap_line("a\tb", 10, Some(1));
+        assert_eq!(rows, vec!["a b".to_string()]);
+        assert_eq!(cursor, Some((0, 1)));
+    }
+
+    #[test]
+    fn wrap_line_cursor_past_an_exactly_full_row_starts_a_new_one() {
+        let (rows, cursor) = wrap_line("abc", 3, Some(3));
+        assert_eq!(rows, vec!["abc".to_string(), String::new()]);
+        assert_eq!(cursor, Some((1, 0)));
+    }
+
+    #[test]
+    fn wrap_line_cursor_on_a_zero_width_grapheme_after_an_exact_full_row_stays_within_width() {
+        let (rows, cursor) = wrap_line("abc\u{200b}", 3, Some(3));
+        assert_eq!(rows, vec!["abc".to_string()]);
+        assert_eq!(cursor, Some((0, 2)));
+    }
+
+    #[test]
+    fn wrap_prompt_lines_handles_more_than_three_buffer_lines() {
+        let lines = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+        ];
+        let (rows, cursor) = wrap_prompt_lines(&lines, 10, Pos { line: 3, col: 0 });
+        assert_eq!(rows, lines);
+        assert_eq!(cursor, (3, 0));
+    }
+
+    fn render_cx<'a>(theme: &'a Theme, overview: &'a Overview, focused: bool) -> RenderCx<'a> {
+        RenderCx {
+            theme,
+            focused,
+            overview,
+            now: 0,
+        }
+    }
+
+    #[test]
+    fn render_returns_no_cursor_when_not_editing() {
+        let mut view = ChatView::new(ChatId::default());
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        assert_eq!(view.render(area, &mut buf, &cx), None);
+    }
+
+    #[test]
+    fn render_returns_no_cursor_when_not_focused() {
+        let mut view = ChatView::new(ChatId::default());
+        view.editing = true;
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, false);
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        assert_eq!(view.render(area, &mut buf, &cx), None);
+    }
+
+    #[test]
+    fn render_returns_the_cursor_when_editing_and_focused() {
+        let mut view = ChatView::new(ChatId::default());
+        view.editing = true;
+        view.prompt.buffer.insert("hi");
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        assert!(view.render(area, &mut buf, &cx).is_some());
+    }
+
+    #[test]
+    fn layouts_render_without_a_panic_from_one_to_fourteen_rows() {
+        let theme = Theme::default();
+        let chat = ChatId::default();
+        let item = AttentionItem {
+            id: AttentionId::new(),
+            project: ProjectId::from("p-test"),
+            chat: chat.clone(),
+            root_chat: chat.clone(),
+            agent: "lead".into(),
+            call: CallId::new(),
+            at: 1,
+            body: AttentionBody::Approval {
+                tool: "edit_file".into(),
+                args: serde_json::json!({}),
+                preview: None,
+                reason: None,
+            },
+        };
+        let overview = Overview::default();
+        let overview_with_attention = Overview {
+            attention: vec![item],
+            ..Default::default()
+        };
+        let cx = render_cx(&theme, &overview, true);
+        let cx_with_attention = render_cx(&theme, &overview_with_attention, true);
+        for rows in 1..=14u16 {
+            for attention_present in [false, true] {
+                let layout = chat_layout(rows, attention_present);
+                assert_eq!(
+                    layout.header + layout.transcript + layout.attention + layout.prompt,
+                    rows
+                );
+            }
+
+            let mut view = ChatView::new(chat.clone());
+            view.editing = true;
+            let area = Rect::new(0, 0, 40, rows);
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf, &cx);
+
+            let mut view = ChatView::new(chat.clone());
+            view.editing = true;
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf, &cx_with_attention);
+        }
+    }
+
+    fn row_text(buf: &Buffer, area: Rect, y: u16) -> String {
+        (0..area.width)
+            .map(|x| {
+                buf.cell((area.x + x, y))
+                    .map(|cell| cell.symbol())
+                    .unwrap_or(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wide_and_tall_prompt_text_scrolls_to_the_cursor_while_editing_and_resets_after() {
+        let mut view = ChatView::new(ChatId::default());
+        view.editing = true;
+        // Enter insert mode so the cursor can land exactly at the end of the line (col ==
+        // length), matching where it sits right after typing.
+        view.prompt.buffer.handle(
+            Key {
+                code: KeyCode::Char('i'),
+                mods: Mods::default(),
+            },
+            3,
+        );
+        view.prompt.buffer.insert(&"x".repeat(90));
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 20, 24);
+
+        let mut buf = Buffer::empty(area);
+        let cursor = view.render(area, &mut buf, &cx);
+        assert_eq!(cursor, Some((10, 23)));
+        assert_eq!(row_text(&buf, area, 23).trim_end(), "x".repeat(10));
+
+        view.editing = false;
+        let mut buf = Buffer::empty(area);
+        let cursor = view.render(area, &mut buf, &cx);
+        assert_eq!(cursor, None);
+        assert_eq!(row_text(&buf, area, 21).trim_end(), "x".repeat(20));
+    }
+
+    #[test]
+    fn pending_image_appears_in_the_title_without_taking_a_text_row() {
+        let mut view = ChatView::new(ChatId::default());
+        view.prompt.buffer.set_text("hello");
+        view.prompt.pending_image = Some(attachment::PendingImage {
+            path: "/tmp/shot.png".into(),
+            media_type: "image/png",
+        });
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+
+        assert!(row_text(&buf, area, 20).contains("[image: /tmp/shot.png]"));
+        assert!(row_text(&buf, area, 21).trim_start().starts_with("hello"));
+    }
+
+    #[test]
+    fn pending_image_path_control_characters_do_not_reach_the_rendered_title() {
+        let mut view = ChatView::new(ChatId::default());
+        let path = "/tmp/\u{1b}evil\nname.png".to_string();
+        view.prompt.pending_image = Some(attachment::PendingImage {
+            path: path.clone(),
+            media_type: "image/png",
+        });
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 60, 24);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+
+        for y in 0..area.height {
+            assert!(!row_text(&buf, area, y).chars().any(char::is_control));
+        }
+        assert_eq!(view.prompt.pending_image.as_ref().unwrap().path, path);
+    }
+
+    #[test]
+    fn prompt_with_more_than_65535_rows_renders_with_the_cursor_inside_the_prompt_area() {
+        let mut view = ChatView::new(ChatId::default());
+        view.editing = true;
+        view.prompt.buffer.set_text(&"\n".repeat(65535));
+        view.prompt.buffer.set_cursor(Pos {
+            line: 65535,
+            col: 0,
+        });
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 20, 24);
+        let mut buf = Buffer::empty(area);
+        let cursor = view.render(area, &mut buf, &cx);
+
+        let Some((_, y)) = cursor else {
+            panic!("expected a cursor while editing and focused")
+        };
+        assert!(y < area.height);
     }
 }

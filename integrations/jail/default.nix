@@ -403,16 +403,6 @@ let
       cat "$GITDIRSFILE" "$COMMONDIRSFILE" | sort -u > "$ALLGITDIRS"
       sort -u "$COMMONDIRSFILE" -o "$COMMONDIRSFILE"
 
-      EXTRACOMMON=$TMPD/extracommon
-      : > "$EXTRACOMMON"
-      while IFS= read -r c; do
-        under=0
-        while IFS= read -r rc; do
-          case "$c" in "$rc"|"$rc"/*) under=1; break ;; esac
-        done < "$ROOTSCANON"
-        [ "$under" -eq 0 ] && printf '%s\n' "$c" >> "$EXTRACOMMON"
-      done < "$COMMONDIRSFILE"
-
       while IFS= read -r d; do
         if [ -L "$d" ]; then
           die3 "$d is a symlink; refusing to start"
@@ -523,6 +513,18 @@ let
       [ -n "$gemail" ] && git config -f "$RT/gitconfig" user.email "$gemail"
       chmod 600 "$RT/gitconfig"
 
+      REMOTEOWNERSFILE=$TMPD/remote-owners
+      : > "$REMOTEOWNERSFILE"
+      while IFS= read -r c; do
+        env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 HOME="$H" git config --file "$c/config" --no-includes -z --get-regexp '^remote\..*\.url$' \
+          | sed -nEz 's#^remote\.[^\n]*\.url\n(git@github\.com:|ssh://git@github\.com(:22)?/|https://github\.com/)([A-Za-z0-9][A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]+$#\3#p' \
+          | tr '\0' '\n' \
+          >> "$REMOTEOWNERSFILE" || true
+      done < "$COMMONDIRSFILE"
+      remoteownersjson=$(to_json_array "$REMOTEOWNERSFILE")
+      ghownersjson=$(jq -c --argjson remote "$remoteownersjson" '((.mcp.gh.owners // []) + $remote) | unique_by(ascii_downcase)' "$CONFIG")
+      gitownersjson=$(jq -c --argjson remote "$remoteownersjson" '((.mcp.git.owners // []) + $remote) | unique_by(ascii_downcase)' "$CONFIG")
+
       OUTERARGS=$RT/outer.args
       INNERARGS=$RT/inner.args
       NIXJAILARGS=$RT/nix-jail.args
@@ -538,7 +540,7 @@ let
       emit_base_etc "$OUTERARGS"
       emit "$OUTERARGS" --bind "$S/eca-home" "$H"
       while IFS= read -r r; do emit "$OUTERARGS" --bind "$r" "$r"; done < "$ROOTSCANON"
-      while IFS= read -r c; do emit "$OUTERARGS" --bind "$c" "$c"; done < "$EXTRACOMMON"
+      while IFS= read -r c; do emit "$OUTERARGS" --bind "$c" "$c"; done < "$COMMONDIRSFILE"
       while IFS= read -r d; do emit_gitro "$OUTERARGS" "$d"; done < "$ALLGITDIRS"
       while IFS= read -r r; do emit "$OUTERARGS" --ro-bind "$r/.git" "$r/.git"; done < "$LINKEDFILE"
       [ -n "$REVIEWFILE" ] && emit "$OUTERARGS" --bind "$REVIEWFILE" "$REVIEWFILE"
@@ -584,7 +586,7 @@ let
       emit_base_etc "$NIXJAILARGS"
       emit "$NIXJAILARGS" --bind "$S/home" "$H"
       while IFS= read -r r; do emit "$NIXJAILARGS" --bind "$r" "$r"; done < "$ROOTSCANON"
-      while IFS= read -r c; do emit "$NIXJAILARGS" --bind "$c" "$c"; done < "$EXTRACOMMON"
+      while IFS= read -r c; do emit "$NIXJAILARGS" --bind "$c" "$c"; done < "$COMMONDIRSFILE"
       while IFS= read -r d; do emit_gitro "$NIXJAILARGS" "$d"; done < "$ALLGITDIRS"
       while IFS= read -r r; do emit "$NIXJAILARGS" --ro-bind "$r/.git" "$r/.git"; done < "$LINKEDFILE"
       [ -n "$REVIEWFILE" ] && emit "$NIXJAILARGS" --bind "$REVIEWFILE" "$REVIEWFILE"
@@ -593,7 +595,7 @@ let
       emit_base_etc "$GITJAILARGS"
       emit "$GITJAILARGS" --tmpfs /tmp
       while IFS= read -r r; do emit "$GITJAILARGS" --bind "$r" "$r"; done < "$ROOTSCANON"
-      while IFS= read -r c; do emit "$GITJAILARGS" --bind "$c" "$c"; done < "$EXTRACOMMON"
+      while IFS= read -r c; do emit "$GITJAILARGS" --bind "$c" "$c"; done < "$COMMONDIRSFILE"
       emit "$GITJAILARGS" --ro-bind-try "$H/.ssh/known_hosts" "$H/.ssh/known_hosts"
       sshsock=$(printenv SSH_AUTH_SOCK || true)
       [ -n "$sshsock" ] && [ -S "$sshsock" ] && emit "$GITJAILARGS" --bind "$sshsock" "$sshsock"
@@ -601,7 +603,7 @@ let
       emit_base_etc "$INNERARGS"
       emit "$INNERARGS" --bind /run/gakode-jail/inner-home "$H"
       while IFS= read -r r; do emit "$INNERARGS" --bind "$r" "$r"; done < "$ROOTSCANON"
-      while IFS= read -r c; do emit "$INNERARGS" --bind "$c" "$c"; done < "$EXTRACOMMON"
+      while IFS= read -r c; do emit "$INNERARGS" --bind "$c" "$c"; done < "$COMMONDIRSFILE"
       while IFS= read -r d; do emit_gitro "$INNERARGS" "$d"; done < "$ALLGITDIRS"
       while IFS= read -r r; do emit "$INNERARGS" --ro-bind "$r/.git" "$r/.git"; done < "$LINKEDFILE"
       [ -n "$REVIEWFILE" ] && emit "$INNERARGS" --bind "$REVIEWFILE" "$REVIEWFILE"
@@ -697,18 +699,9 @@ let
       NIXROOTSFILE=$RT/.nix-roots
       : > "$NIXROOTSFILE"
       if [ "$NIXMCP" -eq 1 ]; then
-        NIXPARENTSFILE=$RT/.nix-parents
-        jq -r '(.mcp.nix.rootParents // [])[]' "$CONFIG" > "$NIXPARENTSFILE"
         while IFS= read -r r; do
-          if jq -e --arg r "$r" '(.mcp.nix.roots // []) | index($r) != null' "$CONFIG" >/dev/null 2>&1; then
-            printf '%s\n' "$r" >> "$NIXROOTSFILE"
-            continue
-          fi
-          under=0
-          while IFS= read -r p; do
-            case "$r" in "$p"/*) under=1; break ;; esac
-          done < "$NIXPARENTSFILE"
-          [ "$under" -eq 1 ] && printf '%s\n' "$r" >> "$NIXROOTSFILE"
+          case "$r" in *'#'*|*'?'*) continue ;; esac
+          printf '%s\n' "$r" >> "$NIXROOTSFILE"
         done < "$ROOTSCANON"
       fi
       NIXACTIVE=0
@@ -730,6 +723,12 @@ let
         [ "$reposcount" -gt 0 ] && GITACTIVE=1
       fi
 
+      GHACTIVE=0
+      if [ "$GHMCP" -eq 1 ]; then
+        ghownerscount=$(printf '%s' "$ghownersjson" | jq 'length')
+        [ "$ghownerscount" -gt 0 ] && GHACTIVE=1
+      fi
+
       if [ "$DOCKERCFG" -eq 1 ] && [ "$NIXACTIVE" -eq 1 ]; then
         dockerupstream=$(jq -r '.mcp.docker.upstream' "$CONFIG")
         if [ -S "$dockerupstream" ] && [ -w "$dockerupstream" ]; then
@@ -741,7 +740,7 @@ let
 
       delfilter=.
       [ "$NIXACTIVE" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.nix)"
-      [ "$GHMCP" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.gh)"
+      [ "$GHACTIVE" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.gh)"
       [ "$BUSMCP" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.bus)"
       [ "$GITACTIVE" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.git)"
       [ "$DOCKERACTIVE" -eq 1 ] || delfilter="$delfilter | del(.mcpServers.docker)"
@@ -766,8 +765,13 @@ let
         chmod 700 "$RT/mcp-$name.sh"
       }
 
-      [ "$GHMCP" -eq 1 ] && mkfifoscript gh ""
       [ "$BUSMCP" -eq 1 ] && mkfifoscript bus ""
+
+      if [ "$GHACTIVE" -eq 1 ]; then
+        jq -n --argjson owners "$ghownersjson" '{owners:$owners}' > "$RT/gh-mcp.json"
+        chmod 600 "$RT/gh-mcp.json"
+        mkfifoscript gh "$RT/gh-mcp.json"
+      fi
 
       if [ "$NIXACTIVE" -eq 1 ]; then
         nixrootsjson=$(to_json_array "$NIXROOTSFILE")
@@ -785,7 +789,7 @@ let
       fi
 
       if [ "$GITACTIVE" -eq 1 ]; then
-        ownersjson=$(jq -c '(.mcp.git.owners // [])' "$CONFIG")
+        ownersjson=$gitownersjson
         sshjson=null
         [ -n "$sshsock" ] && sshjson=$(jq -n --arg s "$sshsock" '$s')
         identityjson=null
@@ -838,7 +842,7 @@ let
         start_listener docker
       fi
 
-      [ "$GHMCP" -eq 1 ] && start_listener gh
+      [ "$GHACTIVE" -eq 1 ] && start_listener gh
       [ "$BUSMCP" -eq 1 ] && start_listener bus
       [ "$NIXACTIVE" -eq 1 ] && start_listener nix
       [ "$GITACTIVE" -eq 1 ] && start_listener git

@@ -343,6 +343,30 @@ async fn working_directory_is_the_project_root() {
     service.close(&id).await.unwrap();
 }
 
+/// HOME must come from the daemon's own environment, not the client's,
+/// whose allowlist lacks it.
+#[tokio::test]
+async fn worker_gets_home_from_the_daemon_environment_not_the_client() {
+    let dir = TempDir::new("daemon-home");
+    let script = dir.path().join("worker.sh");
+    write_script(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"$HOME\" > \"$HOME_FILE\"\ncat >/dev/null\n",
+    );
+
+    let settings = settings_for(&script, Path::new("/bin/true"), false);
+    let service =
+        ProjectService::with_limits(settings, test_paths(dir.path()), fast_limits()).unwrap();
+    let home_file = dir.path().join("home");
+    service.set_client_env(env_with(&[("HOME_FILE", &home_file.display().to_string())]));
+
+    let root = project_root(dir.path(), false);
+    let id = service.open(root, OpenMode::Default).await.unwrap();
+    let seen = wait_for_file(&home_file, Duration::from_secs(2)).await;
+    assert_eq!(seen, std::env::var("HOME").unwrap());
+    service.close(&id).await.unwrap();
+}
+
 /// Fix 2: projects.json must be 0600 and written atomically.
 #[tokio::test]
 async fn projects_json_is_written_0600() {
@@ -873,4 +897,70 @@ async fn forget_stops_the_worker_and_removes_the_project() {
 
     let result = service.forget(&id).await;
     assert!(matches!(result, Err(ServiceError::NotFound)));
+}
+
+#[tokio::test]
+async fn discover_without_roots_is_invalid() {
+    let dir = TempDir::new("discover-no-roots");
+    let settings = settings_for(Path::new("/bin/true"), Path::new("/bin/true"), false);
+    let service =
+        ProjectService::with_limits(settings, test_paths(dir.path()), fast_limits()).unwrap();
+
+    let result = service.discover().await;
+    assert_eq!(
+        result,
+        Err(ServiceError::Invalid {
+            message: "no project roots set (projects.discover)".into()
+        })
+    );
+}
+
+/// The root is a regular file so the failure does not depend on filesystem permissions.
+#[tokio::test]
+async fn discover_with_unreadable_root_and_nothing_found_is_failed() {
+    let dir = TempDir::new("discover-unreadable");
+    let not_a_dir = dir.path().join("not-a-dir");
+    std::fs::write(&not_a_dir, "").unwrap();
+
+    let settings_json = serde_json::json!({
+        "worker": "/bin/true",
+        "jail": { "enable": false, "launcher": "/bin/true" },
+        "projects": { "discover": [not_a_dir.clone()] },
+    });
+    let settings = gakode_contracts::testing::test_settings(settings_json, Vec::new());
+    let service =
+        ProjectService::with_limits(settings, test_paths(dir.path()), fast_limits()).unwrap();
+
+    let result = service.discover().await;
+    match result {
+        Err(ServiceError::Failed { message }) => {
+            assert!(
+                message.starts_with(&format!("cannot read {}: ", not_a_dir.display())),
+                "{message}"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn discover_with_unreadable_root_still_lists_a_project_found_elsewhere() {
+    let dir = TempDir::new("discover-unreadable-partial");
+    let not_a_dir = dir.path().join("not-a-dir");
+    std::fs::write(&not_a_dir, "").unwrap();
+    let base = dir.path().join("Projects");
+    std::fs::create_dir_all(base.join("gamma")).unwrap();
+
+    let settings_json = serde_json::json!({
+        "worker": "/bin/true",
+        "jail": { "enable": false, "launcher": "/bin/true" },
+        "projects": { "discover": [not_a_dir, base] },
+    });
+    let settings = gakode_contracts::testing::test_settings(settings_json, Vec::new());
+    let service =
+        ProjectService::with_limits(settings, test_paths(dir.path()), fast_limits()).unwrap();
+
+    let found = service.discover().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].ends_with("gamma"));
 }

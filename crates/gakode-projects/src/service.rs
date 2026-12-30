@@ -297,6 +297,11 @@ impl Projects for ProjectService {
 
     async fn discover(&self) -> Result<Vec<PathBuf>, ServiceError> {
         let settings = self.settings.current();
+        if settings.config.projects.discover.is_empty() {
+            return Err(ServiceError::Invalid {
+                message: "no project roots set (projects.discover)".into(),
+            });
+        }
         let known: HashSet<PathBuf> = self
             .projects
             .lock()
@@ -305,10 +310,16 @@ impl Projects for ProjectService {
             .map(|s| s.root.clone())
             .collect();
         let mut out = Vec::new();
+        let mut unreadable: Option<(PathBuf, io::Error)> = None;
         for dir in &settings.config.projects.discover {
             let mut rd = match tokio::fs::read_dir(dir).await {
                 Ok(rd) => rd,
-                Err(_) => continue,
+                Err(e) => {
+                    if unreadable.is_none() {
+                        unreadable = Some((dir.clone(), e));
+                    }
+                    continue;
+                }
             };
             while let Ok(Some(entry)) = rd.next_entry().await {
                 let is_dir = matches!(entry.file_type().await, Ok(ft) if ft.is_dir());
@@ -325,6 +336,13 @@ impl Projects for ProjectService {
         }
         out.sort();
         out.dedup();
+        if out.is_empty()
+            && let Some((dir, err)) = unreadable
+        {
+            return Err(ServiceError::Failed {
+                message: format!("cannot read {}: {err}", dir.display()),
+            });
+        }
         Ok(out)
     }
 

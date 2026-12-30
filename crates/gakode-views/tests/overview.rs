@@ -44,6 +44,37 @@ fn empty_overview(chats: Vec<ChatSummary>) -> Overview {
 }
 
 #[test]
+fn an_empty_overview_shows_the_getting_started_hint() {
+    let mut h = Harness::new(
+        gakode_views::overview::create(&serde_json::Value::Null),
+        80,
+        24,
+    );
+    h.overview(empty_overview(vec![]));
+    let screen = h.screen().join("\n");
+    assert!(screen.contains("no projects yet: SPC p r adds one, SPC p d finds them"));
+}
+
+#[test]
+fn a_non_empty_overview_does_not_show_the_getting_started_hint() {
+    let project = ProjectId::from("p-test");
+    let mut h = Harness::new(
+        gakode_views::overview::create(&serde_json::Value::Null),
+        80,
+        24,
+    );
+    h.overview(empty_overview(vec![chat(
+        "c-idle",
+        &project,
+        "idle chat",
+        ChatState::Idle,
+        1,
+    )]));
+    let screen = h.screen().join("\n");
+    assert!(!screen.contains("no projects yet"));
+}
+
+#[test]
 fn order_of_rows_puts_waiting_first_then_failed_running_idle() {
     let project = ProjectId::from("p-test");
     let mut h = Harness::new(

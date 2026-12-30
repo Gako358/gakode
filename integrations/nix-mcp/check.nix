@@ -155,7 +155,7 @@ let
     from unittest import mock
 
     sys.path.insert(0, str(Path(__file__).parents[1]))
-    from server import LIMIT, NixMcp
+    from server import LIMIT, TOOLS, NixMcp
 
 
     class ServerTests(unittest.IsolatedAsyncioTestCase):
@@ -550,6 +550,45 @@ let
             self.assertEqual((await self.app.execute("flake_metadata", {"root": str(child)}))["status"], "unauthorized_root")
             with self.assertRaises(ValueError):
                 NixMcp({"roots": [str(self.p)], "rootParents": [str(parent / "link")]}, str(self.fake), str(self.cache))
+
+        async def test_cwd_root_authorizes_the_process_directory(self):
+            self.addCleanup(os.chdir, os.getcwd())
+            with_flake = self.p / "cwd-with-flake"
+            with_flake.mkdir()
+            (with_flake / "flake.nix").write_text("{}")
+            os.chdir(with_flake)
+            app = NixMcp({"cwdRoot": True}, str(self.fake), str(self.cache))
+            self.assertEqual(app.canonical, {str(with_flake)})
+            self.assertEqual(app.active, str(with_flake))
+            self.assertEqual(app.tools(), TOOLS)
+            already_listed = NixMcp({"roots": [str(with_flake)], "cwdRoot": True}, str(self.fake), str(self.cache))
+            self.assertEqual(already_listed.canonical, {str(with_flake)})
+
+            without_flake = self.p / "cwd-without-flake"
+            without_flake.mkdir()
+            os.chdir(without_flake)
+            empty = NixMcp({"cwdRoot": True}, str(self.fake), str(self.cache))
+            self.assertEqual(empty.canonical, set())
+            self.assertIsNone(empty.active)
+            self.assertEqual(empty.tools(), ())
+
+            parent = self.p / "parents"
+            child = parent / "proj"
+            child.mkdir(parents=True)
+            (child / "flake.nix").write_text("{}")
+            parents_only = NixMcp({"rootParents": [str(parent)]}, str(self.fake), str(self.cache))
+            self.assertEqual(parents_only.tools(), TOOLS)
+            self.assertEqual((await parents_only.execute("flake_metadata", {"root": str(child)}))["status"], "ok")
+
+            with self.assertRaises(ValueError):
+                NixMcp({"cwdRoot": "yes"}, str(self.fake), str(self.cache))
+
+            os.chdir(with_flake)
+            unauthorized = NixMcp({}, str(self.fake), str(self.cache))
+            self.assertEqual(unauthorized.canonical, set())
+            self.assertIsNone(unauthorized.active)
+            self.assertEqual((await unauthorized.execute("flake_metadata", {"root": str(with_flake)}))["status"], "unauthorized_root")
+            self.assertEqual((await unauthorized.execute("flake_metadata", {}))["status"], "root_required")
 
         async def test_null_root_and_malformed_shapes_never_spawn(self):
             invalid = [({"root": None}, "invalid_arguments"), ({"root": [], "attribute": "a"}, "unauthorized_root"), ({"root": str(self.p), "attribute": []}, "invalid_arguments"), ({"root": str(self.p), "attributes": ["a", "a"]}, "invalid_arguments"), ({"root": str(self.p), "tasks": ["clean"]}, "invalid_arguments"), ({"root": str(self.p), "tasks": ["test;bad"]}, "invalid_arguments"), ({"root": str(self.p), "devShell": "bad#shell"}, "invalid_arguments"), ({"root": str(self.p), "timeoutSeconds": 0}, "invalid_arguments"), ({"root": str(self.p), "unknown": 1}, "invalid_arguments")]
@@ -1156,6 +1195,24 @@ let
                 self.assertIn("result", await client.request("ping"))
                 bad = await client.request("tools/call", {"name": "eval", "arguments": {"root": str(root), "attribute": "bad;input"}})
                 self.assertTrue(bad["result"]["isError"])
+            finally:
+                await self.finish(root, process)
+
+        async def test_cwd_root_without_flake_lists_zero_tools(self):
+            root = Path(tempfile.mkdtemp(prefix="nix-mcp-protocol-cwd-"))
+            config = root / "config.json"
+            config.write_text(json.dumps({"roots": [], "rootParents": [], "cwdRoot": True}, separators=(",", ":")))
+            executable = os.environ["NIX_MCP_TEST_SERVER"]
+            process = await asyncio.create_subprocess_exec(
+                executable, "--config", str(config), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                limit=2 * 1024 * 1024, cwd=str(root))
+            client = JsonRpcClient(process)
+            try:
+                initialized = await client.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+                self.assertEqual(initialized["result"]["protocolVersion"], "2025-11-25")
+                await client.notification("notifications/initialized")
+                self.assertEqual((await client.request("tools/list"))["result"]["tools"], [])
             finally:
                 await self.finish(root, process)
 

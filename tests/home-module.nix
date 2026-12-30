@@ -133,7 +133,28 @@ let
       dockerMcp.enable = true;
     }
   );
-  missingOwnersEval = mkEval (lib.recursiveUpdate baseManaged { ghMcp.owners = [ ]; });
+  emptyRootsAndOwnersEval = mkEval (
+    lib.recursiveUpdate baseManaged {
+      nixMcp.roots = [ ];
+      ghMcp.owners = [ ];
+    }
+  );
+  duplicateRootsEval = mkEval (
+    lib.recursiveUpdate baseManaged {
+      nixMcp.roots = [
+        "/tmp/gakode-hm-test-root"
+        "/tmp/gakode-hm-test-root"
+      ];
+    }
+  );
+  duplicateOwnersEval = mkEval (
+    lib.recursiveUpdate baseManaged {
+      ghMcp.owners = [
+        "gako358"
+        "Gako358"
+      ];
+    }
+  );
   defaultsEval = mkEval (lib.recursiveUpdate baseManaged { ghMcp.enable = false; });
   notesDisabledEval = mkEval (
     lib.recursiveUpdate baseManaged {
@@ -183,11 +204,16 @@ let
         jq -e '.shell[1] == "-c"' "$worker_config" >/dev/null
         jq -e '.shell[0] | endswith("/bin/gakode-jail-shell")' "$worker_config" >/dev/null
 
-        jq -e '.mcp.nix.roots == ["/tmp/gakode-hm-test-root"]' "$launcher_config" >/dev/null
-        jq -e '.mcp.gh != null' "$launcher_config" >/dev/null
+        jq -e '(.mcp.nix | has("roots") | not) and (.mcp.nix | has("rootParents") | not)' "$launcher_config" >/dev/null
+        jq -e '.mcp.gh.owners == ["gako358"]' "$launcher_config" >/dev/null
         jq -e '.mcp.bus != null' "$launcher_config" >/dev/null
         jq -e '.mcp.git != null' "$launcher_config" >/dev/null
         jq -e '.mcp.docker == null' "$launcher_config" >/dev/null
+
+        nix_mcp_config=$(jq -r '.mcp.nix.command[2]' config.json)
+        jq -e '.cwdRoot == true' "$nix_mcp_config" >/dev/null
+        gh_mcp_config=$(jq -r '.mcp.gh.command[2]' config.json)
+        jq -e '.ownersFromCwd == true' "$gh_mcp_config" >/dev/null
 
         test -x "$WORKER"
 
@@ -203,11 +229,18 @@ assert lib.any (
   a: !a.assertion && lib.hasInfix "dockerMcp.enable" a.message
 ) dockerJailOffEval.config.assertions;
 
-# the missing owner list is rejected with an assertion.
-assert !(lib.all (a: a.assertion) missingOwnersEval.config.assertions);
+# empty roots and owners are allowed: no project or owner list is required.
+assert lib.all (a: a.assertion) emptyRootsAndOwnersEval.config.assertions;
+
+# duplicate roots and owners are still rejected.
+assert !(lib.all (a: a.assertion) duplicateRootsEval.config.assertions);
+assert lib.any (
+  a: !a.assertion && lib.hasInfix "nixMcp.roots" a.message
+) duplicateRootsEval.config.assertions;
+assert !(lib.all (a: a.assertion) duplicateOwnersEval.config.assertions);
 assert lib.any (
   a: !a.assertion && lib.hasInfix "ghMcp.owners" a.message
-) missingOwnersEval.config.assertions;
+) duplicateOwnersEval.config.assertions;
 
 # gitMcp and its owners default from ghMcp.
 assert defaultsEval.config.programs.gakode.gitMcp.enable == false;
@@ -255,6 +288,9 @@ assert !(offConfig.hooks ? version-git-mcp-approval);
 assert onConfig.hooks ? lead-workflow-record;
 assert onConfig.hooks ? lead-workflow-verify;
 assert onConfig.hooks ? version-git-approval;
+
+# git is jailed only and never appears in the unjailed mcp config.
+assert !(onConfig.mcp ? git);
 
 # the home-manager module never touches ~/.config/eca or ~/.cache/eca.
 assert !(lib.hasAttrByPath [ "eca" ] onEval.config.xdg.configFile);

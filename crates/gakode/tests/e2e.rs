@@ -10,9 +10,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gakode_contracts::{
-    ChatPush, ChatState, ClientRequest, ClientResponse, Part, TermKind, TermOpen, ToolContent,
-    ToolStatus,
+    ChatPush, ChatState, ClientRequest, ClientResponse, Part, TermFrame, TermKind, TermOpen,
+    Terminals, ToolContent, ToolStatus,
 };
+use gakode_core::TermId;
+use tokio::time::Instant;
 
 #[tokio::test]
 async fn ac01_gakode_starts_the_daemon_itself_and_status_reports_it() {
@@ -733,6 +735,236 @@ async fn client_reexecutes_the_daemons_exe_once_on_a_protocol_mismatch() {
     );
     let content = std::fs::read_to_string(&marker).expect("the re-exec target must have run");
     assert_eq!(content.trim(), "reexeced:1");
+}
+
+/// Renders a `TermFrame`'s rows the same way `support::wait_for_screen` does internally, so a
+/// substring check can span the whole screen.
+fn frame_text(frame: &TermFrame) -> String {
+    frame
+        .changed
+        .iter()
+        .map(|row| row.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Finds `needle` on some row of `frame` and returns that row and the column right after it.
+/// Assumes plain ASCII (one cell per character), which is all the tests below type.
+fn find_text_end(frame: &TermFrame, needle: &str) -> Option<(u16, u16)> {
+    frame.changed.iter().find_map(|row| {
+        let line: String = row.runs.iter().map(|r| r.text.as_str()).collect();
+        let idx = line.find(needle)?;
+        let end = line[..idx + needle.len()].chars().count();
+        Some((row.y as u16, end as u16))
+    })
+}
+
+/// Like `support::wait_for_screen`, but also returns the cursor, checked together with the
+/// text to avoid a cursor that lags the text by one poll. Injects no mouse event to flush a
+/// redraw, unlike `support::wait_for_screen`: a missing redraw must show up as a timeout, not
+/// be nudged into appearing.
+async fn wait_for_frame(
+    service: &gakode_term::TermService,
+    id: &TermId,
+    timeout: Duration,
+    mut pred: impl FnMut(&TermFrame) -> bool,
+) -> TermFrame {
+    let mut rev = service.revision(id).expect("terminal exists");
+    let deadline = Instant::now() + timeout;
+    loop {
+        let frame = service.frame(id, None).expect("terminal exists");
+        if pred(&frame) {
+            return frame;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "timed out waiting for the expected screen content and cursor, last seen:\n{}\ncursor: {:?}",
+                frame_text(&frame),
+                frame.cursor
+            );
+        }
+        let _ =
+            tokio::time::timeout(remaining.min(Duration::from_millis(150)), rev.changed()).await;
+    }
+}
+
+#[tokio::test]
+async fn screen_discover_without_roots_reports_it_and_keys_still_work() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new_for_screen_test(addr).await;
+    env.start_daemon().await;
+
+    let service = gakode_term::TermService::new();
+    let term = support::open_screen(&service, &env, 100, 30).await;
+
+    wait_for_frame(&service, &term, Duration::from_secs(15), |frame| {
+        let text = frame_text(frame);
+        text.contains("Overview")
+            && text.contains("no projects yet: SPC p r adds one, SPC p d finds them")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC", "p", "d"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame)
+            .contains("no project roots set (projects.discover); SPC p r adds a project")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame).contains("Maximize window")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["ESC"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        !frame_text(frame).contains("Maximize window")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC", "e", "e"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame).contains("No project selected: SPC p p to switch, SPC p r to add one")
+    })
+    .await;
+
+    gakode_contracts::Terminals::close(&*service, &term)
+        .await
+        .expect("close the pty");
+}
+
+#[tokio::test]
+async fn screen_discover_with_roots_lists_projects_and_escape_closes() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new_for_screen_test(addr).await;
+
+    // Kept short, outside `env.root` (already a long name): the discover popup draws the full
+    // path unwrapped, so a longer one would run off-screen in the 100-col pty before either
+    // child's name appears.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .subsec_nanos();
+    let discover_root = std::env::temp_dir().join(format!("gkd{nanos}"));
+    std::fs::create_dir_all(discover_root.join("projA")).expect("seed projA");
+    std::fs::create_dir_all(discover_root.join("projB")).expect("seed projB");
+
+    let config_bytes = std::fs::read(&env.paths.config_file).expect("read config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&config_bytes).expect("parse config.json");
+    config["projects"]["discover"] = serde_json::json!([discover_root]);
+    std::fs::write(
+        &env.paths.config_file,
+        serde_json::to_vec_pretty(&config).expect("serialize config.json"),
+    )
+    .expect("rewrite config.json with a discover root");
+
+    env.start_daemon().await;
+
+    let service = gakode_term::TermService::new();
+    let term = support::open_screen(&service, &env, 100, 30).await;
+    wait_for_frame(&service, &term, Duration::from_secs(15), |frame| {
+        frame_text(frame).contains("Overview")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC", "p", "d"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        let text = frame_text(frame);
+        text.contains("projA") && text.contains("projB")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["ESC"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        let text = frame_text(frame);
+        !text.contains("projA") && !text.contains("projB")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame).contains("Maximize window")
+    })
+    .await;
+
+    gakode_contracts::Terminals::close(&*service, &term)
+        .await
+        .expect("close the pty");
+    let _ = std::fs::remove_dir_all(&discover_root);
+}
+
+#[tokio::test]
+async fn screen_typing_is_visible_in_prompts_and_chats() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new_for_screen_test(addr).await;
+    env.start_daemon().await;
+    let project_root = env.project_root();
+
+    let service = gakode_term::TermService::new();
+    let term = support::open_screen(&service, &env, 100, 30).await;
+    wait_for_frame(&service, &term, Duration::from_secs(15), |frame| {
+        frame_text(frame).contains("Overview")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC", "p", "r"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        let text = frame_text(frame);
+        text.contains("Add project directory (absolute path)")
+            && text.contains("> ")
+            && text.contains("type here")
+            && text.contains(" RET: confirm  ESC: cancel ")
+            && frame.cursor.is_some()
+    })
+    .await;
+
+    support::type_line(&service, &term, &project_root.display().to_string()).await;
+    wait_for_frame(&service, &term, Duration::from_secs(10), |frame| {
+        frame_text(frame).contains("ready")
+    })
+    .await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame).contains("SPC e e: open last or new chat, then i to write")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC", "e", "e"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame).contains(" i: write a message ")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["i"]).await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame).contains(" INSERT  ESC RET: send  C-RET: send ")
+    })
+    .await;
+
+    let typed = "TYPE_VISIBLE_CHECK";
+    support::type_chars(&service, &term, typed).await;
+    let frame = wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        frame_text(frame).contains(typed) && frame.cursor.is_some()
+    })
+    .await;
+    let (expected_row, expected_col) =
+        find_text_end(&frame, typed).expect("the typed text must be on screen");
+    let screen = frame_text(&frame);
+    let cursor = frame.cursor.expect("a cursor after typing");
+    assert_eq!(
+        cursor.row, expected_row,
+        "cursor must be on the typed text's own row; screen was:\n{screen}"
+    );
+    assert_eq!(
+        cursor.col, expected_col,
+        "cursor must sit right after the typed text; screen was:\n{screen}"
+    );
+
+    gakode_contracts::Terminals::close(&*service, &term)
+        .await
+        .expect("close the pty");
 }
 
 /// Drives the real `gakode` binary through a pseudo terminal (`gakode_term::TermService`,

@@ -187,6 +187,14 @@ impl View for OverviewView {
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)> {
         let rows = build_rows(cx.overview);
         let theme = cx.theme;
+        if rows.is_empty() {
+            Paragraph::new(Line::styled(
+                "no projects yet: SPC p r adds one, SPC p d finds them",
+                Style::default().fg(theme.muted),
+            ))
+            .render(area, buf);
+            return None;
+        }
         let lines: Vec<Line> = rows
             .iter()
             .enumerate()

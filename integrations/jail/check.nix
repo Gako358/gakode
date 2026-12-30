@@ -47,9 +47,9 @@ let
     exit 1
   '';
 
-  # mcp.nix / mcp.git command: copies the --config file it was handed into
-  # /home/alice/out/<name>-mcp.json, then becomes a working stdio MCP server
-  # (agent-bus) so the socat bridge round-trip still works.
+  # mcp.nix / mcp.gh / mcp.git command: copies the --config file it was
+  # handed into /home/alice/out/<name>-mcp.json, then becomes a working
+  # stdio MCP server (agent-bus) so the socat bridge round-trip still works.
   recorder = writeShellScript "gakode-jail-check-recorder" ''
     set -u
     name="$1"; shift
@@ -217,16 +217,19 @@ let
                   resp = json.loads(line)
                   return resp.get("result", {}).get("protocolVersion") == "2025-11-25", line
               check(f, "bus-initialize", lambda: mcp_initialize("/run/gakode-jail/mcp/bus.sock"))
-              # Connecting to git.sock makes the launcher's "recorder" fixture
-              # actually copy git-mcp.json to /home/alice/out, just like a
-              # real MCP client would on startup.
+              # Connecting to nix.sock / gh.sock / git.sock makes the
+              # launcher's "recorder" fixture actually copy
+              # nix-mcp.json / gh-mcp.json / git-mcp.json to /home/alice/out,
+              # just like a real MCP client would on startup.
+              check(f, "nix-initialize", lambda: mcp_initialize("/run/gakode-jail/mcp/nix.sock"))
+              check(f, "gh-initialize", lambda: mcp_initialize("/run/gakode-jail/mcp/gh.sock"))
               check(f, "git-initialize", lambda: mcp_initialize("/run/gakode-jail/mcp/git.sock"))
 
-              def no_nix_server():
+              def nix_gh_bus_git_servers():
                   cfg = json.loads(open("/run/gakode-jail/worker-config.json").read())
                   servers = cfg.get("mcpServers", {})
-                  return "nix" not in servers and "bus" in servers and "git" in servers, json.dumps(sorted(servers))
-              check(f, "no-nix-server-but-bus-and-git", no_nix_server)
+                  return set(servers) == {"nix", "gh", "bus", "git"}, json.dumps(sorted(servers))
+              check(f, "nix-gh-bus-git-servers", nix_gh_bus_git_servers)
 
               check(f, "git-config-readonly-outer", lambda: (write_fails("/home/alice/project/.git/config"), ""))
 
@@ -248,6 +251,22 @@ let
                   r = shell("printf x >> /home/alice/project/.git/config")
                   return r.returncode != 0, r.stdout + r.stderr
               check(f, "git-config-readonly-inner", git_config_readonly_inner)
+
+              # .git is self-bound so it is its own mount point: the kernel
+              # refuses to rename a mount point even though the project root
+              # around it is writable.
+              def git_rename_fails_outer():
+                  try:
+                      os.rename("/home/alice/project/.git", "/home/alice/project/.git2")
+                      return False, "rename succeeded"
+                  except OSError as exc:
+                      return True, str(exc)
+              check(f, "git-rename-fails-outer", git_rename_fails_outer)
+
+              def git_rename_fails_inner():
+                  r = shell("mv /home/alice/project/.git /home/alice/project/.git2")
+                  return r.returncode != 0, r.stdout + r.stderr
+              check(f, "git-rename-fails-inner", git_rename_fails_inner)
 
               def tmp_shared():
                   marker = "/tmp/probe-shared-marker"
@@ -303,6 +322,7 @@ let
     executable = true;
     text = ''
       #!${python3}/bin/python3
+      import json
       import subprocess
       import sys
 
@@ -312,8 +332,12 @@ let
 
       def main():
           r = subprocess.run([GAKODE_JAIL_SHELL, "-c", "printf '%s' \"$FOO_FROM_DEVSHELL\""], capture_output=True, text=True)
+          cfg = json.loads(open("/run/gakode-jail/worker-config.json").read())
+          servers = cfg.get("mcpServers", {})
           with open(RESULT, "w") as f:
               f.write("devshell-absent:{}:{}\n".format("PASS" if r.stdout == "" else "FAIL", r.stdout))
+              gh_absent_nix_present = "gh" not in servers and "nix" in servers
+              f.write("gh-absent-nix-present:{}:{}\n".format("PASS" if gh_absent_nix_present else "FAIL", json.dumps(sorted(servers))))
           sys.exit(0)
 
 
@@ -417,6 +441,7 @@ let
         mcpServers =
           {
             nix = { };
+            gh = { };
             bus = { };
             git = { };
           }
@@ -427,9 +452,10 @@ let
   mkLauncherConfig =
     {
       nix,
-      mcpNixRoots,
       docker,
       reviewStandardsFile,
+      ghOwners ? [ ],
+      gitOwners ? [ "alice" ],
     }:
     writeText "gakode-jail-check-launcher-config.json" (
       builtins.toJSON {
@@ -444,12 +470,16 @@ let
               "${recorder}"
               "nix"
             ];
-            roots = mcpNixRoots;
-            rootParents = [ ];
             maxConcurrentJobs = null;
             slice = null;
           };
-          gh = null;
+          gh = {
+            command = [
+              "${recorder}"
+              "gh"
+            ];
+            owners = ghOwners;
+          };
           bus = {
             command = [ "${agent-bus}/bin/agent-bus" ];
           };
@@ -458,7 +488,7 @@ let
               "${recorder}"
               "git"
             ];
-            owners = [ "alice" ];
+            owners = gitOwners;
           };
           docker = docker;
         };
@@ -467,14 +497,13 @@ let
 
   configMain = mkLauncherConfig {
     nix = fakeNixOk;
-    mcpNixRoots = [ ];
     docker = null;
     reviewStandardsFile = "/home/alice/std/SKILL.md";
+    ghOwners = [ "zed" ];
   };
 
   configF2 = mkLauncherConfig {
     nix = fakeNixFail;
-    mcpNixRoots = [ ];
     docker = null;
     reviewStandardsFile = null;
   };
@@ -491,28 +520,24 @@ let
 
   configDockerPresent = mkLauncherConfig {
     nix = fakeNixOk;
-    mcpNixRoots = [ "/home/alice/docker-project" ];
     docker = dockerValueFor "/home/alice/docker-upstream.sock";
     reviewStandardsFile = null;
   };
 
   configDockerAbsent = mkLauncherConfig {
     nix = fakeNixOk;
-    mcpNixRoots = [ "/home/alice/docker-project" ];
     docker = dockerValueFor "/home/alice/missing-docker.sock";
     reviewStandardsFile = null;
   };
 
   configDockerStale = mkLauncherConfig {
     nix = fakeNixOk;
-    mcpNixRoots = [ "/home/alice/docker-project2" ];
     docker = dockerValueFor "/home/alice/docker-upstream.sock";
     reviewStandardsFile = null;
   };
 
   configDockerProxyFails = mkLauncherConfig {
     nix = fakeNixOk;
-    mcpNixRoots = [ "/home/alice/docker-project3" ];
     docker = {
       command = [ "${agent-bus}/bin/agent-bus" ];
       proxyCommand = [ "${fakeDockerProxyFail}" ];
@@ -542,12 +567,16 @@ let
     "inner-home"
     "mcp-dir-hidden-inner"
     "bus-initialize"
+    "nix-initialize"
+    "gh-initialize"
     "git-initialize"
-    "no-nix-server-but-bus-and-git"
+    "nix-gh-bus-git-servers"
     "git-config-readonly-outer"
     "standards-writable-outer"
     "standards-writable-inner"
     "git-config-readonly-inner"
+    "git-rename-fails-outer"
+    "git-rename-fails-inner"
     "tmp-shared-outer-inner"
     "abstract-socket-connect-blocked"
     "worktree-git-status"
@@ -628,6 +657,11 @@ testers.runNixOSTest {
             "echo '{}' > flake.nix; "
             "git add flake.nix; "
             "git commit -q -m init; "
+            "git remote add origin https://github.com/octocat/hello.git; "
+            "git remote add upstream https://gitlab.com/foo/bar.git; "
+            "git remote add zed-cased git@github.com:Zed/x.git; "
+            "git remote add ssh-form ssh://git@github.com/sshowner/repo.git; "
+            "git config remote.forged.url \"$(printf '%s\\nremote.evil.url %s' https://github.com/legit/repo git@github.com:attacker/anything)\"; "
             "git worktree add -q ../worktree -b feature; "
             "echo standards > ~/std/SKILL.md; "
             "echo secret > ~/secret; "
@@ -807,13 +841,25 @@ testers.runNixOSTest {
         machine.succeed(
             "! find /home/alice/.cache/gakode-jail -mindepth 1 -path '*/tmp/*' -type d 2>/dev/null | grep -q ."
         )
-        machine.fail("test -f /home/alice/out/nix-mcp.json")
+        machine.succeed("test -f /home/alice/out/nix-mcp.json")
+        machine.succeed(
+            "[ \"$(${jq}/bin/jq -c '.roots | sort' /home/alice/out/nix-mcp.json)\" = "
+            "'[\"/home/alice/project\",\"/home/alice/worktree\"]' ]"
+        )
+        machine.succeed("test -f /home/alice/out/gh-mcp.json")
+        # zed-cased (git@github.com:Zed/x.git) case-folds into the
+        # configured gh owner "zed"; ssh-form (ssh://git@github.com/...)
+        # and the forged multi-line remote.forged.url (which must yield no
+        # owner, and in particular never "attacker") are also covered here.
+        machine.succeed(
+            "[ \"$(${jq}/bin/jq -c . /home/alice/out/gh-mcp.json)\" = '{\"owners\":[\"octocat\",\"sshowner\",\"zed\"]}' ]"
+        )
         machine.succeed("test -f /home/alice/out/git-mcp.json")
         machine.succeed(
             "[ \"$(${jq}/bin/jq '.repos | length' /home/alice/out/git-mcp.json)\" = 2 ]"
         )
         machine.succeed(
-            "[ \"$(${jq}/bin/jq -c '.owners' /home/alice/out/git-mcp.json)\" = '[\"alice\"]' ]"
+            "[ \"$(${jq}/bin/jq -c '.owners' /home/alice/out/git-mcp.json)\" = '[\"alice\",\"octocat\",\"sshowner\",\"Zed\"]' ]"
         )
         machine.succeed(
             "${jq}/bin/jq -e '.jail.bwrap and .jail.argsFile' /home/alice/out/git-mcp.json"
@@ -843,7 +889,7 @@ testers.runNixOSTest {
             raise Exception("F2 session exited {}: {}".format(code, out))
         if "gakode-jail: warning: dev environment evaluation failed for /home/alice/f2project; starting with the base environment:" not in out:
             raise Exception("expected F2 warning, got {!r}".format(out))
-        expect_all_pass("/home/alice/f2project/probe-result.log", ["devshell-absent"])
+        expect_all_pass("/home/alice/f2project/probe-result.log", ["devshell-absent", "gh-absent-nix-present"])
 
     phase("F2 dev-env failure warning (AC4)", f2_flow)
 
