@@ -411,6 +411,12 @@ let
     };
     providers = defaultProviders;
     models = { };
+    notes = {
+      inherit (cfg.notes) enable directory;
+    };
+    mugge = {
+      inherit (cfg.mugge) enable;
+    };
     inherit (cfg)
       defaultProfile
       reviewStandardsFile
@@ -450,6 +456,28 @@ in
       type = lib.types.str;
       default = "github";
       description = "The profile new chats start with.";
+    };
+
+    notes = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether notes and planning commands are enabled.";
+      };
+      directory = lib.mkOption {
+        type = lib.types.str;
+        default = "${config.home.homeDirectory}/Documents/notes";
+        defaultText = lib.literalExpression ''"''${config.home.homeDirectory}/Documents/notes"'';
+        description = "Absolute notes directory used by capture, day and week planning commands.";
+      };
+    };
+
+    mugge = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether mugge chat commands are enabled.";
+      };
     };
 
     extraAgentsDirs = lib.mkOption {
@@ -670,6 +698,10 @@ in
       {
         assertion = !cfg.jail.enable || lib.hasPrefix "/" cfg.jail.cacheDir;
         message = "programs.gakode.jail.cacheDir must be an absolute path when the jail is enabled.";
+      }
+      {
+        assertion = !cfg.notes.enable || lib.hasPrefix "/" cfg.notes.directory;
+        message = "programs.gakode.notes.directory must be an absolute path when notes are enabled.";
       }
       {
         assertion =

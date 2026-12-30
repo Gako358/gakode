@@ -1,0 +1,216 @@
+# gakode
+
+`gakode` is a Linux terminal client, background daemon, and per-project sandboxed worker for agentic coding sessions. One user daemon owns project workers, resumable AI chats, and persistent terminals (shells and Neovim), so you can detach and reattach without losing running turns or editors.
+
+## Requirements
+
+- **Linux** (`x86_64-linux` or `aarch64-linux`) with `XDG_RUNTIME_DIR` set and a systemd user session (optional; without `gakode.service`, `gakode` spawns a detached daemon).
+- **Nix with flakes** to install the package or Home Manager module, and a `flake.nix` in each project you want to run inside the bubblewrap jail.
+- **Unprivileged user namespaces** (`bubblewrap`) for jailed projects.
+- **Optional tools** depending on what you use: `nvim` for editor panes, `claude` (`claude-code`) for the `private` profile, `gh` / `git` credentials on the host for `ghMcp`/`gitMcp`, and `dtach` + a `mugge-chat` systemd user unit for Mugge.
+- **Terminal**: any modern UTF-8 terminal (`C-RET` to send a prompt requires kitty keyboard protocol; `RET` in Normal mode always works).
+
+## Quick start
+
+### Home Manager (recommended)
+
+Add `gakode` to your existing Home Manager flake inputs, pass `gakode` to your module list (or import `gakode.homeModules.default` directly in `modules`), and enable `programs.gakode`:
+
+```nix
+# In your existing flake.nix:
+{
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    home-manager = {
+      url = "github:nix-community/home-manager";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    impermanence.url = "github:nix-community/impermanence";
+    gakode.url = "github:Gako358/gakode";
+  };
+
+  outputs = { nixpkgs, home-manager, impermanence, gakode, ... }: {
+    homeConfigurations.you = home-manager.lib.homeManagerConfiguration {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      modules = [
+        # Required by modules/home-manager.nix to declare home.persistence:
+        impermanence.homeManagerModules.impermanence
+        gakode.homeModules.default
+        ./home.nix
+        {
+          programs.gakode = {
+            enable = true;
+            persistence = false; # set to true if you use impermanence
+            nixMcp = {
+              enable = true;
+              roots = [ "/path/to/your/flake-project" ];
+            };
+            ghMcp = {
+              enable = true;
+              owners = [ "your-github-user" ];
+            };
+            notes = {
+              enable = true;
+              directory = "/path/to/your/notes"; # default: ~/Documents/notes
+            };
+            mugge.enable = true;
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+Activate with `home-manager switch --flake .#you`. The module installs `gakode`, writes `~/.config/gakode/config.json`, and registers `gakode.service` (a `keep-old` user unit, so switching generations does not kill active sessions). For optional Docker container support inside jailed projects, also enable `gakode.nixosModules.docker-proxy` on NixOS and set `programs.gakode.dockerMcp.enable = true`.
+
+**Without impermanence**: `modules/home-manager.nix` unconditionally assigns `home.persistence = lib.mkIf cfg.persistence { ... };`, so Home Manager requires the `home.persistence` option to be declared even when `programs.gakode.persistence = false` (which is why the example above imports `impermanence.homeManagerModules.impermanence` with `persistence = false;`). If you prefer not to add the `impermanence` flake input at all, run `gakode` standalone instead of importing `gakode.homeModules.default` (install `gakode.packages.<system>.default` in `home.packages` and maintain `$XDG_CONFIG_HOME/gakode/config.json` yourself).
+
+To try the binary directly without Home Manager:
+
+```sh
+nix run github:Gako358/gakode -- --version
+```
+
+### Log in, verify, and open your first chat
+
+1. Log in to at least one provider:
+   ```sh
+   gakode login copilot    # GitHub Copilot device flow
+   gakode login claude     # Claude Code CLI (`claude auth login`)
+   gakode login anthropic  # Anthropic API key (stored in credentials.json)
+   ```
+2. Verify accounts, Claude, and jail startup:
+   ```sh
+   gakode doctor           # add --probe to run a live Claude check
+   gakode status           # shows running daemon status
+   ```
+3. Attach to the UI (starts the daemon automatically if not running):
+   ```sh
+   gakode
+   ```
+4. Add your first project with `SPC p r` (enter an absolute directory path) or discover configured directories with `SPC p d`, then open a chat with `SPC e n` (or `SPC e e` for the last chat).
+5. Detach at any time with `SPC q` — running turns, sub-agents, and terminals keep running in the daemon. Run `gakode` again to reattach. Use `gakode reload` after config changes, or `gakode stop` (`--force` if busy) to shut down the daemon.
+
+## Configuration
+
+### Paths
+
+| Path | Purpose |
+| --- | --- |
+| `$XDG_CONFIG_HOME/gakode/config.json` | Main config (override with `GAKODE_CONFIG`, default `~/.config/gakode/config.json`) |
+| `$XDG_STATE_HOME/gakode/credentials.json` | Provider OAuth tokens and API keys (default `~/.local/state/gakode/credentials.json`) |
+| `$XDG_STATE_HOME/gakode/projects.json` | Known project list |
+| `$XDG_STATE_HOME/gakode/chats/` | Resumable chat logs |
+| `$XDG_RUNTIME_DIR/gakode/daemon.sock` | Daemon Unix socket |
+
+Set `GAKODE_LOG` (tracing filter syntax, e.g. `info`) for daemon/client diagnostics on stderr.
+
+### Provider profiles and custom endpoints
+
+Profiles restrict which models a chat and its sub-agents may use; requesting a model outside the active profile fails before any request is sent. Built-in Home Manager profiles:
+
+- **`github`** (default): `github-copilot` models.
+- **`private`**: `claude` (`claude-code` CLI). Note: **`private` is not offline** — it sends prompts to Anthropic via your local `claude` CLI account rather than GitHub Copilot.
+- **`private-api`**: direct `anthropic` API (`https://api.anthropic.com`).
+
+You can add OpenAI-compatible and Azure OpenAI providers in `providers` in `config.json`, paired with a matching profile in `profiles` so the provider's models are selectable (via `SPC e m` or `defaultProfile`). Keep secrets out of the Nix store by pointing `apiKeyFile` at a runtime secret file (e.g. from sops-nix or agenix) instead of embedding keys in Nix:
+
+```json
+"providers": {
+  "local": {
+    "kind": "openai",
+    "baseUrl": "https://llm.example.org/v1",
+    "api": "chat",
+    "apiKeyFile": "/run/secrets/openai-api-key"
+  },
+  "azure": {
+    "kind": "azure",
+    "baseUrl": "https://my-resource.openai.azure.com/openai/v1",
+    "api": "responses",
+    "apiVersion": null,
+    "apiKeyFile": "/run/secrets/azure-api-key"
+  }
+},
+"profiles": {
+  "local": {
+    "default": { "model": "local/my-model" },
+    "agents": {
+      "lead": { "model": "local/my-model", "variant": "high" }
+    },
+    "extraModels": []
+  },
+  "azure": {
+    "default": { "model": "azure/my-deployment" },
+    "agents": {},
+    "extraModels": []
+  }
+}
+```
+
+- `api` is `"chat"` or `"responses"`.
+- Azure sends the `api-key` header and treats the model name as the deployment name. `apiVersion` must be `null` (or omitted, which omits the `api-version` query parameter), `"v1"`, or `"preview"` (which appends `?api-version=v1` or `?api-version=preview`). OpenAI-compatible providers send `Authorization: Bearer` (Anthropic sends `x-api-key`).
+- **Using custom providers with Home Manager**: the Home Manager module generates `~/.config/gakode/config.json` with only the three built-in `providers` (`github-copilot`, `anthropic`, `claude`), so adding `openai`/`azure` providers requires a custom `config.json` referenced via `GAKODE_CONFIG` (for example, copy the generated `~/.config/gakode/config.json` to `~/.config/gakode/custom.json` and add your `providers` and `profiles`). Ensure **both** the client shell and the `gakode.service` systemd user daemon see the same `GAKODE_CONFIG` — e.g., set `home.sessionVariables.GAKODE_CONFIG` and `systemd.user.services.gakode.Service.Environment = [ "GAKODE_CONFIG=%h/.config/gakode/custom.json" ];` in Home Manager (or `systemctl --user set-environment GAKODE_CONFIG=...`). After editing that file, run `gakode reload` (keeps active sessions). Because `gakode.service` uses `X-SwitchMethod = "keep-old"`, changing the unit's `Environment` does not restart an already-running daemon on `home-manager switch`; wait until no turns/terminals need to stay alive (check `gakode status`), then run `gakode stop` (or `systemctl --user restart gakode`) so the daemon picks up the new `GAKODE_CONFIG`.
+
+### Notes and Mugge
+
+Optional top-level blocks in `config.json` (also configurable via `programs.gakode.notes` and `programs.gakode.mugge` in Home Manager):
+
+```json
+"notes": { "enable": true, "directory": "/path/to/notes" },
+"mugge": { "enable": true }
+```
+
+- **Notes** defaults to `~/Documents/notes`. Capture inserts `** TODO <text>` with an inactive timestamp as a child under `* Inbox` in `tasks.org` (which must contain one `* Inbox` and one `* Actions` heading); daily notes live at `Backlog/YYYY-MM-DD.org` and weekly plans at `Planning/%G-W%V.org`.
+- **Mugge** checks `$XDG_RUNTIME_DIR/mugge.sock`, starts the `mugge-chat` user unit if missing (waiting up to 10 s), and attaches via `dtach`.
+
+## Keys
+
+`SPC` is the leader in normal views. Inside terminal panes (shells and Neovim), `C-SPC` (configurable via `keys.terminalLeader`) opens the leader menu, `C-SPC C-SPC` sends `C-SPC` literally, and `C-SPC ESC` enters vim scroll/copy mode.
+
+### Navigation, projects, and windows
+
+| Keys | Action |
+| --- | --- |
+| `SPC o` | Overview (`j`/`k` move, `RET` open, `a` approve, `d` deny, `A` answer) |
+| `SPC q` | Detach client (daemon stays running) |
+| `SPC p p`, `p r`, `p d`, `p c` | Switch project; add directory; discover projects; clean missing |
+| `SPC p b`, `SPC TAB` | Chats and terminals of current project |
+| `SPC p f`, `p w`, `SPC SPC`, `SPC f f`, `f g` | Find file in Neovim (current / split); search text |
+| `SPC e E`, `e R`, `e S` | Open project unjailed; restart project worker; project status |
+| `C-w` + `s v c o h j k l w m` | Vim window split, close, only, focus, maximize |
+| `SPC w` + `m r t v h > < + -` | Maximize, rotate, transpose, flip, resize |
+| `SPC Backspace`, `SPC k p` | Close window; close other windows of current project |
+
+### Chats and terminals
+
+| Keys | Action |
+| --- | --- |
+| `SPC e e`, `e n`, `e g`, `e p` | Last/new chat; new chat; new `lead` (`github`); pick agent (`private`) |
+| `SPC e f`, `e w`, `e r`, `e c`, `e s` | Find chat; toggle chat window; rename; compact; stop turn |
+| `SPC e k`, `e K` | Delete chat; delete and start new |
+| `SPC e m`, `e a`, `e A`, `e t`, `e @` | Switch profile; switch/next agent; toggle auto-edits; add file |
+| `SPC e y`, `e Y`, `e j` | Approve all; approve and remember; reject next |
+| Prompt: `RET` (Normal), `C-RET`, `C-c C-c`, `C-x C-e` | Send; send; stop; edit prompt in Neovim |
+| Transcript: `TAB`, `]]`, `[[`, `gx` | Fold tool call; next/prev message; open file |
+| `SPC t t`, `t n`, `t o`, `t p`, `t v` | Terminal: toggle, new, split, floating, Neovim |
+| `SPC t l`, `t f`, `t b`, `t r`, `t k` | Terminal: list, next, previous, rename, send interrupt (`C-c`) |
+
+### Git, pull requests, notes, and Mugge
+
+| Keys | Action |
+| --- | --- |
+| `SPC /`, `SPC g g` | Git status (`s` stage, `u` unstage, `x` discard, `c` commit, `v` visual, `TAB`/`RET` unfold) |
+| `SPC g l`, `g b`, `g f`, `g p`, `g w` | Log; branches (`c` create); fetch; push; worktrees (`a` add, `d` remove) |
+| `SPC g i`, `SPC g r` | PR inbox; open PR by number or URL |
+| PR review: `c`, `C`, `a`, `r`, `]h`, `[h` | Draft inline comment; drafts; approve; request changes; next/prev hunk |
+| `SPC n n`, `n t`, `n p`, `n P`, `n w` | Notes: capture; `tasks.org`; today; tomorrow; this week |
+| `SPC t m` | Open Mugge |
+
+## Safe use
+
+- **Jail scope**: Jailed projects run inside `bubblewrap` with only the project root (must be strictly below `$HOME` and not inside a dot-directory), a per-session `/tmp`, and read-only `/nix/store` mounted. Host `$HOME`, `~/.ssh`, `~/.local/state/gakode/credentials.json`, and the daemon socket are not visible inside the jail, and `.git/config` and `.git/hooks` are read-only. Jailed workers still share network access (`--share-net`) and can reach configured host MCP servers (`nix`, `gh`, `git`, `bus`, `docker`), so treat untrusted code with care.
+- **Unjailed projects**: Opening a project unjailed (`SPC e E` or `U` on a failed project) requires explicit confirmation and gives agents your full filesystem, credentials, and daemon socket access. Use unjailed mode only for trusted projects.
+- **Approvals and automatic edits**: Tools default to `ask` unless allowed by policy (`DEFAULT_ALLOW` read-only tools are confined to the project root). Automatic edits (`SPC e t`) are off for every new chat, apply only to file writes inside the project root, and prompt for confirmation in unjailed projects.
+- **Secrets**: Never put API keys in Nix expressions or `config.json` directly (Nix-managed configs are world-readable in `/nix/store`). Use `gakode login` (writes to `~/.local/state/gakode/credentials.json` under `0700` state dirs) or `apiKeyFile` pointing to a secret path outside `/nix/store`.
+- **Git and PR confirmations**: Committing directly on `main`/`master`/`trunk`, discarding changes, force-pushing with `--force-with-lease`, removing worktrees, and submitting PR approvals or change requests all require explicit confirmation before executing.

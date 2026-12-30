@@ -35,6 +35,8 @@ gakode-views-git = { workspace = true }
 gakode-views-log = { workspace = true }
 gakode-views-pr = { workspace = true }
 gakode-views-review = { workspace = true }
+gakode-notes = { workspace = true }
+gakode-views-notes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

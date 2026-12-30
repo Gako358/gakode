@@ -738,6 +738,7 @@ dependencies = [
  "gakode-exec",
  "gakode-gateway",
  "gakode-git",
+ "gakode-notes",
  "gakode-openai",
  "gakode-policy",
  "gakode-projects",
@@ -748,6 +749,7 @@ dependencies = [
  "gakode-views",
  "gakode-views-git",
  "gakode-views-log",
+ "gakode-views-notes",
  "gakode-views-pr",
  "gakode-views-review",
  "gakode-vim",
@@ -936,6 +938,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gakode-notes"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "thiserror",
+]
+
+[[package]]
 name = "gakode-openai"
 version = "0.1.0"
 dependencies = [
@@ -1099,6 +1109,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "gakode-views-notes"
+version = "0.1.0"
+dependencies = [
+ "gakode-contracts",
+ "gakode-core",
+ "gakode-notes",
+ "gakode-tui",
+ "rustix 1.1.7",
 ]
 
 [[package]]

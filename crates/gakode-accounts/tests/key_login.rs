@@ -22,6 +22,28 @@ async fn login_key_checks_then_stores() {
     .await
     .expect("valid key stores");
 
+    let captured = server.captured_requests().await;
+    assert_eq!(captured.len(), 1);
+    let request = &captured[0];
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.path, "/v1/models");
+    assert!(
+        request
+            .headers
+            .contains(&("x-api-key".into(), "sk-ant-good".into()))
+    );
+    assert!(
+        request
+            .headers
+            .contains(&("anthropic-version".into(), "2023-06-01".into()))
+    );
+    assert!(
+        !request
+            .headers
+            .iter()
+            .any(|(k, _)| matches!(k.as_str(), "authorization" | "api-key"))
+    );
+
     let body = std::fs::read_to_string(paths.credentials()).expect("credentials.json written");
     assert!(body.contains("sk-ant-good"));
     assert!(body.contains("anthropic"));
@@ -144,6 +166,11 @@ async fn two_concurrent_logins_do_not_lose_an_entry() {
             body.contains("provider-b") && body.contains("key-b"),
             "iteration {i}: provider-b's entry was lost: {body}"
         );
+    }
+    // The storage name must not change the Anthropic check protocol.
+    for request in server.captured_requests().await {
+        assert_eq!(request.path, "/v1/models");
+        assert!(request.headers.iter().any(|(k, _)| k == "x-api-key"));
     }
 }
 

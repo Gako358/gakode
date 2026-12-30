@@ -1,0 +1,17 @@
+[package]
+name = "gakode-views-notes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gakode-core = { workspace = true }
+gakode-contracts = { workspace = true }
+gakode-tui = { workspace = true }
+gakode-notes = { workspace = true }
+rustix = { workspace = true, features = ["net"] }

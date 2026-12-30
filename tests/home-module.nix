@@ -135,9 +135,22 @@ let
   );
   missingOwnersEval = mkEval (lib.recursiveUpdate baseManaged { ghMcp.owners = [ ]; });
   defaultsEval = mkEval (lib.recursiveUpdate baseManaged { ghMcp.enable = false; });
+  notesDisabledEval = mkEval (
+    lib.recursiveUpdate baseManaged {
+      notes = {
+        enable = false;
+        directory = "/tmp/custom-notes";
+      };
+      mugge.enable = false;
+    }
+  );
+  relativeNotesDirEval = mkEval (lib.recursiveUpdate baseManaged { notes.directory = "notes"; });
 
   onConfig = parseJsonText onEval.config.xdg.configFile."gakode/config.json".text;
   offConfig = parseJsonText offEval.config.xdg.configFile."gakode/config.json".text;
+  notesDisabledConfig =
+    parseJsonText
+      notesDisabledEval.config.xdg.configFile."gakode/config.json".text;
 
   artifactsCheck =
     pkgs.runCommand "gakode-hm-module-test"
@@ -247,6 +260,20 @@ assert onConfig.hooks ? version-git-approval;
 assert !(lib.hasAttrByPath [ "eca" ] onEval.config.xdg.configFile);
 assert lib.elem ".cache/gakode-jail" onEval.config.home.persistence."/persist/".directories;
 assert lib.elem ".cache/nix-mcp" onEval.config.home.persistence."/persist/".directories;
+
+# notes/mugge defaults and overrides.
+assert onConfig.notes.enable == true;
+assert onConfig.notes.directory == "/home/test/Documents/notes";
+assert onConfig.mugge.enable == true;
+assert notesDisabledConfig.notes.enable == false;
+assert notesDisabledConfig.notes.directory == "/tmp/custom-notes";
+assert notesDisabledConfig.mugge.enable == false;
+
+# relative notes directories are rejected while notes are enabled.
+assert !(lib.all (a: a.assertion) relativeNotesDirEval.config.assertions);
+assert lib.any (
+  a: !a.assertion && lib.hasInfix "notes.directory" a.message
+) relativeNotesDirEval.config.assertions;
 
 # jail on/off only changes the jail block and its hooks; agentsDirs/skillsDirs/commandsDirs stay.
 assert onConfig.agentsDirs == offConfig.agentsDirs;

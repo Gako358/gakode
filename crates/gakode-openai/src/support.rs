@@ -62,7 +62,9 @@ pub(crate) async fn post_with_retry(
     loop {
         let prepared = auth.prepare(initiator, has_images).await?;
         let headers = prepared.headers;
-        let url = format!("{}{}", prepared.base_url, path);
+        let base = &prepared.base_url;
+        let (prefix, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+        let url = format!("{}{path}{suffix}", prefix.trim_end_matches('/'));
         match http.post_sse(&url, &headers, body, cancel.clone()).await {
             Ok(stream) => return Ok(stream),
             Err(err) if matches!(err.kind, ModelErrorKind::Auth) && !retried => {

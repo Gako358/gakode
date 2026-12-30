@@ -6,6 +6,7 @@ pub fn registry() -> gakode_tui::Registry {
     gakode_views_log::register(&mut registry);
     gakode_views_pr::register(&mut registry);
     gakode_views_review::register(&mut registry);
+    gakode_views_notes::register(&mut registry);
     registry
 }
 

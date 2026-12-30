@@ -9,7 +9,7 @@ use gakode_contracts::{
     Check, CheckStatus, Initiator, ModelClient, ModelError, ModelErrorKind, ModelInfo,
     ModelRegistry, Prepared, RequestAuth, SettingsHandle, WireApi,
 };
-use gakode_core::config::{ModelRef, ProviderConfig};
+use gakode_core::config::{ModelRef, OpenAiApi, ProviderConfig};
 use gakode_core::{Paths, Secret};
 use gakode_openai::{ChatCompletions, Responses};
 use gakode_wire::AnthropicMessages;
@@ -21,6 +21,7 @@ use crate::error::AccountError;
 use crate::store::CredentialsFile;
 
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
+const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// The Copilot model catalog is cached, but not forever: a limit keeps it
 /// from drifting from the account's real entitlements (newly enabled
 /// models, policy changes) without refetching on every call.
@@ -136,7 +137,7 @@ impl RequestAuth for CopilotAuth {
 
 struct ApiKeyAuth {
     base_url: String,
-    key: Secret,
+    headers: Vec<(String, Secret)>,
 }
 
 #[async_trait]
@@ -148,7 +149,7 @@ impl RequestAuth for ApiKeyAuth {
     ) -> Result<Prepared, ModelError> {
         Ok(Prepared {
             base_url: self.base_url.clone(),
-            headers: vec![("x-api-key".to_string(), self.key.clone())],
+            headers: self.headers.clone(),
         })
     }
 
@@ -222,8 +223,18 @@ impl Accounts {
                 ProviderConfig::Anthropic {
                     base_url,
                     api_key_file,
+                }
+                | ProviderConfig::OpenAi {
+                    base_url,
+                    api_key_file,
+                    ..
+                }
+                | ProviderConfig::Azure {
+                    base_url,
+                    api_key_file,
+                    ..
                 } => {
-                    checks.push(self.check_api_key(name, base_url, api_key_file.as_deref()));
+                    checks.push(self.check_api_key(name, cfg, base_url, api_key_file.as_deref()));
                 }
                 ProviderConfig::ClaudeCode { .. } => {}
             }
@@ -257,59 +268,126 @@ impl Accounts {
         }
     }
 
-    fn check_api_key(&self, name: &str, base_url: &str, api_key_file: Option<&Path>) -> Check {
+    fn key_login_supported(name: &str, cfg: &ProviderConfig) -> bool {
+        name == "anthropic" && matches!(cfg, ProviderConfig::Anthropic { .. })
+    }
+
+    fn missing_key_detail(name: &str, login_supported: bool) -> String {
+        if login_supported {
+            "not logged in; run `gakode login anthropic` or set `providers.anthropic.apiKeyFile`"
+                .to_string()
+        } else {
+            format!(
+                "no stored key; configure `providers.{name}.apiKeyFile` (custom OpenAI/Azure-compatible providers do not support `gakode login`)"
+            )
+        }
+    }
+
+    fn invalid_key_detail(name: &str, login_supported: bool) -> String {
+        if login_supported {
+            "stored key is blank; run `gakode login anthropic` again or set `providers.anthropic.apiKeyFile`"
+                .to_string()
+        } else {
+            format!(
+                "stored key is blank; set a non-empty `providers.{name}.apiKeyFile` (custom OpenAI/Azure-compatible providers do not support `gakode login`)"
+            )
+        }
+    }
+
+    fn check_api_key(
+        &self,
+        name: &str,
+        cfg: &ProviderConfig,
+        base_url: &str,
+        api_key_file: Option<&Path>,
+    ) -> Check {
         if let Some(path) = api_key_file {
-            return if path.exists() {
-                Check {
+            return match std::fs::read_to_string(path) {
+                Ok(raw) if raw.trim().is_empty() => Check {
+                    name: name.to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("blank key file {}", path.display()),
+                },
+                Ok(_) => Check {
                     name: name.to_string(),
                     status: CheckStatus::Ok,
                     detail: "key file present".to_string(),
-                }
-            } else {
-                Check {
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Check {
                     name: name.to_string(),
                     status: CheckStatus::Fail,
                     detail: format!("missing key file {}", path.display()),
-                }
+                },
+                Err(_) => Check {
+                    name: name.to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("unreadable key file {}", path.display()),
+                },
             };
         }
-        let has_key = self
+        let login_supported = Self::key_login_supported(name, cfg);
+        let key = self
             .api_keys
             .try_lock()
-            .map(|m| m.contains_key(name))
-            .unwrap_or(false);
-        if has_key {
-            Check {
+            .ok()
+            .and_then(|m| m.get(name).cloned());
+        match key {
+            Some(key) if key.expose().trim().is_empty() => Check {
+                name: name.to_string(),
+                status: CheckStatus::Fail,
+                detail: Self::invalid_key_detail(name, login_supported),
+            },
+            Some(_) => Check {
                 name: name.to_string(),
                 status: CheckStatus::Ok,
                 detail: format!("key stored for {base_url}"),
-            }
-        } else {
-            Check {
+            },
+            None => Check {
                 name: name.to_string(),
                 status: CheckStatus::Warn,
-                detail: "not logged in; run `gakode login <provider> <key>`".to_string(),
-            }
+                detail: Self::missing_key_detail(name, login_supported),
+            },
         }
     }
 
     /// `apiKeyFile` wins over a stored key (IF-04) and is read fresh every
     /// call, so a key rotated by hand or by another process is always
     /// picked up, refresh() or not.
-    fn resolve_anthropic_key(
+    fn resolve_provider_key(
         &self,
         provider: &str,
         api_key_file: Option<&Path>,
+        login_supported: bool,
     ) -> Result<Secret, AccountError> {
         if let Some(path) = api_key_file {
             let raw = std::fs::read_to_string(path)?;
-            return Ok(Secret::new(raw.trim().to_string()));
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AccountError::InvalidKey(format!(
+                    "{provider}; key file {} is blank; set a non-empty `apiKeyFile`",
+                    path.display()
+                )));
+            }
+            return Ok(Secret::new(trimmed.to_string()));
         }
-        self.api_keys
+        let key = self
+            .api_keys
             .try_lock()
             .ok()
             .and_then(|m| m.get(provider).cloned())
-            .ok_or_else(|| AccountError::NoCredentials(provider.to_string()))
+            .ok_or_else(|| {
+                AccountError::NoCredentials(format!(
+                    "{provider}; {}",
+                    Self::missing_key_detail(provider, login_supported)
+                ))
+            })?;
+        if key.expose().trim().is_empty() {
+            return Err(AccountError::InvalidKey(format!(
+                "{provider}; {}",
+                Self::invalid_key_detail(provider, login_supported)
+            )));
+        }
+        Ok(key)
     }
 
     /// The account's Copilot model catalog, single-flighted (the whole
@@ -354,6 +432,19 @@ impl Accounts {
             status: None,
             message: format!("model '{model}' does not support a known wire api"),
         })
+    }
+
+    fn openai_client(
+        &self,
+        http: Http,
+        provider: String,
+        api: OpenAiApi,
+        auth: Arc<dyn RequestAuth>,
+    ) -> Arc<dyn ModelClient> {
+        match api {
+            OpenAiApi::Responses => Arc::new(Responses::new(http, provider, auth)),
+            OpenAiApi::Chat => Arc::new(ChatCompletions::new(http, provider, auth)),
+        }
     }
 }
 
@@ -444,17 +535,78 @@ impl ModelRegistry for Accounts {
                 base_url,
                 api_key_file,
             } => {
-                let key = self.resolve_anthropic_key(&model.provider, api_key_file.as_deref())?;
+                let key = self.resolve_provider_key(
+                    &model.provider,
+                    api_key_file.as_deref(),
+                    model.provider == "anthropic",
+                )?;
                 let http = Http::new()?;
                 let auth: Arc<dyn RequestAuth> = Arc::new(ApiKeyAuth {
                     base_url: base_url.clone(),
-                    key,
+                    headers: vec![
+                        ("x-api-key".to_string(), key),
+                        (
+                            "anthropic-version".to_string(),
+                            Secret::new(ANTHROPIC_VERSION.to_string()),
+                        ),
+                    ],
                 });
                 Ok(Arc::new(AnthropicMessages::new(
                     http,
                     model.provider.clone(),
                     auth,
                 )))
+            }
+            ProviderConfig::OpenAi {
+                base_url,
+                api,
+                api_key_file,
+            } => {
+                let key =
+                    self.resolve_provider_key(&model.provider, api_key_file.as_deref(), false)?;
+                let http = Http::new()?;
+                let auth: Arc<dyn RequestAuth> = Arc::new(ApiKeyAuth {
+                    base_url: base_url.clone(),
+                    headers: vec![(
+                        "authorization".to_string(),
+                        Secret::new(format!("Bearer {}", key.expose())),
+                    )],
+                });
+                Ok(self.openai_client(http, model.provider.clone(), *api, auth))
+            }
+            ProviderConfig::Azure {
+                base_url,
+                api,
+                api_version,
+                api_key_file,
+            } => {
+                let base_url = match api_version.as_deref() {
+                    None => base_url.clone(),
+                    Some(version @ ("v1" | "preview")) => {
+                        let mut url = reqwest::Url::parse(base_url).map_err(|_| ModelError {
+                            kind: ModelErrorKind::InvalidRequest,
+                            status: None,
+                            message: "invalid Azure baseUrl".into(),
+                        })?;
+                        url.query_pairs_mut().append_pair("api-version", version);
+                        url.into()
+                    }
+                    Some(_) => {
+                        return Err(ModelError {
+                            kind: ModelErrorKind::InvalidRequest,
+                            status: None,
+                            message: "Azure apiVersion must be v1, preview or null".into(),
+                        });
+                    }
+                };
+                let key =
+                    self.resolve_provider_key(&model.provider, api_key_file.as_deref(), false)?;
+                let http = Http::new()?;
+                let auth: Arc<dyn RequestAuth> = Arc::new(ApiKeyAuth {
+                    base_url,
+                    headers: vec![("api-key".to_string(), key)],
+                });
+                Ok(self.openai_client(http, model.provider.clone(), *api, auth))
             }
             ProviderConfig::ClaudeCode { .. } => Err(ModelError {
                 kind: ModelErrorKind::Unsupported,
@@ -600,7 +752,7 @@ mod tests {
         let accounts = Accounts::new(settings, &paths).expect("accounts constructs");
 
         let resolved = accounts
-            .resolve_anthropic_key("anthropic", Some(&key_file))
+            .resolve_provider_key("anthropic", Some(&key_file), true)
             .expect("resolves");
         assert_eq!(
             resolved.expose(),
@@ -612,7 +764,7 @@ mod tests {
         use gakode_contracts::ModelRegistry as _;
         accounts.refresh();
         let resolved_again = accounts
-            .resolve_anthropic_key("anthropic", Some(&key_file))
+            .resolve_provider_key("anthropic", Some(&key_file), true)
             .expect("resolves again");
         assert_eq!(
             resolved_again.expose(),

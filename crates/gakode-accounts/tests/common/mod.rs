@@ -22,6 +22,14 @@ pub struct FakeResponse {
     pub headers: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct CapturedRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
 impl FakeResponse {
     pub fn json(status: u16, body: serde_json::Value) -> Self {
         Self {
@@ -44,6 +52,7 @@ pub struct FakeServer {
     pub addr: SocketAddr,
     queue: Arc<Mutex<VecDeque<FakeResponse>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    captured_requests: Arc<Mutex<Vec<CapturedRequest>>>,
 }
 
 impl FakeServer {
@@ -54,8 +63,10 @@ impl FakeServer {
         let addr = listener.local_addr().expect("local addr");
         let queue: Arc<Mutex<VecDeque<FakeResponse>>> = Arc::new(Mutex::new(VecDeque::new()));
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let queue_task = queue.clone();
         let requests_task = requests.clone();
+        let captured_requests_task = captured_requests.clone();
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = match listener.accept().await {
@@ -64,9 +75,14 @@ impl FakeServer {
                 };
                 let queue = queue_task.clone();
                 let requests = requests_task.clone();
+                let captured_requests = captured_requests_task.clone();
                 tokio::spawn(async move {
-                    if let Some((method, path)) = read_request(&mut socket).await {
-                        requests.lock().await.push(format!("{method} {path}"));
+                    if let Some(request) = read_request(&mut socket).await {
+                        requests
+                            .lock()
+                            .await
+                            .push(format!("{} {}", request.method, request.path));
+                        captured_requests.lock().await.push(request);
                         let resp = queue.lock().await.pop_front().unwrap_or(FakeResponse {
                             status: 500,
                             body: "{\"error\":\"no response queued\"}".to_string(),
@@ -81,6 +97,7 @@ impl FakeServer {
             addr,
             queue,
             requests,
+            captured_requests,
         }
     }
 
@@ -99,9 +116,13 @@ impl FakeServer {
     pub async fn requests(&self) -> Vec<String> {
         self.requests.lock().await.clone()
     }
+
+    pub async fn captured_requests(&self) -> Vec<CapturedRequest> {
+        self.captured_requests.lock().await.clone()
+    }
 }
 
-async fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
+async fn read_request(socket: &mut TcpStream) -> Option<CapturedRequest> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -125,10 +146,15 @@ async fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
     let path = parts.next()?.to_string();
 
     let mut content_length = 0usize;
+    let mut headers = Vec::new();
     for line in lines {
-        let lower = line.to_ascii_lowercase();
-        if let Some(value) = lower.strip_prefix("content-length:") {
-            content_length = value.trim().parse().unwrap_or(0);
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.push((name, value));
         }
     }
     let body_start = header_end + 4;
@@ -141,7 +167,13 @@ async fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
         buf.extend_from_slice(&chunk[..n]);
         have = buf.len().saturating_sub(body_start);
     }
-    Some((method, path))
+    let body = String::from_utf8_lossy(&buf[body_start..]).to_string();
+    Some(CapturedRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
