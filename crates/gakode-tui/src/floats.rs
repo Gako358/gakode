@@ -78,14 +78,15 @@ impl View for PickerView {
                 Handled::Yes
             }
             KeyCode::Enter => {
-                if let Some(&real_idx) = matching.get(self.selected)
-                    && let Some(item) = self.items.get_mut(real_idx)
-                {
-                    for action in std::mem::take(&mut item.actions) {
-                        cx.act(action);
-                    }
-                }
+                let mut actions = matching
+                    .get(self.selected)
+                    .and_then(|&real_idx| self.items.get_mut(real_idx))
+                    .map(|item| std::mem::take(&mut item.actions))
+                    .unwrap_or_default();
                 cx.act(Action::CloseWindow);
+                for action in actions.drain(..) {
+                    cx.act(action);
+                }
                 Handled::Yes
             }
             KeyCode::Esc => {
@@ -192,12 +193,15 @@ impl View for PromptView {
                 Handled::Yes
             }
             KeyCode::Enter => {
-                if let Some(run) = self.run.take() {
-                    for action in run(std::mem::take(&mut self.text)) {
-                        cx.act(action);
-                    }
-                }
+                let mut actions = self
+                    .run
+                    .take()
+                    .map(|run| run(std::mem::take(&mut self.text)))
+                    .unwrap_or_default();
                 cx.act(Action::CloseWindow);
+                for action in actions.drain(..) {
+                    cx.act(action);
+                }
                 Handled::Yes
             }
             KeyCode::Esc => {
@@ -260,10 +264,11 @@ impl View for ConfirmView {
         };
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                for action in std::mem::take(&mut self.yes) {
+                let mut yes = std::mem::take(&mut self.yes);
+                cx.act(Action::CloseWindow);
+                for action in yes.drain(..) {
                     cx.act(action);
                 }
-                cx.act(Action::CloseWindow);
                 Handled::Yes
             }
             KeyCode::Char('n') | KeyCode::Esc => {

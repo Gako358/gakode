@@ -37,6 +37,11 @@ gakode-daemon = { path = "crates/gakode-daemon" }
 gakode-tui = { path = "crates/gakode-tui" }
 gakode-views = { path = "crates/gakode-views" }
 gakode-chatview = { path = "crates/gakode-chatview" }
+gakode-git = { path = "crates/gakode-git" }
+gakode-views-git = { path = "crates/gakode-views-git" }
+gakode-views-log = { path = "crates/gakode-views-log" }
+gakode-views-pr = { path = "crates/gakode-views-pr" }
+gakode-views-review = { path = "crates/gakode-views-review" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -737,6 +737,7 @@ dependencies = [
  "gakode-engine",
  "gakode-exec",
  "gakode-gateway",
+ "gakode-git",
  "gakode-openai",
  "gakode-policy",
  "gakode-projects",
@@ -745,6 +746,10 @@ dependencies = [
  "gakode-tools",
  "gakode-tui",
  "gakode-views",
+ "gakode-views-git",
+ "gakode-views-log",
+ "gakode-views-pr",
+ "gakode-views-review",
  "gakode-vim",
  "gakode-wire",
  "serde",
@@ -924,6 +929,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gakode-git"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "gakode-openai"
 version = "0.1.0"
 dependencies = [
@@ -1057,6 +1069,63 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "gakode-views-git"
+version = "0.1.0"
+dependencies = [
+ "gakode-contracts",
+ "gakode-core",
+ "gakode-git",
+ "gakode-tui",
+ "gakode-vim",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "gakode-views-log"
+version = "0.1.0"
+dependencies = [
+ "gakode-contracts",
+ "gakode-core",
+ "gakode-git",
+ "gakode-tui",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "gakode-views-pr"
+version = "0.1.0"
+dependencies = [
+ "gakode-contracts",
+ "gakode-core",
+ "gakode-git",
+ "gakode-tui",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "gakode-views-review"
+version = "0.1.0"
+dependencies = [
+ "gakode-contracts",
+ "gakode-core",
+ "gakode-git",
+ "gakode-tui",
+ "ratatui",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

@@ -66,7 +66,7 @@ enum ActionSource {
 #[derive(Clone)]
 enum ReqTarget {
     Pane(PaneId),
-    Float,
+    Float(u64),
     Focus(FocusSnapshot),
     Then(crate::view::Then),
 }
@@ -103,6 +103,8 @@ pub struct App {
     registry: Registry,
     windows: Windows,
     floats: Vec<Box<dyn View>>,
+    float_ids: Vec<u64>,
+    next_float_id: u64,
     overview: Overview,
     catalog: Catalog,
     theme: Theme,
@@ -142,6 +144,8 @@ impl App {
             registry,
             windows: Windows::new(view),
             floats: Vec::new(),
+            float_ids: Vec::new(),
+            next_float_id: 1,
             overview: Overview::default(),
             catalog: Catalog::default(),
             theme: Theme::default(),
@@ -232,6 +236,9 @@ impl App {
                 );
             }
             ActionSource::Float(idx) => {
+                let Some(target) = self.float_target(idx) else {
+                    return;
+                };
                 let (_, actions, requests) = {
                     let Some(view) = self.floats.get_mut(idx) else {
                         return;
@@ -244,12 +251,7 @@ impl App {
                         |cx| view.message(value, cx),
                     )
                 };
-                self.drain(
-                    ActionSource::Float(idx),
-                    actions,
-                    requests,
-                    ReqTarget::Float,
-                );
+                self.drain(ActionSource::Float(idx), actions, requests, target);
             }
         }
     }
@@ -383,7 +385,24 @@ impl App {
         );
     }
 
+    fn new_float_id(&mut self) -> u64 {
+        let id = self.next_float_id;
+        self.next_float_id += 1;
+        id
+    }
+
+    fn float_target(&self, idx: usize) -> Option<ReqTarget> {
+        self.float_ids.get(idx).copied().map(ReqTarget::Float)
+    }
+
+    fn find_float_idx(&self, id: u64) -> Option<usize> {
+        self.float_ids.iter().position(|&candidate| candidate == id)
+    }
+
     fn open_float(&mut self, idx: usize) {
+        let Some(target) = self.float_target(idx) else {
+            return;
+        };
         let (actions, requests) = {
             let Some(view) = self.floats.get_mut(idx) else {
                 return;
@@ -397,16 +416,13 @@ impl App {
             );
             (a, r)
         };
-        self.drain(
-            ActionSource::Float(idx),
-            actions,
-            requests,
-            ReqTarget::Float,
-        );
+        self.drain(ActionSource::Float(idx), actions, requests, target);
     }
 
     fn push_float(&mut self, view: Box<dyn View>) {
         self.floats.push(view);
+        let id = self.new_float_id();
+        self.float_ids.push(id);
         self.open_float(self.floats.len() - 1);
         self.sync_sizes();
     }
@@ -415,6 +431,7 @@ impl App {
         let Some(mut view) = self.floats.pop() else {
             return;
         };
+        let _ = self.float_ids.pop();
         let (_, actions, requests) = Self::run_in_cx(
             &self.overview,
             &self.catalog,
@@ -442,8 +459,23 @@ impl App {
             self.outbox.push((tag, req));
             self.pending_requests.insert(tag, target.clone());
         }
+        let mut source = source;
         for action in actions {
+            source = self.retarget_source(source);
             self.apply_action(source, action);
+        }
+    }
+
+    fn retarget_source(&self, source: ActionSource) -> ActionSource {
+        match source {
+            ActionSource::Pane(_) => source,
+            ActionSource::Float(idx) if self.floats.get(idx).is_some() => source,
+            ActionSource::Float(_) => self
+                .floats
+                .len()
+                .checked_sub(1)
+                .map(ActionSource::Float)
+                .unwrap_or_else(|| ActionSource::Pane(self.windows.focused_id())),
         }
     }
 
@@ -643,6 +675,9 @@ impl App {
     /// the float, so a custom `Place::Float` view does not have to implement that itself.
     fn dispatch_float(&mut self, ev: &InputEvent) {
         let idx = self.floats.len() - 1;
+        let Some(target) = self.float_target(idx) else {
+            return;
+        };
         let (handled, actions, requests) = {
             let view = self.floats.last_mut().expect("non-empty floats");
             Self::run_in_cx(
@@ -653,12 +688,7 @@ impl App {
                 |cx| view.input(ev, cx),
             )
         };
-        self.drain(
-            ActionSource::Float(idx),
-            actions,
-            requests,
-            ReqTarget::Float,
-        );
+        self.drain(ActionSource::Float(idx), actions, requests, target);
         if handled == Handled::No
             && let InputEvent::Key { key } = ev
             && key.code == gakode_core::KeyCode::Esc
@@ -844,6 +874,10 @@ impl App {
                     if let Some(slot) = self.floats.get_mut(idx) {
                         let old = std::mem::replace(slot, view);
                         self.close_views(vec![old]);
+                        let new_id = self.new_float_id();
+                        if let Some(id) = self.float_ids.get_mut(idx) {
+                            *id = new_id;
+                        }
                         self.float_sizes.truncate(idx);
                         self.open_float(idx);
                     }
@@ -875,6 +909,9 @@ impl App {
     fn message_action(&mut self, value: Value) {
         if !self.floats.is_empty() {
             let idx = self.floats.len() - 1;
+            let Some(target) = self.float_target(idx) else {
+                return;
+            };
             let (_, actions, requests) = {
                 let view = self.floats.last_mut().expect("non-empty floats");
                 Self::run_in_cx(
@@ -885,12 +922,7 @@ impl App {
                     |cx| view.message(value, cx),
                 )
             };
-            self.drain(
-                ActionSource::Float(idx),
-                actions,
-                requests,
-                ReqTarget::Float,
-            );
+            self.drain(ActionSource::Float(idx), actions, requests, target);
             return;
         }
         let pid = self.windows.focused_id();
@@ -940,6 +972,9 @@ impl App {
             );
         }
         for idx in 0..self.floats.len() {
+            let Some(target) = self.float_target(idx) else {
+                continue;
+            };
             let (_, actions, requests) = {
                 let view = &mut self.floats[idx];
                 Self::run_in_cx(
@@ -950,12 +985,7 @@ impl App {
                     |cx| view.push(&p, cx),
                 )
             };
-            self.drain(
-                ActionSource::Float(idx),
-                actions,
-                requests,
-                ReqTarget::Float,
-            );
+            self.drain(ActionSource::Float(idx), actions, requests, target);
         }
         self.queue_focus_request_if_changed();
     }
@@ -986,13 +1016,14 @@ impl App {
                     ReqTarget::Pane(pid),
                 );
             }
-            ReqTarget::Float => {
-                if self.floats.is_empty() {
+            ReqTarget::Float(id) => {
+                let Some(idx) = self.find_float_idx(id) else {
                     return;
-                }
-                let idx = self.floats.len() - 1;
+                };
                 let (_, actions, requests) = {
-                    let view = self.floats.last_mut().expect("non-empty floats");
+                    let Some(view) = self.floats.get_mut(idx) else {
+                        return;
+                    };
                     Self::run_in_cx(
                         &self.overview,
                         &self.catalog,
@@ -1005,7 +1036,7 @@ impl App {
                     ActionSource::Float(idx),
                     actions,
                     requests,
-                    ReqTarget::Float,
+                    ReqTarget::Float(id),
                 );
             }
             ReqTarget::Focus(sent_snapshot) => {

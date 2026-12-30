@@ -427,11 +427,6 @@ fn flip_direction(dir: Direction) -> Direction {
 
 pub(crate) fn pane_project(spec: &ViewSpec, overview: &Overview) -> Option<ProjectId> {
     match spec.kind.as_str() {
-        "project" => spec
-            .arg
-            .get("project")
-            .and_then(|v| v.as_str())
-            .map(ProjectId::from),
         "chat" => {
             let chat = spec.arg.get("chat").and_then(|v| v.as_str())?;
             overview
@@ -448,6 +443,10 @@ pub(crate) fn pane_project(spec: &ViewSpec, overview: &Overview) -> Option<Proje
                 .find(|t| t.id.as_str() == term)
                 .and_then(|t| t.project.clone())
         }
-        _ => None,
+        _ => spec
+            .arg
+            .get("project")
+            .and_then(|v| v.as_str())
+            .map(ProjectId::from),
     }
 }

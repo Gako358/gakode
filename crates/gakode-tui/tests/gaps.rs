@@ -3,11 +3,12 @@ use std::str::FromStr;
 use gakode_contracts::{ClientRequest, ClientResponse, ClientResult, NoticeLevel, Push};
 use gakode_core::{ChatId, InputEvent, Key, KeyCode, Mods};
 use gakode_tui::{
-    Action, App, Capture, Cx, Handled, PickItem, Place, Registry, RenderCx, Then, View, ViewSpec,
+    Action, App, Binding, Capture, Cx, Handled, PickItem, Place, Registry, RenderCx, Then, View,
+    ViewSpec,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn leader() -> Key {
     Key::from_str("C-SPC").unwrap()
@@ -399,6 +400,278 @@ fn a_response_reaches_the_pane_that_asked_even_after_focus_moves() {
     );
 }
 
+struct FloatRequestOpenerFixture;
+
+impl View for FloatRequestOpenerFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "float-request-opener".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "float-request-opener".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('f')
+        {
+            cx.act(Action::Open {
+                spec: ViewSpec {
+                    kind: "request-float".to_string(),
+                    arg: Value::Null,
+                },
+                place: Place::Float,
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+struct RequestFloatFixture {
+    pending_tag: Option<u64>,
+    responses: u32,
+}
+
+impl View for RequestFloatFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "request-float".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "request-float".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev {
+            match key.code {
+                KeyCode::Char('r') => {
+                    self.pending_tag = Some(cx.request(ClientRequest::Status));
+                    return Handled::Yes;
+                }
+                KeyCode::Char('p') => {
+                    cx.act(Action::Prompt {
+                        label: "Overlay".to_string(),
+                        initial: String::new(),
+                        run: Box::new(|_| vec![]),
+                    });
+                    return Handled::Yes;
+                }
+                KeyCode::Char('x') => {
+                    cx.act(Action::Open {
+                        spec: ViewSpec {
+                            kind: "replacement-float".to_string(),
+                            arg: Value::Null,
+                        },
+                        place: Place::Current,
+                    });
+                    return Handled::Yes;
+                }
+                _ => {}
+            }
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, tag: u64, _result: &ClientResult, _cx: &mut Cx) {
+        if Some(tag) == self.pending_tag {
+            self.responses += 1;
+        }
+    }
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = format!("request-float:responses={}", self.responses);
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+}
+
+struct ReplacementFloatFixture {
+    responses: u32,
+}
+
+impl View for ReplacementFloatFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "replacement-float".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "replacement-float".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {
+        self.responses += 1;
+    }
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = format!("replacement-float:responses={}", self.responses);
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+}
+
+fn start_float_requester(cols: u16, rows: u16) -> App {
+    let mut r = Registry::new();
+    r.view("float-request-opener", |_| {
+        Box::new(FloatRequestOpenerFixture)
+    });
+    r.view("request-float", |_| {
+        Box::new(RequestFloatFixture {
+            pending_tag: None,
+            responses: 0,
+        })
+    });
+    r.view("replacement-float", |_| {
+        Box::new(ReplacementFloatFixture { responses: 0 })
+    });
+    App::new(
+        r,
+        ViewSpec {
+            kind: "float-request-opener".to_string(),
+            arg: Value::Null,
+        },
+        cols,
+        rows,
+        leader(),
+    )
+    .expect("view registered")
+}
+
+#[test]
+fn a_response_reaches_the_float_that_asked_even_with_a_prompt_overlay() {
+    let mut app = start_float_requester(60, 12);
+    press(&mut app, "f");
+    press(&mut app, "r");
+    let outbox = app.take_outbox();
+    let tag = outbox
+        .iter()
+        .find_map(|(tag, req)| {
+            if matches!(req, ClientRequest::Status) {
+                Some(*tag)
+            } else {
+                None
+            }
+        })
+        .expect("the status request should be queued");
+
+    press(&mut app, "p");
+    app.complete(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Done,
+        },
+    );
+    app.handle_input(key_event(KeyCode::Esc));
+
+    let screen = app.screen(60, 12).join("\n");
+    assert!(
+        screen.contains("request-float:responses=1"),
+        "the requesting float should receive its delayed response under overlay:\n{screen}"
+    );
+}
+
+#[test]
+fn a_response_does_not_reach_a_new_float_after_the_requesting_float_is_closed() {
+    let mut app = start_float_requester(60, 12);
+    press(&mut app, "f");
+    press(&mut app, "r");
+    let outbox = app.take_outbox();
+    let tag = outbox
+        .iter()
+        .find_map(|(tag, req)| {
+            if matches!(req, ClientRequest::Status) {
+                Some(*tag)
+            } else {
+                None
+            }
+        })
+        .expect("the status request should be queued");
+
+    app.handle_input(key_event(KeyCode::Esc));
+    press(&mut app, "f");
+    app.complete(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Done,
+        },
+    );
+
+    let screen = app.screen(60, 12).join("\n");
+    assert!(
+        screen.contains("request-float:responses=0"),
+        "closed float responses must not be rerouted to a replacement at the same depth:\n{screen}"
+    );
+}
+
+#[test]
+fn a_response_does_not_reach_a_replacement_float_after_place_current_replaces_it() {
+    let mut app = start_float_requester(60, 12);
+    press(&mut app, "f");
+    press(&mut app, "r");
+    let outbox = app.take_outbox();
+    let tag = outbox
+        .iter()
+        .find_map(|(tag, req)| {
+            if matches!(req, ClientRequest::Status) {
+                Some(*tag)
+            } else {
+                None
+            }
+        })
+        .expect("the status request should be queued");
+
+    press(&mut app, "x");
+    app.complete(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Done,
+        },
+    );
+
+    let screen = app.screen(60, 12).join("\n");
+    assert!(
+        screen.contains("replacement-float:responses=0"),
+        "replaced float responses must not be rerouted to the new float in the same slot:\n{screen}"
+    );
+}
+
 // -- item 5c: a closed view gets close() --
 
 struct ClosableFixture {
@@ -734,6 +1007,631 @@ fn a_pick_float_filters_while_typing() {
     assert!(
         !screen.contains("picked-alpha"),
         "alpha should have been filtered out:\n{screen}"
+    );
+}
+
+struct PickMessageFixture {
+    picked_messages: u32,
+}
+
+impl View for PickMessageFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "pick-message".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "pick-message".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('p')
+        {
+            cx.act(Action::Pick {
+                title: "Pick message".to_string(),
+                items: vec![PickItem {
+                    label: "send".to_string(),
+                    detail: String::new(),
+                    actions: vec![Action::Message {
+                        value: json!({"kind": "picked"}),
+                    }],
+                }],
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, value: Value, _cx: &mut Cx) {
+        if value.get("kind").and_then(Value::as_str) == Some("picked") {
+            self.picked_messages += 1;
+        }
+    }
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = format!("picked={}", self.picked_messages);
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+}
+
+#[test]
+fn picker_enter_closes_before_delivering_item_messages_to_the_pane() {
+    let mut r = Registry::new();
+    r.view("pick-message", |_| {
+        Box::new(PickMessageFixture { picked_messages: 0 })
+    });
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "pick-message".to_string(),
+            arg: Value::Null,
+        },
+        40,
+        10,
+        leader(),
+    )
+    .expect("view registered");
+
+    press(&mut app, "p");
+    assert!(app.has_float());
+    app.handle_input(key_event(KeyCode::Enter));
+
+    assert!(!app.has_float(), "picker should close on Enter");
+    let screen = app.screen(40, 10).join("\n");
+    assert!(
+        screen.contains("picked=1"),
+        "the picker callback message should reach the pane after close:\n{screen}"
+    );
+}
+
+struct ConfirmPaneFixture {
+    pane_messages: u32,
+}
+
+impl View for ConfirmPaneFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "confirm-pane".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "confirm-pane".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('c')
+        {
+            cx.act(Action::Confirm {
+                text: "confirm pane message".to_string(),
+                yes: vec![Action::Message {
+                    value: json!({"kind": "pane-confirmed"}),
+                }],
+            });
+            return Handled::Yes;
+        }
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('f')
+        {
+            cx.act(Action::Open {
+                spec: ViewSpec {
+                    kind: "confirm-float".to_string(),
+                    arg: Value::Null,
+                },
+                place: Place::Float,
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, value: Value, _cx: &mut Cx) {
+        if value.get("kind").and_then(Value::as_str) == Some("pane-confirmed") {
+            self.pane_messages += 1;
+        }
+    }
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = format!("pane-confirmed={}", self.pane_messages);
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+}
+
+struct ConfirmFloatFixture {
+    float_messages: u32,
+}
+
+impl View for ConfirmFloatFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "confirm-float".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "confirm-float".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('c')
+        {
+            cx.act(Action::Confirm {
+                text: "confirm float message".to_string(),
+                yes: vec![Action::Message {
+                    value: json!({"kind": "float-confirmed"}),
+                }],
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, value: Value, _cx: &mut Cx) {
+        if value.get("kind").and_then(Value::as_str) == Some("float-confirmed") {
+            self.float_messages += 1;
+        }
+    }
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = format!("float-confirmed={}", self.float_messages);
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+}
+
+#[test]
+fn confirm_yes_over_a_float_closes_confirm_and_routes_message_to_the_underlying_float() {
+    let mut r = Registry::new();
+    r.view("confirm-pane", |_| {
+        Box::new(ConfirmPaneFixture { pane_messages: 0 })
+    });
+    r.view("confirm-float", |_| {
+        Box::new(ConfirmFloatFixture { float_messages: 0 })
+    });
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "confirm-pane".to_string(),
+            arg: Value::Null,
+        },
+        40,
+        10,
+        leader(),
+    )
+    .expect("view registered");
+
+    press(&mut app, "f");
+    assert!(app.has_float(), "custom float should open");
+    press(&mut app, "c");
+    app.handle_input(key_event(KeyCode::Enter));
+
+    assert!(
+        app.has_float(),
+        "the underlying custom float should remain open"
+    );
+    let screen = app.screen(40, 10).join("\n");
+    assert!(
+        screen.contains("float-confirmed=1"),
+        "confirm callback should message the underlying float:\n{screen}"
+    );
+}
+
+#[test]
+fn confirm_cancel_closes_without_running_yes_actions() {
+    let mut r = Registry::new();
+    r.view("confirm-pane", |_| {
+        Box::new(ConfirmPaneFixture { pane_messages: 0 })
+    });
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "confirm-pane".to_string(),
+            arg: Value::Null,
+        },
+        40,
+        10,
+        leader(),
+    )
+    .expect("view registered");
+
+    press(&mut app, "c");
+    assert!(app.has_float(), "confirm should open");
+    app.handle_input(key_event(KeyCode::Esc));
+
+    assert!(!app.has_float(), "Esc should close confirm");
+    let screen = app.screen(40, 10).join("\n");
+    assert!(
+        screen.contains("pane-confirmed=0"),
+        "cancel must not run yes actions:\n{screen}"
+    );
+}
+
+struct PromptOpenFixture;
+
+impl View for PromptOpenFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "prompt-open".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "prompt-open".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('r')
+        {
+            cx.act(Action::Prompt {
+                label: "PR number or URL".to_string(),
+                initial: String::new(),
+                run: Box::new(|_| {
+                    vec![Action::Open {
+                        spec: ViewSpec {
+                            kind: "prompt-opened".to_string(),
+                            arg: Value::Null,
+                        },
+                        place: Place::Current,
+                    }]
+                }),
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+struct PromptOpenedFixture;
+
+impl View for PromptOpenedFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "prompt-opened".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "prompt-opened".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        buf.set_string(
+            area.x,
+            area.y,
+            "prompt-opened",
+            ratatui::style::Style::default(),
+        );
+        None
+    }
+}
+
+#[test]
+fn prompt_enter_closes_before_open_current_replaces_the_underlying_pane() {
+    let mut r = Registry::new();
+    r.view("prompt-open", |_| Box::new(PromptOpenFixture));
+    r.view("prompt-opened", |_| Box::new(PromptOpenedFixture));
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "prompt-open".to_string(),
+            arg: Value::Null,
+        },
+        40,
+        10,
+        leader(),
+    )
+    .expect("view registered");
+
+    press(&mut app, "r");
+    type_text(&mut app, "42");
+    app.handle_input(key_event(KeyCode::Enter));
+
+    assert!(!app.has_float(), "prompt should close after Enter");
+    let screen = app.screen(40, 10).join("\n");
+    assert!(
+        screen.contains("prompt-opened"),
+        "open current from prompt callback should replace the pane:\n{screen}"
+    );
+}
+
+struct LeaseChainFixture {
+    branch: Option<String>,
+}
+
+impl View for LeaseChainFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "lease-chain".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "lease-chain".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('l')
+        {
+            cx.act(Action::Prompt {
+                label: "Branch to push".to_string(),
+                initial: String::new(),
+                run: Box::new(|branch| {
+                    vec![Action::Pick {
+                        title: "Push mode".to_string(),
+                        items: vec![
+                            PickItem {
+                                label: "Push with upstream".to_string(),
+                                detail: String::new(),
+                                actions: vec![],
+                            },
+                            PickItem {
+                                label: "Force push with lease".to_string(),
+                                detail: "Requires confirmation".to_string(),
+                                actions: vec![Action::Confirm {
+                                    text: "Force push with lease?".to_string(),
+                                    yes: vec![Action::Message {
+                                        value: json!({"lease_branch": branch}),
+                                    }],
+                                }],
+                            },
+                        ],
+                    }]
+                }),
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, value: Value, _cx: &mut Cx) {
+        self.branch = value
+            .get("lease_branch")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+    }
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = format!(
+            "lease-branch={}",
+            self.branch.clone().unwrap_or_else(|| "none".to_string())
+        );
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+}
+
+#[test]
+fn chained_prompt_pick_confirm_routes_force_with_lease_confirmation_to_the_pane() {
+    let mut r = Registry::new();
+    r.view("lease-chain", |_| {
+        Box::new(LeaseChainFixture { branch: None })
+    });
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "lease-chain".to_string(),
+            arg: Value::Null,
+        },
+        50,
+        12,
+        leader(),
+    )
+    .expect("view registered");
+
+    press(&mut app, "l");
+    type_text(&mut app, "feature/lease");
+    app.handle_input(key_event(KeyCode::Enter));
+    app.handle_input(key_event(KeyCode::Down));
+    app.handle_input(key_event(KeyCode::Enter));
+    app.handle_input(key_event(KeyCode::Enter));
+
+    assert!(!app.has_float(), "all chained floats should be closed");
+    let screen = app.screen(50, 12).join("\n");
+    assert!(
+        screen.contains("lease-branch=feature/lease"),
+        "force-with-lease confirmation should carry the branch through the chain:\n{screen}"
+    );
+}
+
+struct GitStatusProjectFixture {
+    project: String,
+    last_project_message: Option<String>,
+}
+
+impl View for GitStatusProjectFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "git-status".to_string(),
+            arg: json!({"project": self.project}),
+        }
+    }
+    fn title(&self) -> String {
+        format!("git-status {}", self.project)
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, value: Value, _cx: &mut Cx) {
+        self.last_project_message = value
+            .get("project")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+    }
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = format!(
+            "project-msg={}",
+            self.last_project_message
+                .clone()
+                .unwrap_or_else(|| "none".to_string())
+        );
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+}
+
+fn project_chained_command(cx: &mut Cx) {
+    let project = cx
+        .project()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    cx.act(Action::Prompt {
+        label: "Project command".to_string(),
+        initial: String::new(),
+        run: Box::new(move |_| {
+            vec![Action::Message {
+                value: json!({"project": project}),
+            }]
+        }),
+    });
+}
+
+#[test]
+fn git_status_project_is_available_to_a_chained_global_command() {
+    let mut r = Registry::new();
+    r.view("git-status", |arg| {
+        Box::new(GitStatusProjectFixture {
+            project: arg
+                .get("project")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            last_project_message: None,
+        })
+    });
+    r.bind(Binding {
+        keys: "x",
+        label: "project chain",
+        command: "project.chain",
+    });
+    r.global("project.chain", project_chained_command);
+
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "git-status".to_string(),
+            arg: json!({"project": "p-1"}),
+        },
+        50,
+        12,
+        leader(),
+    )
+    .expect("view registered");
+
+    press(&mut app, "SPC x");
+    type_text(&mut app, "ignored");
+    app.handle_input(key_event(KeyCode::Enter));
+
+    let screen = app.screen(50, 12).join("\n");
+    assert!(
+        screen.contains("project-msg=p-1"),
+        "the chained command should receive project context from git-status:\n{screen}"
+    );
+}
+
+#[test]
+fn close_others_in_project_uses_project_argument_for_non_project_specs() {
+    let mut r = Registry::new();
+    r.view("git-status", |arg| {
+        Box::new(GitStatusProjectFixture {
+            project: arg
+                .get("project")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            last_project_message: None,
+        })
+    });
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "git-status".to_string(),
+            arg: json!({"project": "p-1"}),
+        },
+        50,
+        12,
+        leader(),
+    )
+    .expect("view registered");
+
+    press(&mut app, "C-w v");
+    assert_eq!(app.pane_count(), 2, "split should create two panes");
+    press(&mut app, "SPC k p");
+    assert_eq!(
+        app.pane_count(),
+        1,
+        "close others in project should keep only the focused project pane"
     );
 }
 
