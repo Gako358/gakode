@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gakode_contracts::testing::test_settings;
-use gakode_contracts::{FromWorker, McpStatus, SettingsHandle, WorkerReady};
+use gakode_contracts::{FromWorker, McpStatus, SettingsHandle, WorkerReady, WorkerResponse};
 use serde_json::json;
 
 pub struct TempDir(PathBuf);
@@ -116,4 +116,80 @@ pub async fn wait_for_file(path: &Path, timeout: std::time::Duration) -> String 
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+/// Polls for a path's mere existence (a marker touched by a fake worker
+/// script), as a real synchronization barrier instead of a blind sleep.
+pub async fn wait_for_marker(path: &Path, timeout: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if path.exists() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for marker {}", path.display());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// The exact wire bytes for one `FromWorker::Response`, length-prefixed.
+pub fn response_frame_bytes(id: u64, response: WorkerResponse) -> Vec<u8> {
+    let message = FromWorker::Response { id, response };
+    let json = serde_json::to_vec(&message).unwrap();
+    let mut buf = Vec::with_capacity(4 + json.len());
+    buf.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&json);
+    buf
+}
+
+/// Writes the response a [`responsive_worker_script`] should send back for
+/// the `n`th (1-based) request frame it reads, matching `call_id` 1:1 since
+/// a fresh project's first `worker()` admission is always call id 1.
+pub fn write_numbered_response(dir: &Path, n: u64, response: WorkerResponse) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(n.to_string());
+    std::fs::write(&path, response_frame_bytes(n, response)).unwrap();
+    path
+}
+
+/// A fake worker that emits `$READY_FRAME`, then reads length-prefixed
+/// frames from stdin. For each one that is a `Request`, it touches
+/// `$REQUEST_SEEN_DIR/<n>` (1-based, in arrival order) as soon as the whole
+/// frame has been read -- a real synchronization barrier proving gakode-projects
+/// already registered that call as pending/in-flight before admitting the
+/// next one -- then, only if `$RESPONSES_DIR/<n>` exists, answers with its
+/// bytes. A request with no matching response file is deliberately left
+/// unanswered (simulating a call that never completes).
+pub fn responsive_worker_script() -> &'static str {
+    "#!/bin/sh\n\
+cat \"$READY_FRAME\"\n\
+n=0\n\
+while :; do\n\
+  hdr=\"$(mktemp)\"\n\
+  dd bs=1 count=4 of=\"$hdr\" status=none 2>/dev/null\n\
+  hdr_bytes=$(wc -c < \"$hdr\")\n\
+  if [ \"$hdr_bytes\" -lt 4 ]; then\n\
+    rm -f \"$hdr\"\n\
+    exit 0\n\
+  fi\n\
+  set -- $(od -An -N4 -t u1 \"$hdr\")\n\
+  len=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))\n\
+  rm -f \"$hdr\"\n\
+  payload=\"$(mktemp)\"\n\
+  dd bs=1 count=\"$len\" of=\"$payload\" status=none 2>/dev/null\n\
+  payload_bytes=$(wc -c < \"$payload\")\n\
+  if [ \"$payload_bytes\" -lt \"$len\" ]; then\n\
+    rm -f \"$payload\"\n\
+    exit 0\n\
+  fi\n\
+  if grep -aq '\"type\":\"request\"' \"$payload\"; then\n\
+    n=$((n + 1))\n\
+    touch \"$REQUEST_SEEN_DIR/$n\"\n\
+    if [ -f \"$RESPONSES_DIR/$n\" ]; then\n\
+      cat \"$RESPONSES_DIR/$n\"\n\
+    fi\n\
+  fi\n\
+  rm -f \"$payload\"\n\
+done\n"
 }

@@ -1,4 +1,6 @@
 use gakode_chatview::ChatView;
+use std::sync::OnceLock;
+
 use gakode_contracts::testing::chat_summary;
 use gakode_contracts::{
     AgentInfo, AgentMode, AttentionBody, AttentionItem, Catalog, ChatChange, ChatPush,
@@ -505,6 +507,7 @@ fn scrolling_above_more_before_loads_older_history() {
         }],
     };
     let mut older_record = record(older);
+    older_record.seq = 0;
     older_record.at = 1;
     harness.respond(
         tag,
@@ -518,6 +521,180 @@ fn scrolling_above_more_before_loads_older_history() {
     let screen = harness.screen().join("\n");
     assert!(screen.contains("older line"));
     assert!(screen.contains("newest line"));
+}
+
+#[test]
+fn chat_watch_failure_shows_an_error_notice_instead_of_opening_blank() {
+    let chat = ChatId::from("c-watch-failure");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+
+    let requests = harness.requests();
+    let (tag, _) = requests
+        .iter()
+        .find(|(_, req)| matches!(req, ClientRequest::ChatWatch { .. }))
+        .expect("open() must send a ChatWatch request");
+    let tag = *tag;
+
+    harness.respond(
+        tag,
+        ClientResult::Err {
+            error: ServiceError::Failed {
+                message: "record too large to deliver".into(),
+            },
+        },
+    );
+
+    assert!(
+        harness.actions().iter().any(|a| matches!(
+            a,
+            Action::Notice {
+                level: gakode_contracts::NoticeLevel::Error,
+                ..
+            }
+        )),
+        "a failed watch must show an error notice instead of opening blank"
+    );
+}
+
+#[test]
+fn failed_history_page_on_a_single_line_chat_retries_on_the_next_k_but_not_before() {
+    let chat = ChatId::from("c-history-failure");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    // A single line: the cursor is always at line 0 and can never move away from it, so a
+    // retry can only come from an explicit "k" or "g g", never from the cursor moving.
+    let mut snapshot = empty_snapshot(chat_summary("c-history-failure", ChatState::Idle));
+    snapshot.more_before = Some(100);
+    snapshot.records.push(record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "only line".into(),
+        }],
+    }));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+
+    harness.key("k");
+    let (tag, _) = harness
+        .requests()
+        .into_iter()
+        .find(|(_, req)| matches!(req, ClientRequest::ChatHistory { before: 100, .. }))
+        .expect("expected a ChatHistory request with before=100");
+
+    harness.respond(
+        tag,
+        ClientResult::Err {
+            error: ServiceError::Failed {
+                message: "could not read history".into(),
+            },
+        },
+    );
+    assert!(
+        harness.actions().iter().any(|a| matches!(
+            a,
+            Action::Notice {
+                level: gakode_contracts::NoticeLevel::Error,
+                ..
+            }
+        )),
+        "a failed history page must show an error notice instead of showing nothing"
+    );
+
+    // A redraw or an unrelated push must not repeat the request on their own.
+    let _ = harness.screen();
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Live {
+            event: LiveEvent::TextDelta { text: "x".into() },
+        },
+    });
+    assert!(
+        !harness
+            .requests()
+            .iter()
+            .any(|(_, req)| matches!(req, ClientRequest::ChatHistory { before: 100, .. })),
+        "a redraw or an unrelated push must not repeat a failed request"
+    );
+
+    // One explicit "k" makes exactly one new request for the same page.
+    harness.key("k");
+    let retried: Vec<_> = harness
+        .requests()
+        .into_iter()
+        .filter(|(_, req)| matches!(req, ClientRequest::ChatHistory { before: 100, .. }))
+        .collect();
+    assert_eq!(
+        retried.len(),
+        1,
+        "an explicit k on a chat that can never leave line 0 must still make exactly one \
+         new request"
+    );
+}
+
+#[test]
+fn scrolling_above_more_before_with_content_too_tall_to_fit_keeps_the_anchor_and_clamps_the_top() {
+    let chat = ChatId::from("c-history-tall");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    let mut snapshot = empty_snapshot(chat_summary("c-history-tall", ChatState::Idle));
+    snapshot.more_before = Some(100);
+    for i in 0..30 {
+        snapshot.records.push(record(Message {
+            role: Role::User,
+            parts: vec![Part::Text {
+                text: format!("line{i}"),
+            }],
+        }));
+    }
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+    // 30 lines do not fit this viewport; jump to the top (line0 visible, line29 is not).
+    harness.key("g g");
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("line0"));
+    assert!(!screen.contains("line29"));
+
+    harness.key("k");
+    let requests = harness.requests();
+    let history = requests
+        .iter()
+        .find(|(_, req)| matches!(req, ClientRequest::ChatHistory { before: 100, .. }));
+    let (tag, _) = history.expect("expected a ChatHistory request with before=100");
+    let tag = *tag;
+
+    let mut older_record = record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "older-anchor".into(),
+        }],
+    });
+    older_record.seq = 0;
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Records {
+                records: vec![older_record],
+            },
+        },
+    );
+
+    let screen = harness.screen().join("\n");
+    assert!(
+        screen.contains("line0"),
+        "the previously visible anchor must stay visible"
+    );
+    assert!(
+        !screen.contains("older-anchor"),
+        "the newly prepended line is scrolled just out of view, not jumped to"
+    );
+    assert!(
+        !screen.contains("line29"),
+        "the viewport must still be clamped, not showing everything at once"
+    );
 }
 
 /// `send_prompt` queues a `ChatSend` through `Action::Request` (so a failure becomes a Notice),
@@ -1654,4 +1831,547 @@ fn an_approval_for_a_sub_agent_chat_is_shown_and_decided_from_the_root_chat() {
     let decides = decide_requests(harness.requests());
     assert_eq!(decides.len(), 1);
     assert_eq!(decides[0].0, item_id);
+}
+
+#[test]
+fn stale_history_tag_is_ignored_after_a_reset() {
+    let chat = ChatId::from("c-stale-history-tag");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    let mut snapshot = empty_snapshot(chat_summary("c-stale-history-tag", ChatState::Idle));
+    snapshot.more_before = Some(100);
+    snapshot.records.push(record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "newest".into(),
+        }],
+    }));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+
+    harness.key("k");
+    let requests = harness.requests();
+    let (tag, _) = requests
+        .iter()
+        .find(|(_, req)| matches!(req, ClientRequest::ChatHistory { before: 100, .. }))
+        .expect("expected a ChatHistory request");
+    let tag = *tag;
+
+    // A reset (e.g. the chat moved on) arrives before the history response does.
+    let mut reset_snapshot = empty_snapshot(chat_summary("c-stale-history-tag", ChatState::Idle));
+    reset_snapshot.records.push(record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "after reset".into(),
+        }],
+    }));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset {
+            snapshot: reset_snapshot,
+        },
+    });
+
+    let mut stale = record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "stale older line".into(),
+        }],
+    });
+    stale.seq = 1;
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Records {
+                records: vec![stale],
+            },
+        },
+    );
+
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("after reset"));
+    assert!(!screen.contains("stale older line"));
+}
+
+#[test]
+fn history_walk_across_three_pages_keeps_the_visible_anchor_and_loses_nothing() {
+    let chat = ChatId::from("c-three-page-walk");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+
+    let mut snapshot = empty_snapshot(chat_summary("c-three-page-walk", ChatState::Idle));
+    snapshot.more_before = Some(30);
+    let mut page0 = record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "page0".into(),
+        }],
+    });
+    page0.seq = 30;
+    page0.at = 999;
+    snapshot.records.push(page0);
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+
+    // Page 1: before=30 (a seq), the returned record's `at` is unrelated to its `seq`.
+    harness.key("k");
+    let requests = requests_with_before(&mut harness, 30);
+    let tag1 = requests[0].0;
+    let mut page1 = record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "page1".into(),
+        }],
+    });
+    page1.seq = 20;
+    page1.at = 111;
+    harness.respond(
+        tag1,
+        ClientResult::Ok {
+            value: ClientResponse::Records {
+                records: vec![page1],
+            },
+        },
+    );
+    // The anchor is preserved: page0 (previously the only visible line) stays visible, and
+    // since both lines together still fit the viewport, the newly prepended page1 is too.
+    assert!(harness.screen().join("\n").contains("page0"));
+    assert!(harness.screen().join("\n").contains("page1"));
+
+    // A concurrent live push arrives between pages.
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Record {
+            record: {
+                let mut r = record(Message {
+                    role: Role::User,
+                    parts: vec![Part::Text {
+                        text: "live-between".into(),
+                    }],
+                });
+                r.seq = 31;
+                r
+            },
+        },
+    });
+
+    // The live push just followed to the bottom; "gg" reliably returns to the top
+    // regardless of exactly how far down that moved the cursor.
+    harness.key("g g");
+    let requests2 = requests_with_before(&mut harness, 20);
+    let tag2 = requests2[0].0;
+    let mut page2 = record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "page2".into(),
+        }],
+    });
+    page2.seq = 10;
+    page2.at = 222;
+    harness.respond(
+        tag2,
+        ClientResult::Ok {
+            value: ClientResponse::Records {
+                records: vec![page2],
+            },
+        },
+    );
+
+    harness.key("g g");
+    let requests3 = requests_with_before(&mut harness, 10);
+    let tag3 = requests3[0].0;
+    let mut page3 = record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "page3".into(),
+        }],
+    });
+    page3.seq = 1;
+    page3.at = 333;
+    harness.respond(
+        tag3,
+        ClientResult::Ok {
+            value: ClientResponse::Records {
+                records: vec![page3],
+            },
+        },
+    );
+
+    // Scroll all the way up: every page's content is present exactly once.
+    harness.key("g g");
+    let screen = harness.screen().join("\n");
+    for expect in ["page0", "page1", "page2", "page3", "live-between"] {
+        assert!(screen.contains(expect), "missing {expect} in:\n{screen}");
+        assert_eq!(
+            screen.matches(expect).count(),
+            1,
+            "{expect} must appear exactly once in:\n{screen}"
+        );
+    }
+}
+
+/// Finds every pending `ChatHistory` request with the given `before` (a seq), draining
+/// `harness.requests()` in the process.
+fn requests_with_before(harness: &mut Harness, before: u64) -> Vec<(u64, ClientRequest)> {
+    harness
+        .requests()
+        .into_iter()
+        .filter(
+            |(_, req)| matches!(req, ClientRequest::ChatHistory { before: b, .. } if *b == before),
+        )
+        .collect()
+}
+
+#[tokio::test]
+async fn enter_on_an_image_row_enlarges_and_q_restores() {
+    let chat = ChatId::from("c-enlarge-overlay");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-enlarge-overlay", ChatState::Idle));
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::Image {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        }],
+    }));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    let before = harness.screen().join("\n");
+    assert!(!before.contains("q/Esc to return"));
+
+    harness.key("RET");
+    let enlarged = harness.screen().join("\n");
+    assert!(
+        enlarged.contains("q/Esc to return"),
+        "RET on an image row must show the enlarged overlay, got:\n{enlarged}"
+    );
+
+    harness.key("q");
+    let restored = harness.screen().join("\n");
+    assert!(
+        !restored.contains("q/Esc to return"),
+        "q must restore the normal chat view, got:\n{restored}"
+    );
+}
+
+/// The smallest valid PNG (1x1, 8-bit grayscale): a real, decodable image so these tests
+/// exercise the actual `attachment::prepare` pipeline unchanged, whether or not a packaged
+/// decoder is present in this build.
+const MINIMAL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3A, 0x7E, 0x9B,
+    0x55, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x01, 0x48, 0xAF, 0xA4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+fn write_temp_png(label: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "gakode-chatview-behavior-{label}-{}-{nanos}.png",
+        std::process::id()
+    ));
+    std::fs::write(&path, MINIMAL_PNG).expect("write a real temp PNG fixture");
+    path
+}
+
+/// Serializes every test that dispatches a real compose job through this helper, so they
+/// never contend with each other for the chatview-side process-wide job semaphore (held for
+/// the whole dispatch-and-wait below, released only once this call returns).
+fn image_job_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Starts `chat.attach-image` with `path` through the real `Action::Prompt` -> `run` ->
+/// `Action::Message` routing (same path the real app uses once a prompt closes), then waits,
+/// with a generous deadline rather than a fixed poll count, until the compose job (a real
+/// `attachment::prepare` call, which may itself queue behind the shared semaphore and run a
+/// multi-second subprocess) resolves one way or the other.
+async fn attach_image_path_and_wait(harness: &mut Harness, path: &std::path::Path) {
+    let _lock = image_job_test_lock().lock().await;
+    harness.command("chat.attach-image");
+    let run = prompt_run(harness.actions()).expect("expected a prompt action");
+    let followups = run(path.to_str().unwrap().to_string());
+    let mut value = None;
+    for action in followups {
+        if let Action::Message { value: v } = action {
+            value = Some(v);
+            break;
+        }
+    }
+    harness.message(value.expect("expected a message action"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if !harness.screen().join("\n").contains("[image: loading") {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("the compose job did not resolve in time");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+fn find_chat_send_tag(harness: &mut Harness) -> u64 {
+    harness
+        .requests()
+        .into_iter()
+        .find_map(|(tag, req)| matches!(req, ClientRequest::ChatSend { .. }).then_some(tag))
+        .expect("expected a ChatSend request")
+}
+
+#[tokio::test]
+async fn cannot_submit_while_an_image_is_still_loading() {
+    let chat = ChatId::from("c-loading-blocks-send");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    harness.command("chat.attach-image");
+    let run = prompt_run(harness.actions()).expect("expected a prompt action");
+    let path = write_temp_png("loading-blocks-send");
+    let followups = run(path.to_str().unwrap().to_string());
+    let mut value = None;
+    for action in followups {
+        if let Action::Message { value: v } = action {
+            value = Some(v);
+            break;
+        }
+    }
+    harness.message(value.expect("expected a message action"));
+    // The compose job was just spawned (still Loading): sending immediately must be refused,
+    // whether or not it has resolved yet.
+    harness.key("i h i ESC RET");
+    let requests = harness.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|(_, r)| matches!(r, ClientRequest::ChatSend { .. })),
+        "must not submit while the image is still loading"
+    );
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn attaching_a_real_path_resolves_and_sends_image_then_text_exactly_once() {
+    let chat = ChatId::from("c-attach-and-send");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    let path = write_temp_png("attach-and-send");
+
+    attach_image_path_and_wait(&mut harness, &path).await;
+    std::fs::remove_file(&path).ok();
+
+    harness.key("i c a p t i o n ESC RET");
+
+    let requests = harness.requests();
+    let send_requests: Vec<&(u64, ClientRequest)> = requests
+        .iter()
+        .filter(|(_, r)| matches!(r, ClientRequest::ChatSend { .. }))
+        .collect();
+    assert_eq!(
+        send_requests.len(),
+        1,
+        "exactly one ChatSend must be queued, got {send_requests:?}"
+    );
+    let ClientRequest::ChatSend { input, .. } = &send_requests[0].1 else {
+        unreachable!()
+    };
+    assert_eq!(input.len(), 2);
+    assert!(
+        matches!(&input[0], Part::Image { .. }),
+        "the image must come before the text"
+    );
+    assert!(matches!(&input[1], Part::Text { text } if text == "caption"));
+}
+
+#[tokio::test]
+async fn failed_image_send_preserves_draft_and_image_then_retries_successfully() {
+    let chat = ChatId::from("c-failed-image-send");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    let path = write_temp_png("failed-image-send");
+    attach_image_path_and_wait(&mut harness, &path).await;
+    std::fs::remove_file(&path).ok();
+
+    harness.key("i h i ESC RET");
+    let tag = find_chat_send_tag(&mut harness);
+
+    harness.respond(
+        tag,
+        ClientResult::Err {
+            error: ServiceError::Invalid {
+                message: "boom".into(),
+            },
+        },
+    );
+
+    let actions = harness.actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice {
+                level: gakode_contracts::NoticeLevel::Error,
+                ..
+            }
+        )),
+        "the provider error must still be visible"
+    );
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("hi"), "the draft survives a failed send");
+    assert!(
+        screen.contains("[image:"),
+        "the staged image survives a failed send"
+    );
+
+    // Retry without spinning: the same staged image can be sent again.
+    harness.key("C-RET");
+    let requests = harness.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, r)| matches!(r, ClientRequest::ChatSend { .. })),
+        "a retry after a failure must be able to send again"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_edits_during_an_image_send_are_never_erased() {
+    let chat = ChatId::from("c-concurrent-edits");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    let path = write_temp_png("concurrent-edits");
+    attach_image_path_and_wait(&mut harness, &path).await;
+    std::fs::remove_file(&path).ok();
+
+    harness.key("i h i ESC RET");
+    let tag = find_chat_send_tag(&mut harness);
+
+    // The user keeps typing while the request is in flight.
+    harness.key("i z z z");
+
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Done,
+        },
+    );
+
+    let screen = harness.screen().join("\n");
+    assert!(
+        screen.contains("zzz"),
+        "text typed while the send was in flight must not be erased, got:\n{screen}"
+    );
+    assert!(!screen.contains("[image:"), "the accepted image is cleared");
+}
+
+#[tokio::test]
+async fn successful_image_send_with_no_further_edits_clears_the_draft() {
+    let chat = ChatId::from("c-send-clears-draft");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    let path = write_temp_png("send-clears-draft");
+    attach_image_path_and_wait(&mut harness, &path).await;
+    std::fs::remove_file(&path).ok();
+
+    harness.key("i h i ESC RET");
+    let tag = find_chat_send_tag(&mut harness);
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Done,
+        },
+    );
+
+    let screen = harness.screen().join("\n");
+    assert!(!screen.contains("[image:"));
+    assert!(!screen.contains("hi"));
+}
+
+#[tokio::test]
+async fn accepted_send_does_not_clear_a_different_image_attached_meanwhile() {
+    let chat = ChatId::from("c-send-stale-image-id");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    let path1 = write_temp_png("stale-image-id-1");
+    attach_image_path_and_wait(&mut harness, &path1).await;
+    std::fs::remove_file(&path1).ok();
+
+    harness.key("i c a p t i o n ESC RET");
+    let tag = find_chat_send_tag(&mut harness);
+
+    harness.command("chat.remove-image");
+    let path2 = write_temp_png("stale-image-id-2");
+    attach_image_path_and_wait(&mut harness, &path2).await;
+    std::fs::remove_file(&path2).ok();
+
+    harness.respond(
+        tag,
+        ClientResult::Ok {
+            value: ClientResponse::Done,
+        },
+    );
+
+    assert!(
+        harness.screen().join("\n").contains("[image:"),
+        "a stale accept for the old image must not clear the chip of a different image \
+         attached meanwhile"
+    );
+}
+
+#[tokio::test]
+async fn second_attach_is_rejected_with_a_remove_first_hint() {
+    let chat = ChatId::from("c-second-attach");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    harness.command("chat.attach-image");
+    let run = prompt_run(harness.actions()).expect("expected a prompt action");
+    let path = write_temp_png("second-attach");
+    let followups = run(path.to_str().unwrap().to_string());
+    let mut value = None;
+    for action in followups {
+        if let Action::Message { value: v } = action {
+            value = Some(v);
+            break;
+        }
+    }
+    harness.message(value.expect("expected a message action"));
+
+    // A second attach while one is already pending (even still loading) must be rejected.
+    harness.command("chat.attach-image");
+    let actions = harness.actions();
+    assert!(
+        prompt_run(actions).is_none(),
+        "a second attach must not open another prompt"
+    );
+
+    harness.command("chat.paste-image");
+    let actions = harness.actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::Notice { level: gakode_contracts::NoticeLevel::Warn, text }
+            if text.contains("Remove the current image first")
+    )));
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn remove_image_command_clears_the_chip_and_frees_the_slot() {
+    let chat = ChatId::from("c-remove-image");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat)), 80, 24);
+    let path = write_temp_png("remove-image");
+    attach_image_path_and_wait(&mut harness, &path).await;
+    std::fs::remove_file(&path).ok();
+    assert!(harness.screen().join("\n").contains("[image:"));
+
+    harness.command("chat.remove-image");
+    assert!(!harness.screen().join("\n").contains("[image:"));
+
+    // The slot is free again.
+    let path2 = write_temp_png("remove-image-2");
+    attach_image_path_and_wait(&mut harness, &path2).await;
+    std::fs::remove_file(&path2).ok();
+    assert!(harness.screen().join("\n").contains("[image:"));
 }

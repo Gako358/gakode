@@ -131,6 +131,24 @@ pub trait Projects: Send + Sync {
     async fn ready(&self, id: &ProjectId) -> Result<WorkerReady, WorkerError>;
     fn set_client_env(&self, env: BTreeMap<String, String>);
     async fn shutdown(&self);
+
+    /// A ticket for releasing an idle jailed sandbox: `(worker generation,
+    /// non-cleanup activity epoch)` as observed at the instant this is
+    /// called. `None` unless the project is currently a live, `Ready`,
+    /// jailed generation that is not already closing. Implementations with
+    /// no sandbox to release keep the default.
+    fn idle_ticket(&self, _id: &ProjectId) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Claims the stop for `ticket` only if nothing has changed since it was
+    /// issued: same generation and epoch, still `Ready`, jailed, not
+    /// closing, with no pending/in-flight calls and no retained background
+    /// job owners. `true` means the stop was claimed and started, never
+    /// that the process has actually exited.
+    fn stop_if_idle(&self, _id: &ProjectId, _ticket: (u64, u64)) -> bool {
+        false
+    }
 }
 
 #[async_trait]

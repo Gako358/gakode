@@ -371,11 +371,11 @@ fn restart(cx: &mut Cx) {
 }
 
 fn open_status(cx: &mut Cx) {
-    let Some(project) = cx.project().cloned() else {
-        no_project(cx);
-        return;
-    };
-    let arg = serde_json::json!({ "project": project.as_str() });
+    let origin = cx.project().cloned();
+    let arg = serde_json::json!({
+        "scope": "all",
+        "origin": origin.as_ref().map(ProjectId::as_str),
+    });
     cx.act(Action::Open {
         spec: ViewSpec {
             kind: "status".to_string(),

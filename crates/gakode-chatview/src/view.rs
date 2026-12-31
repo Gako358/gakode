@@ -1,11 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinHandle;
 
 use gakode_contracts::{
     AgentMode, AttentionBody, AttentionItem, ChatChange, ChatPush, ChatSnapshot, ChatState,
@@ -19,11 +22,11 @@ use gakode_tui::{
 };
 use gakode_vim::{Access, Pos, TextBuffer, VimEvent, VimMode};
 
-use crate::attachment;
+use crate::attachment::{PendingImageState, Prepared, Raster, Source, prepare};
 use crate::attention::{AttentionState, QuestionState};
 use crate::keys::{ctrl_only, no_ctrl_alt_logo, no_mods};
 use crate::prompt::Prompt;
-use crate::transcript::{self, LineKind, TLine};
+use crate::transcript::{self, ImageKey, LineKind, TLine};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -34,6 +37,68 @@ enum Pending {
 struct RunningInfo {
     name: String,
     detail: String,
+}
+
+/// At most two image jobs (compose or thumbnail decode) run at once across every open
+/// `ChatView`, via one process-wide semaphore. A thumbnail acquires on the UI side with
+/// `try_acquire_owned` and skips this render pass if none is free; a compose job awaits one,
+/// since an explicit attach must always finish.
+fn image_job_semaphore() -> Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(2))).clone()
+}
+
+/// Held for a job's whole lifetime, including across its one `.await`, so a task aborted
+/// mid-flight still releases its permit and wakes any waiting view exactly once, in that
+/// order: the permit is dropped (released) first, then a redraw is requested. A redraw
+/// requested before the permit is actually free would let another view's render find none
+/// available and stay on its loading/fallback state.
+struct PermitGuard(Option<OwnedSemaphorePermit>);
+
+impl PermitGuard {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Some(permit))
+    }
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        gakode_tui::request_redraw();
+    }
+}
+
+/// At most this many decoded (or negative) rasters are kept per view, and at most this many
+/// of the currently visible images are ever decoding or decoded at once; the rest show the
+/// text fallback until something currently visible scrolls away.
+const IMAGE_CACHE_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageJobKind {
+    /// Identified by a staged-image id (see `ChatView::active_compose_id`), not a cache key:
+    /// removing an image and attaching another must never let an in-flight result from the
+    /// old one land in the new slot.
+    Compose(u64),
+    Thumbnail {
+        key: ImageKey,
+        generation: u64,
+    },
+}
+
+struct ImageJobResult {
+    kind: ImageJobKind,
+    result: Result<Prepared, String>,
+}
+
+/// Tracks one in-flight `ChatSend` that included an image: unlike a text-only send, this
+/// waits for a response before clearing anything, so a failure can be retried without
+/// erasing the draft or the staged image, and a later edit survives if the draft no longer
+/// matches `sent_text` verbatim. `image_id` is the staged image's id at send time, so an
+/// accepted send only clears the chip if it is still that same image.
+struct PendingSend {
+    tag: u64,
+    sent_text: String,
+    image_id: Option<u64>,
 }
 
 pub struct ChatView {
@@ -64,15 +129,28 @@ pub struct ChatView {
     pending_add_file: Option<(u64, String)>,
     watch_tag: Option<u64>,
     history_tag: Option<u64>,
+    history_failed: bool,
     cols: u16,
     transcript_rows: u16,
     prompt_rows: u16,
+    generation: u64,
+    image_tx: mpsc::Sender<ImageJobResult>,
+    image_rx: mpsc::Receiver<ImageJobResult>,
+    compose_job: Option<JoinHandle<()>>,
+    next_compose_id: u64,
+    active_compose_id: Option<u64>,
+    thumbnail_jobs: HashMap<ImageKey, JoinHandle<()>>,
+    raster_cache: HashMap<ImageKey, Option<Raster>>,
+    raster_cache_order: VecDeque<ImageKey>,
+    enlarged: Option<ImageKey>,
+    pending_send: Option<PendingSend>,
     #[cfg(test)]
     committed_rebuilds: usize,
 }
 
 impl ChatView {
     pub fn new(chat: ChatId) -> Self {
+        let (image_tx, image_rx) = mpsc::channel(32);
         Self {
             chat,
             project: None,
@@ -101,9 +179,21 @@ impl ChatView {
             pending_add_file: None,
             watch_tag: None,
             history_tag: None,
+            history_failed: false,
             cols: 80,
             transcript_rows: 20,
             prompt_rows: 3,
+            generation: 0,
+            image_tx,
+            image_rx,
+            compose_job: None,
+            next_compose_id: 0,
+            active_compose_id: None,
+            thumbnail_jobs: HashMap::new(),
+            raster_cache: HashMap::new(),
+            raster_cache_order: VecDeque::new(),
+            enlarged: None,
+            pending_send: None,
             #[cfg(test)]
             committed_rebuilds: 0,
         }
@@ -159,18 +249,300 @@ impl ChatView {
         self.sync_transcript_view();
     }
 
+    /// Awaits a semaphore permit (a compose job must always finish, so it does not use the
+    /// non-blocking path thumbnails use), then prepares `source` and reports under `id`. The
+    /// permit is held in a guard across the whole job, including an abort, so it is always
+    /// released before the one redraw it triggers (see `PermitGuard`).
+    fn spawn_compose_job(&self, source: Source, id: u64) -> JoinHandle<()> {
+        let tx = self.image_tx.clone();
+        let semaphore = image_job_semaphore();
+        tokio::spawn(async move {
+            let Ok(permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            let _permit = PermitGuard::new(permit);
+            let result = prepare(source).await;
+            let _ = tx
+                .send(ImageJobResult {
+                    kind: ImageJobKind::Compose(id),
+                    result,
+                })
+                .await;
+        })
+    }
+
+    /// Allocates a fresh id for a newly staged image and starts preparing it; used by every
+    /// path that stages one (explicit attach, clipboard, pasted path).
+    fn start_compose_job(&mut self, source: Source) {
+        self.next_compose_id = self.next_compose_id.wrapping_add(1);
+        let id = self.next_compose_id;
+        self.active_compose_id = Some(id);
+        self.compose_job = Some(self.spawn_compose_job(source, id));
+    }
+
+    /// Drained on every draw and input, never inside rendering itself: this only reads an
+    /// already-computed channel, no I/O. A compose result for any id but the currently staged
+    /// one is dropped (the image was removed or replaced while it was in flight); a thumbnail
+    /// result from a superseded generation (a reset since the job started) is dropped too.
+    fn drain_image_jobs(&mut self) {
+        let protected = self.protected_image_keys();
+        while let Ok(msg) = self.image_rx.try_recv() {
+            match msg.kind {
+                ImageJobKind::Compose(id) => {
+                    if Some(id) == self.active_compose_id {
+                        self.compose_job = None;
+                        self.prompt.resolve_attach(msg.result);
+                    }
+                }
+                ImageJobKind::Thumbnail { key, generation } => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.thumbnail_jobs.remove(&key);
+                    let raster = msg.result.ok().and_then(|prepared| prepared.raster);
+                    self.cache_raster(key, raster, &protected);
+                }
+            }
+        }
+    }
+
+    /// Every currently visible image key, plus the enlarged one if any: these may never be
+    /// evicted from `raster_cache` to make room for another visible image.
+    fn protected_image_keys(&self) -> Vec<ImageKey> {
+        let mut keys = self.visible_image_keys();
+        if let Some(key) = self.enlarged
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+        keys
+    }
+
+    /// Bounded to `IMAGE_CACHE_CAP` entries, including negative (`None`) results so a failed
+    /// decode is never retried every render pass. Eviction never removes a `protected` key;
+    /// if every cached entry is protected, the new result is dropped rather than growing past
+    /// the cap or displacing something still on screen.
+    fn cache_raster(&mut self, key: ImageKey, raster: Option<Raster>, protected: &[ImageKey]) {
+        if let std::collections::hash_map::Entry::Occupied(mut existing) =
+            self.raster_cache.entry(key)
+        {
+            existing.insert(raster);
+            return;
+        }
+        if self.raster_cache_order.len() >= IMAGE_CACHE_CAP {
+            let Some(pos) = self
+                .raster_cache_order
+                .iter()
+                .position(|cached| !protected.contains(cached))
+            else {
+                return;
+            };
+            let victim = self.raster_cache_order.remove(pos).expect("pos is valid");
+            self.raster_cache.remove(&victim);
+        }
+        self.raster_cache_order.push_back(key);
+        self.raster_cache.insert(key, raster);
+    }
+
+    /// Every distinct image key with at least one row inside the current transcript
+    /// viewport, in order of first appearance; a caption scrolled just above the viewport
+    /// must not stop its body rows below it from loading.
+    fn visible_image_keys(&self) -> Vec<ImageKey> {
+        let start = self.transcript_top.min(self.tlines.len());
+        let end =
+            (self.transcript_top + self.transcript_rows.max(1) as usize).min(self.tlines.len());
+        let mut keys = Vec::new();
+        for line in &self.tlines[start..end] {
+            if let Some((key, _)) = line.image
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// Starts a decode for every visible image not already cached or in flight, up to
+    /// `IMAGE_CACHE_CAP` active (cached or in-flight) among those currently visible; any
+    /// beyond that show the text fallback instead of being retried every render. Skipped
+    /// entirely while a compose job is loading, so intake is never starved by thumbnails
+    /// competing for the same two job slots. A permit is acquired here, non-blocking, before
+    /// the payload is cloned; if none is free the key is simply retried on a later render.
+    fn ensure_visible_images_decoding(&mut self) {
+        if matches!(
+            self.prompt.pending_image.as_ref().map(|image| &image.state),
+            Some(PendingImageState::Loading)
+        ) {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let records = snapshot.records.as_slice();
+        let visible = self.visible_image_keys();
+        let mut active = visible
+            .iter()
+            .filter(|key| {
+                self.raster_cache.contains_key(key) || self.thumbnail_jobs.contains_key(key)
+            })
+            .count();
+        for key in visible {
+            if self.raster_cache.contains_key(&key) || self.thumbnail_jobs.contains_key(&key) {
+                continue;
+            }
+            if active >= IMAGE_CACHE_CAP {
+                continue;
+            }
+            let Some((media_type, data)) = transcript::image_at(records, key) else {
+                continue;
+            };
+            let Ok(permit) = image_job_semaphore().try_acquire_owned() else {
+                continue;
+            };
+            let source = Source::Part {
+                media_type: media_type.to_string(),
+                data: data.to_string(),
+            };
+            let generation = self.generation;
+            let tx = self.image_tx.clone();
+            // Built before `spawn`, not as the task's first statement: a task aborted before
+            // its first poll still drops this guard (releasing the permit, then redrawing),
+            // whereas a bare permit moved in would be dropped by the abort with no redraw.
+            let guard = PermitGuard::new(permit);
+            let handle = tokio::spawn(async move {
+                let _guard = guard;
+                let result = prepare(source).await;
+                let _ = tx
+                    .send(ImageJobResult {
+                        kind: ImageJobKind::Thumbnail { key, generation },
+                        result,
+                    })
+                    .await;
+            });
+            self.thumbnail_jobs.insert(key, handle);
+            active += 1;
+        }
+    }
+
+    /// Bumps the generation so a still-running or already-completed-but-undrained thumbnail
+    /// result is discarded on arrival, and aborts every thumbnail decode; called on `Reset`,
+    /// which must drop only transcript previews. The compose job belongs to the draft, not
+    /// the transcript, and is left running so an attach in progress can still finish. An
+    /// abort only signals cancellation; `PermitGuard` requests the redraw once the aborted
+    /// task's permit is actually released, so this does not request one itself.
+    fn invalidate_preview_jobs(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        for (_, handle) in self.thumbnail_jobs.drain() {
+            handle.abort();
+        }
+    }
+
+    /// Aborts the compose job too and clears its id, so no stale result can ever resolve
+    /// into a dropped view; used only by `View::close`. See `invalidate_preview_jobs` for why
+    /// this requests no redraw itself.
+    fn abort_compose_job(&mut self) {
+        self.active_compose_id = None;
+        if let Some(handle) = self.compose_job.take() {
+            handle.abort();
+        }
+    }
+
+    fn image_slot_occupied(&self) -> bool {
+        self.prompt.pending_image.is_some()
+    }
+
+    fn remove_first_notice(cx: &mut Cx) {
+        cx.act(Action::Notice {
+            level: NoticeLevel::Warn,
+            text: "Remove the current image first (e x)".into(),
+        });
+    }
+
+    /// `chat.attach-image`: reuses the existing `Action::Prompt` path-entry idiom (same as
+    /// `rename`/`add_file`), returning a view-local `Action::Message` once the prompt closes.
+    /// The actual single-slot check is `Prompt::begin_attach_path`'s, in `message()` below;
+    /// this one just avoids popping the prompt float for an attach that is certain to be
+    /// rejected.
+    fn attach_image_via_path(&mut self, cx: &mut Cx) {
+        if self.image_slot_occupied() {
+            Self::remove_first_notice(cx);
+            return;
+        }
+        cx.act(Action::Prompt {
+            label: "Attach image (path)".into(),
+            initial: String::new(),
+            run: Box::new(|path| {
+                vec![Action::Message {
+                    value: serde_json::json!({ "attach_image_path": path }),
+                }]
+            }),
+        });
+    }
+
+    fn request_attach_image_path(&mut self, cx: &mut Cx, path: String) {
+        if !self.prompt.begin_attach_path(path.clone()) {
+            Self::remove_first_notice(cx);
+            return;
+        }
+        self.start_compose_job(Source::Path(path));
+    }
+
+    /// `chat.paste-image`: the one Wayland clipboard path; the media type is always
+    /// `image/png`, matching `attachment::prepare_clipboard`.
+    fn paste_image_from_clipboard(&mut self, cx: &mut Cx) {
+        if !self.prompt.begin_attach_clipboard() {
+            Self::remove_first_notice(cx);
+            return;
+        }
+        self.start_compose_job(Source::Clipboard);
+    }
+
+    /// `chat.remove-image`.
+    fn remove_image(&mut self) {
+        self.prompt.remove_image();
+        self.active_compose_id = None;
+        if let Some(handle) = self.compose_job.take() {
+            handle.abort();
+        }
+    }
+
+    /// Starts preparing a pasted image path the same way an explicit attach would, so it
+    /// never sits in `Loading` forever; a no-op if `Prompt::paste` did not stage a new image
+    /// (plain or multiline text, or a slot already occupied). Takes no `Cx`, so it is directly
+    /// testable without going through the input event plumbing.
+    fn handle_pasted_text(&mut self, text: &str) {
+        let had_image = self.prompt.pending_image.is_some();
+        self.prompt.paste(text);
+        if !had_image
+            && let Some(path) = self
+                .prompt
+                .pending_image
+                .as_ref()
+                .map(|image| image.path.clone())
+        {
+            self.start_compose_job(Source::Path(path));
+        }
+    }
+
     /// Mirrors gakode-vim's own `top_line` tracking (see `TextBuffer::handle`'s doc comment):
     /// the buffer's copy is private, so the view keeps an identical one from `cursor()` and the
     /// same `page` used for every `handle()` call, applying the same minimal-scroll rule.
+    /// Also caps the top so the viewport never scrolls past showing everything when it all
+    /// fits, and never further than needed to show the last line otherwise.
     fn sync_transcript_view(&mut self) {
         let page = self.transcript_rows.max(1) as usize;
         let line = self.transcript.cursor().line;
+        if line != 0 {
+            self.history_failed = false;
+        }
         if line < self.transcript_top {
             self.transcript_top = line;
         } else if line >= self.transcript_top + page {
             self.transcript_top = line + 1 - page;
         }
-        self.transcript_top = self.transcript_top.min(self.tlines.len().saturating_sub(1));
+        self.transcript_top = self
+            .transcript_top
+            .min(self.tlines.len().saturating_sub(page));
     }
 
     fn rebuild_transcript(&mut self) {
@@ -220,6 +592,7 @@ impl ChatView {
                     agent_chat: None,
                     message_start: true,
                     kind: LineKind::ToolFold,
+                    image: None,
                 },
             );
         }
@@ -236,17 +609,47 @@ impl ChatView {
     }
 
     fn apply_history(&mut self, records: Vec<LogRecord>) {
-        if records.is_empty() {
+        // Continuation and overlap are tracked by seq, not `at`: a page's own records are
+        // dropped up to whatever seq this view already has, so a repeated or non-advancing
+        // page (including an outright empty one) clears `more_before` instead of looping,
+        // and a genuinely older page can never duplicate what is already shown.
+        let existing_first_seq = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.records.first())
+            .map(|r| r.seq);
+        let mut incoming = records;
+        if let Some(existing_first_seq) = existing_first_seq {
+            incoming.retain(|r| r.seq < existing_first_seq);
+        }
+        let Some(first) = incoming.first() else {
             self.more_before = None;
             return;
-        }
-        self.more_before = records.first().map(|r| r.at);
+        };
+        self.more_before = Some(first.seq);
         if let Some(snapshot) = &mut self.snapshot {
-            let mut combined = records;
+            let mut combined = incoming;
             combined.append(&mut snapshot.records);
             snapshot.records = combined;
         }
+        // Prepending shifts every existing line down by however many new lines the older
+        // page added; re-anchor the cursor and viewport on the same content instead of
+        // letting the generic bottom/top rule in `rebuild_transcript` snap to the new top.
+        let old_cursor_line = self.transcript.cursor().line;
+        let old_top = self.transcript_top;
+        let old_line_count = self.tlines.len();
         self.rebuild_transcript();
+        let delta = self.tlines.len().saturating_sub(old_line_count);
+        if delta > 0 {
+            let max_line = self.tlines.len().saturating_sub(1);
+            let anchored = (old_cursor_line + delta).min(max_line);
+            self.transcript.set_cursor(Pos {
+                line: anchored,
+                col: 0,
+            });
+            self.transcript_top = old_top + delta;
+            self.sync_transcript_view();
+        }
     }
 
     fn apply_record_push(&mut self, record: &LogRecord) {
@@ -301,8 +704,11 @@ impl ChatView {
         self.refresh_live_suffix();
     }
 
+    /// A failed page is not retried merely because an unrelated key leaves the cursor pinned
+    /// at line 0 (`history_failed`, cleared by `handle_transcript_key` on an explicit "k" or
+    /// "g g" at the top, or by the cursor actually moving away): the user must ask again.
     fn maybe_load_more_history(&mut self, cx: &mut Cx) {
-        if self.history_tag.is_some() || self.transcript.cursor().line != 0 {
+        if self.history_tag.is_some() || self.transcript.cursor().line != 0 || self.history_failed {
             return;
         }
         let Some(before) = self.more_before else {
@@ -554,38 +960,83 @@ impl ChatView {
         });
     }
 
+    /// Blocks submission while a staged image is still loading or failed, so a send can
+    /// never go out silently missing the image the user believes is attached.
+    fn can_submit(&self) -> bool {
+        !matches!(
+            self.prompt.pending_image.as_ref().map(|image| &image.state),
+            Some(PendingImageState::Loading) | Some(PendingImageState::Error(_))
+        )
+    }
+
     fn send_prompt(&mut self, cx: &mut Cx) {
-        let mut parts = Vec::new();
-        if let Some(image) = self.prompt.pending_image.take() {
-            match std::fs::read(&image.path) {
-                Ok(data) => parts.push(Part::Image {
-                    media_type: image.media_type.to_string(),
-                    data: attachment::base64_encode(&data),
-                }),
-                Err(_) => cx.act(Action::Notice {
-                    level: NoticeLevel::Error,
-                    text: format!("could not read {}", image.path),
-                }),
-            }
+        if self.pending_send.is_some() {
+            cx.act(Action::Notice {
+                level: NoticeLevel::Warn,
+                text: "still sending".into(),
+            });
+            return;
+        }
+        if !self.can_submit() {
+            let text = match self.prompt.pending_image.as_ref().map(|image| &image.state) {
+                Some(PendingImageState::Loading) => "image still loading",
+                Some(PendingImageState::Error(_)) => "image failed to prepare",
+                _ => "can't send yet",
+            };
+            cx.act(Action::Notice {
+                level: NoticeLevel::Warn,
+                text: text.into(),
+            });
+            return;
         }
         let text = self.prompt.buffer.text();
-        let trimmed = text.trim();
+        let trimmed = text.trim().to_string();
+        let image_part = match self.prompt.pending_image.as_ref().map(|image| &image.state) {
+            Some(PendingImageState::Ready { image, .. }) => Some(image.clone()),
+            _ => None,
+        };
+        let mut parts = Vec::new();
+        if let Some(image) = image_part.clone() {
+            parts.push(image);
+        }
         if !trimmed.is_empty() {
-            parts.push(Part::Text {
-                text: trimmed.to_string(),
-            });
+            parts.push(Part::Text { text: trimmed });
         }
         if parts.is_empty() {
             return;
         }
-        cx.act(Action::Request {
-            req: ClientRequest::ChatSend {
-                chat: self.chat.clone(),
-                input: parts,
-            },
-            then: Then::Nothing,
+        let req = ClientRequest::ChatSend {
+            chat: self.chat.clone(),
+            input: parts,
+        };
+        if image_part.is_none() {
+            // Fire-and-forget: clear the draft at once, with no wait for a response.
+            cx.act(Action::Request {
+                req,
+                then: Then::Nothing,
+            });
+            self.prompt.buffer.set_text("");
+            return;
+        }
+        let size = serde_json::to_vec(&req)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        if size > gakode_core::MAX_FRAME.saturating_sub(64 * 1024) {
+            cx.act(Action::Notice {
+                level: NoticeLevel::Error,
+                text: "image too large to send".into(),
+            });
+            return;
+        }
+        // The draft and the staged image both stay in place until a response is accepted,
+        // compared against the exact text that was sent (not the trimmed copy in the
+        // request), so a later edit and a failed send's retry both behave correctly.
+        let tag = cx.request(req);
+        self.pending_send = Some(PendingSend {
+            tag,
+            sent_text: text,
+            image_id: self.active_compose_id,
         });
-        self.prompt.buffer.set_text("");
     }
 
     fn edit_in_neovim(&mut self, cx: &mut Cx) {
@@ -690,8 +1141,18 @@ impl ChatView {
     }
 
     fn handle_transcript_key(&mut self, key: Key, cx: &mut Cx) -> Handled {
+        // A single-line chat can never move the cursor off line 0, so `sync_transcript_view`
+        // alone could never clear a failed fetch there; an explicit "k" or the "g" completing
+        // "g g" also clears it, so one such key press always makes at most one new request.
+        let asks_to_go_up = no_mods(&key.mods)
+            && (matches!(key.code, KeyCode::Char('k'))
+                || (matches!(self.pending, Some(Pending::G))
+                    && matches!(key.code, KeyCode::Char('g'))));
         let handled = self.dispatch_transcript_key(key, cx);
         self.sync_transcript_view();
+        if asks_to_go_up && self.transcript.cursor().line == 0 {
+            self.history_failed = false;
+        }
         self.maybe_load_more_history(cx);
         handled
     }
@@ -753,7 +1214,16 @@ impl ChatView {
                 Handled::Yes
             }
             KeyCode::Enter => {
-                if self.open_sub_agent_chat_under_cursor(cx) {
+                // Image rows take precedence over folds, diffs, subagent-open and the
+                // buffer; every other row keeps its existing RET behavior unchanged.
+                if let Some((img_key, _)) = self
+                    .tlines
+                    .get(self.transcript.cursor().line)
+                    .and_then(|line| line.image)
+                {
+                    self.enlarged = Some(img_key);
+                    Handled::Yes
+                } else if self.open_sub_agent_chat_under_cursor(cx) {
                     Handled::Yes
                 } else {
                     self.forward_to_buffer(key)
@@ -936,6 +1406,15 @@ impl ChatView {
     }
 
     fn handle_key(&mut self, key: Key, cx: &mut Cx) -> Handled {
+        self.drain_image_jobs();
+        if self.enlarged.is_some() {
+            // q/Esc restores focus, scroll and draft; every other key is swallowed so the
+            // overlay cannot be mutated through while it is showing.
+            if no_mods(&key.mods) && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                self.enlarged = None;
+            }
+            return Handled::Yes;
+        }
         if self.editing {
             return self.handle_prompt_key(key, cx);
         }
@@ -1006,10 +1485,16 @@ impl ChatView {
     }
 
     fn render_transcript(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
-        let lines: Vec<Line> = self
+        let color_ok = color_capable();
+        let lines: Vec<Line<'static>> = self
             .tlines
             .iter()
             .map(|line| {
+                if let Some((key, row)) = line.image
+                    && row >= 1
+                {
+                    return self.image_row_line(key, row, area.width, color_ok, theme);
+                }
                 let color = match line.kind {
                     LineKind::User => theme.white,
                     LineKind::Assistant => theme.fg,
@@ -1031,6 +1516,123 @@ impl ChatView {
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
                 .scroll((self.transcript_top as u16, 0)),
+            area,
+            buf,
+        );
+    }
+
+    /// Paints one of the six reserved image rows as upper-half blocks, two RGB pixels per
+    /// cell, scaled to fit `width` and the fixed 12-pixel-tall budget, clipped if
+    /// the image is narrower or shorter than that. Falls back to safe text when color is
+    /// disabled (`NO_COLOR`/a dumb terminal), the pane is too narrow, the raster failed to
+    /// decode, or it has not finished decoding yet.
+    fn image_row_line(
+        &self,
+        key: ImageKey,
+        row: u8,
+        width: u16,
+        color_ok: bool,
+        theme: &Theme,
+    ) -> Line<'static> {
+        if !color_ok || width < 4 {
+            return self.image_fallback_line(row, "preview unavailable", theme);
+        }
+        match self.raster_cache.get(&key) {
+            Some(Some(raster)) => {
+                let (scaled_w, scaled_h) =
+                    scale_to_fit(raster.width, raster.height, width, IMAGE_PAINT_ROWS * 2);
+                let pixel_top = u16::from(row - 1) * 2;
+                if pixel_top >= scaled_h {
+                    return Line::from("");
+                }
+                let pixel_bottom = pixel_top + 1;
+                let spans: Vec<Span<'static>> = (0..scaled_w)
+                    .map(|x| {
+                        let top = sample_pixel(raster, scaled_w, scaled_h, x, pixel_top);
+                        let bottom = if pixel_bottom < scaled_h {
+                            sample_pixel(raster, scaled_w, scaled_h, x, pixel_bottom)
+                        } else {
+                            top
+                        };
+                        Span::styled(
+                            "▀",
+                            Style::default()
+                                .fg(Color::Rgb(top.0, top.1, top.2))
+                                .bg(Color::Rgb(bottom.0, bottom.1, bottom.2)),
+                        )
+                    })
+                    .collect();
+                Line::from(spans)
+            }
+            Some(None) => self.image_fallback_line(row, "preview unavailable", theme),
+            None => self.image_fallback_line(row, "loading preview", theme),
+        }
+    }
+
+    fn image_fallback_line(&self, row: u8, label: &str, theme: &Theme) -> Line<'static> {
+        if row == 1 {
+            Line::styled(format!("[{label}]"), Style::default().fg(theme.muted))
+        } else {
+            Line::from("")
+        }
+    }
+
+    /// RET-enlarge overlay: painted fitted to the whole pane, over the normal chat content
+    /// already drawn into `buf`; never replaces `ChatView` itself.
+    fn render_enlarged(
+        &self,
+        key: ImageKey,
+        area: Rect,
+        buf: &mut Buffer,
+        color_ok: bool,
+        theme: &Theme,
+    ) {
+        Widget::render(Clear, area, buf);
+        if !color_ok || area.width < 4 || area.height == 0 {
+            self.render_enlarged_fallback(area, buf, theme, "preview unavailable");
+            return;
+        }
+        match self.raster_cache.get(&key) {
+            Some(Some(raster)) => {
+                let max_h_px = area.height.saturating_mul(2);
+                let (scaled_w, scaled_h) =
+                    scale_to_fit(raster.width, raster.height, area.width, max_h_px);
+                for row in 0..area.height {
+                    let top_px = row.saturating_mul(2);
+                    if top_px >= scaled_h {
+                        break;
+                    }
+                    let bottom_px = top_px + 1;
+                    for col in 0..area.width {
+                        if col >= scaled_w {
+                            break;
+                        }
+                        let top = sample_pixel(raster, scaled_w, scaled_h, col, top_px);
+                        let bottom = if bottom_px < scaled_h {
+                            sample_pixel(raster, scaled_w, scaled_h, col, bottom_px)
+                        } else {
+                            top
+                        };
+                        if let Some(cell) = buf.cell_mut((area.x + col, area.y + row)) {
+                            cell.set_symbol("▀");
+                            cell.set_fg(Color::Rgb(top.0, top.1, top.2));
+                            cell.set_bg(Color::Rgb(bottom.0, bottom.1, bottom.2));
+                        }
+                    }
+                }
+            }
+            Some(None) => self.render_enlarged_fallback(area, buf, theme, "preview unavailable"),
+            None => self.render_enlarged_fallback(area, buf, theme, "loading preview"),
+        }
+    }
+
+    fn render_enlarged_fallback(&self, area: Rect, buf: &mut Buffer, theme: &Theme, label: &str) {
+        Widget::render(
+            Paragraph::new(Line::styled(
+                format!("[{label}] (q/Esc to return)"),
+                Style::default().fg(theme.muted),
+            ))
+            .wrap(Wrap { trim: false }),
             area,
             buf,
         );
@@ -1153,13 +1755,10 @@ impl ChatView {
             " i: write a message "
         };
         match &self.prompt.pending_image {
-            Some(image) => {
-                // Titles render raw, unfiltered-for-control-characters text (ratatui 0.29), so
-                // the displayed path is sanitized and \n/\t are also flattened; the stored path
-                // is untouched.
-                let shown = gakode_core::sanitize(&image.path).replace(['\n', '\t'], " ");
-                format!("{} [image: {}] ", base.trim_end(), shown)
-            }
+            // `chip_label` already sanitizes and flattens the path/error for display
+            // (titles render raw, unfiltered-for-control-characters text in ratatui 0.29);
+            // the stored path itself is untouched.
+            Some(image) => format!("{} [image: {}] ", base.trim_end(), image.chip_label()),
             None => base.to_string(),
         }
     }
@@ -1257,6 +1856,45 @@ fn chat_layout(rows: u16, attention_present: bool) -> ChatLayout {
 fn layout_heights_without_attention(rows: u16) -> (u16, u16) {
     let layout = chat_layout(rows, false);
     (layout.transcript, layout.prompt.saturating_sub(1))
+}
+
+/// Terminal-row budget reserved for an image's pixel rows: `transcript.rs` reserves exactly
+/// this many rows after the caption, two pixel rows each via upper-half blocks.
+const IMAGE_PAINT_ROWS: u16 = 6;
+
+/// `NO_COLOR` or a `dumb` `TERM` fall back to safe text instead of color blocks.
+fn color_capable() -> bool {
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    !matches!(std::env::var("TERM"), Ok(term) if term == "dumb")
+}
+
+/// Scales `(src_w, src_h)` to fit within `(max_w, max_h)` while preserving aspect ratio;
+/// always at least `1x1` when the source has any pixels, never larger than the given bounds.
+fn scale_to_fit(src_w: u16, src_h: u16, max_w: u16, max_h: u16) -> (u16, u16) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    let w_ratio = f64::from(max_w) / f64::from(src_w);
+    let h_ratio = f64::from(max_h) / f64::from(src_h);
+    let ratio = w_ratio.min(h_ratio);
+    let w = ((f64::from(src_w) * ratio).floor() as u16).clamp(1, max_w);
+    let h = ((f64::from(src_h) * ratio).floor() as u16).clamp(1, max_h);
+    (w, h)
+}
+
+/// Nearest-neighbor sample of `raster` at scaled coordinates `(x, y)` within a
+/// `(scaled_w, scaled_h)` box.
+fn sample_pixel(raster: &Raster, scaled_w: u16, scaled_h: u16, x: u16, y: u16) -> (u8, u8, u8) {
+    let scaled_w = u32::from(scaled_w).max(1);
+    let scaled_h = u32::from(scaled_h).max(1);
+    let src_x =
+        (u32::from(x) * u32::from(raster.width) / scaled_w).min(u32::from(raster.width) - 1);
+    let src_y =
+        (u32::from(y) * u32::from(raster.height) / scaled_h).min(u32::from(raster.height) - 1);
+    let idx = (src_y as usize * raster.width as usize + src_x as usize) * 3;
+    (raster.rgb[idx], raster.rgb[idx + 1], raster.rgb[idx + 2])
 }
 
 /// Maps one logical prompt line to visual rows wrapped at `width` cells, and, when `cursor_col`
@@ -1481,6 +2119,8 @@ impl View for ChatView {
         cx.request(ClientRequest::ChatUnwatch {
             chat: self.chat.clone(),
         });
+        self.invalidate_preview_jobs();
+        self.abort_compose_job();
     }
 
     fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
@@ -1488,7 +2128,7 @@ impl View for ChatView {
             InputEvent::Key { key } => self.handle_key(*key, cx),
             InputEvent::Paste { text } => {
                 if self.editing {
-                    self.prompt.paste(text);
+                    self.handle_pasted_text(text);
                     Handled::Yes
                 } else {
                     Handled::No
@@ -1519,6 +2159,9 @@ impl View for ChatView {
             "chat.approve-all" => self.approve_all(cx),
             "chat.approve-and-remember" => self.decide_first(cx, Decision::AllowAndRemember),
             "chat.reject-next" => self.decide_first(cx, Decision::Deny { reason: None }),
+            "chat.attach-image" => self.attach_image_via_path(cx),
+            "chat.paste-image" => self.paste_image_from_clipboard(cx),
+            "chat.remove-image" => self.remove_image(),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -1537,6 +2180,10 @@ impl View for ChatView {
         }
         if let Some(path) = value.get("add_file").and_then(|v| v.as_str()) {
             self.request_add_file(cx, path.to_string());
+            return;
+        }
+        if let Some(path) = value.get("attach_image_path").and_then(|v| v.as_str()) {
+            self.request_attach_image_path(cx, path.to_string());
             return;
         }
         if let Some(profile) = value.get("set_profile").and_then(|v| v.as_str()) {
@@ -1562,6 +2209,16 @@ impl View for ChatView {
                     self.more_before = snapshot.more_before;
                     self.running.clear();
                     self.snapshot = Some(snapshot.clone());
+                    // A reset drops any history request and invalidates cached transcript
+                    // previews, so a stale tag or a late decode from before this reset can
+                    // never surface against the new content. The compose job is left running:
+                    // it belongs to the draft, which a transcript reset does not touch.
+                    self.history_tag = None;
+                    self.history_failed = false;
+                    self.invalidate_preview_jobs();
+                    self.raster_cache.clear();
+                    self.raster_cache_order.clear();
+                    self.enlarged = None;
                     self.rebuild_transcript();
                 }
                 ChatPush::Record { record } => self.apply_record_push(record),
@@ -1608,6 +2265,12 @@ impl View for ChatView {
         }
         if Some(tag) == self.watch_tag {
             self.watch_tag = None;
+            if let ClientResult::Err { error } = result {
+                cx.act(Action::Notice {
+                    level: NoticeLevel::Error,
+                    text: error.to_string(),
+                });
+            }
             return;
         }
         if let Some((profile_tag, profile)) = self.pending_profile.clone()
@@ -1664,16 +2327,61 @@ impl View for ChatView {
         }
         if Some(tag) == self.history_tag {
             self.history_tag = None;
-            if let ClientResult::Ok {
-                value: ClientResponse::Records { records },
-            } = result
-            {
-                self.apply_history(records.clone());
+            match result {
+                ClientResult::Ok {
+                    value: ClientResponse::Records { records },
+                } => {
+                    self.apply_history(records.clone());
+                }
+                ClientResult::Err { error } => {
+                    // `more_before` stays as is, so the page can still be retried, but only
+                    // once the user deliberately asks again (see `maybe_load_more_history`).
+                    self.history_failed = true;
+                    cx.act(Action::Notice {
+                        level: NoticeLevel::Error,
+                        text: error.to_string(),
+                    });
+                }
+                ClientResult::Ok { .. } => {}
+            }
+            return;
+        }
+        if let Some(pending) = &self.pending_send
+            && tag == pending.tag
+        {
+            let pending_send = self.pending_send.take().expect("checked above");
+            match result {
+                ClientResult::Ok { .. } => {
+                    // Clear the chip only if it is still the image that was sent (it may
+                    // have been removed and replaced while the request was in flight), and
+                    // the draft only if it still matches exactly what was sent, so anything
+                    // typed in the meantime is never erased.
+                    if pending_send.image_id.is_none()
+                        || pending_send.image_id == self.active_compose_id
+                    {
+                        self.prompt.remove_image();
+                        self.active_compose_id = None;
+                    }
+                    if self.prompt.buffer.text() == pending_send.sent_text {
+                        self.prompt.buffer.set_text("");
+                    }
+                }
+                ClientResult::Err { error } => {
+                    // No automatic resend: the draft and the staged image both stay in
+                    // place so the user can retry.
+                    cx.act(Action::Notice {
+                        level: NoticeLevel::Error,
+                        text: error.to_string(),
+                    });
+                }
             }
         }
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)> {
+        // Drained on every draw, before anything else is laid out or painted; this only
+        // reads an already-computed channel, no I/O.
+        self.drain_image_jobs();
         let attention_item = self.current_attention_owned(cx);
         if let Some(item) = &attention_item {
             self.sync_attention_state(item);
@@ -1701,6 +2409,7 @@ impl View for ChatView {
         self.transcript_rows = layout.transcript;
         self.prompt_rows = layout.prompt.saturating_sub(1);
         self.sync_transcript_view();
+        self.ensure_visible_images_decoding();
         self.render_header(header_area, buf, cx.theme);
         self.render_transcript(transcript_area, buf, cx.theme);
         if let Some(item) = &attention_item {
@@ -1711,7 +2420,14 @@ impl View for ChatView {
             &attention_item,
             Some(item) if matches!(&item.body, AttentionBody::Question { allow_freeform: true, .. })
         );
-        self.render_prompt(prompt_area, buf, cx, question_free_text)
+        let cursor = self.render_prompt(prompt_area, buf, cx, question_free_text);
+        // RET-enlarge paints fitted to the whole pane, over the chat just drawn above; it
+        // never replaces this `render()`'s normal output, only overlays it for this frame.
+        if let Some(key) = self.enlarged {
+            self.render_enlarged(key, area, buf, color_capable(), cx.theme);
+            return None;
+        }
+        cursor
     }
 }
 
@@ -1977,6 +2693,7 @@ mod tests {
                     agent_chat: None,
                     message_start: true,
                     kind: LineKind::ToolFold,
+                    image: None,
                 });
             }
             view.tlines = tlines;
@@ -2554,9 +3271,20 @@ mod tests {
     fn pending_image_appears_in_the_title_without_taking_a_text_row() {
         let mut view = ChatView::new(ChatId::default());
         view.prompt.buffer.set_text("hello");
-        view.prompt.pending_image = Some(attachment::PendingImage {
+        view.prompt.pending_image = Some(crate::attachment::PendingImage {
             path: "/tmp/shot.png".into(),
             media_type: "image/png",
+            state: PendingImageState::Ready {
+                image: Part::Image {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                },
+                raster: Some(Raster {
+                    width: 1,
+                    height: 1,
+                    rgb: vec![0, 0, 0],
+                }),
+            },
         });
         let theme = Theme::default();
         let overview = Overview::default();
@@ -2573,9 +3301,10 @@ mod tests {
     fn pending_image_path_control_characters_do_not_reach_the_rendered_title() {
         let mut view = ChatView::new(ChatId::default());
         let path = "/tmp/\u{1b}evil\nname.png".to_string();
-        view.prompt.pending_image = Some(attachment::PendingImage {
+        view.prompt.pending_image = Some(crate::attachment::PendingImage {
             path: path.clone(),
             media_type: "image/png",
+            state: PendingImageState::Loading,
         });
         let theme = Theme::default();
         let overview = Overview::default();
@@ -2610,5 +3339,994 @@ mod tests {
             panic!("expected a cursor while editing and focused")
         };
         assert!(y < area.height);
+    }
+
+    fn record_at(seq: u64, at: u64, body: LogBody) -> LogRecord {
+        LogRecord {
+            v: 1,
+            seq,
+            at,
+            body,
+        }
+    }
+
+    fn message_record(seq: u64, at: u64, message: Message) -> LogRecord {
+        record_at(
+            seq,
+            at,
+            LogBody::Message {
+                turn: gakode_core::TurnId::new(),
+                message,
+            },
+        )
+    }
+
+    fn image_message(role: Role, media_type: &str, data: &str) -> Message {
+        Message {
+            role,
+            parts: vec![Part::Image {
+                media_type: media_type.to_string(),
+                data: data.to_string(),
+            }],
+        }
+    }
+
+    fn raster(width: u16, height: u16, rgb: Vec<u8>) -> Raster {
+        Raster { width, height, rgb }
+    }
+
+    /// The smallest valid PNG (1x1, 8-bit grayscale), so a staged image actually resolves
+    /// through the real `attachment::prepare` pipeline.
+    const TEST_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3A,
+        0x7E, 0x9B, 0x55, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x48, 0xAF, 0xA4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fn write_test_png(label: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "gakode-chatview-view-{label}-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, TEST_PNG).expect("write a real temp PNG fixture");
+        path.to_str().expect("utf-8 temp path").to_string()
+    }
+
+    /// Serializes every test in this binary that dispatches a real job through the
+    /// process-wide `image_job_semaphore()`, so they never contend with each other for its
+    /// two permits: held for a whole test's body (declared first, so it is released last).
+    fn semaphore_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// Polls `condition` until it is true or `timeout` elapses, instead of a fixed poll
+    /// count: each job may itself queue behind the shared semaphore and run a real helper
+    /// subprocess with its own multi-second timeout, so a short, fixed number of 1ms polls
+    /// can time out even though the job is still healthy.
+    async fn wait_until(timeout: std::time::Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if condition() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn apply_history_continues_from_seq_not_at_and_preserves_the_visible_anchor() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let mut initial = snapshot(
+            &chat,
+            vec![message_record(30, 999, text_message(Role::User, "page0"))],
+        );
+        initial.more_before = Some(30);
+        view.more_before = initial.more_before;
+        view.snapshot = Some(initial);
+        view.rebuild_transcript();
+        assert_eq!(view.transcript.cursor().line, 0);
+
+        view.apply_history(vec![message_record(
+            20,
+            111,
+            text_message(Role::User, "page1"),
+        )]);
+
+        assert_eq!(
+            view.more_before,
+            Some(20),
+            "continuation must use seq (20), not at (111)"
+        );
+        let seqs: Vec<u64> = view
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, vec![20, 30]);
+        // The previously visible line (page0, at line 0 before this page loaded) keeps its
+        // cursor position, shifted down by the one newly prepended line, instead of the
+        // viewport jumping to show the new top; with only two lines total the viewport (far
+        // taller here) shows everything, so the top stays at 0.
+        assert_eq!(view.transcript.cursor().line, 1);
+        assert_eq!(view.transcript_top, 0);
+    }
+
+    #[test]
+    fn apply_history_anchor_stays_properly_scrolled_when_more_content_than_fits() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let records: Vec<LogRecord> = (100..110u64)
+            .map(|seq| message_record(seq, seq, text_message(Role::User, "line")))
+            .collect();
+        let mut initial = snapshot(&chat, records);
+        initial.more_before = Some(100);
+        view.more_before = initial.more_before;
+        view.snapshot = Some(initial);
+        view.rebuild_transcript();
+        view.transcript_rows = 3;
+        view.transcript.set_cursor(Pos { line: 0, col: 0 });
+        view.transcript_top = 0;
+
+        view.apply_history(vec![message_record(
+            50,
+            50,
+            text_message(Role::User, "older"),
+        )]);
+
+        assert_eq!(view.transcript.cursor().line, 1);
+        assert_eq!(view.transcript_top, 1);
+        assert!(view.transcript_top <= view.tlines.len() - view.transcript_rows as usize);
+    }
+
+    #[test]
+    fn apply_history_drops_overlap_by_seq() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let mut initial = snapshot(
+            &chat,
+            vec![message_record(30, 30, text_message(Role::User, "keep"))],
+        );
+        initial.more_before = Some(30);
+        view.more_before = initial.more_before;
+        view.snapshot = Some(initial);
+        view.rebuild_transcript();
+
+        // The page claims an already-covered seq (35) alongside a genuinely older one (25);
+        // only the older one may be kept.
+        view.apply_history(vec![
+            message_record(25, 25, text_message(Role::User, "older")),
+            message_record(35, 35, text_message(Role::User, "overlap")),
+        ]);
+
+        let seqs: Vec<u64> = view
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, vec![25, 30]);
+    }
+
+    #[test]
+    fn apply_history_clears_more_before_on_an_empty_page() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        view.more_before = Some(30);
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![message_record(30, 30, text_message(Role::User, "x"))],
+        ));
+        view.rebuild_transcript();
+
+        view.apply_history(Vec::new());
+
+        assert_eq!(view.more_before, None);
+        assert_eq!(view.snapshot.as_ref().unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn apply_history_clears_more_before_on_a_nonadvancing_page() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let mut initial = snapshot(
+            &chat,
+            vec![message_record(30, 30, text_message(Role::User, "x"))],
+        );
+        initial.more_before = Some(30);
+        view.more_before = initial.more_before;
+        view.snapshot = Some(initial);
+        view.rebuild_transcript();
+
+        // A page that fails to move past the current boundary must stop pagination instead
+        // of looping forever.
+        view.apply_history(vec![message_record(
+            30,
+            30,
+            text_message(Role::User, "repeat"),
+        )]);
+
+        assert_eq!(view.more_before, None);
+        assert_eq!(view.snapshot.as_ref().unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn history_pages_use_seq_not_at_across_three_pages_with_a_concurrent_push() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let mut initial = snapshot(
+            &chat,
+            vec![message_record(30, 999, text_message(Role::User, "page0"))],
+        );
+        initial.more_before = Some(30);
+        view.more_before = initial.more_before;
+        view.snapshot = Some(initial);
+        view.rebuild_transcript();
+
+        view.apply_history(vec![message_record(
+            20,
+            111,
+            text_message(Role::User, "page1"),
+        )]);
+        assert_eq!(view.more_before, Some(20));
+
+        // A concurrent live push arrives between pages; it must not disturb pagination.
+        view.apply_record_push(&message_record(
+            31,
+            31,
+            text_message(Role::User, "live-between"),
+        ));
+
+        view.apply_history(vec![message_record(
+            10,
+            222,
+            text_message(Role::User, "page2"),
+        )]);
+        assert_eq!(view.more_before, Some(10));
+
+        view.apply_history(vec![message_record(
+            1,
+            333,
+            text_message(Role::User, "page3"),
+        )]);
+        assert_eq!(view.more_before, Some(1));
+
+        let seqs: Vec<u64> = view
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .records
+            .iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 10, 20, 30, 31]);
+        let unique: HashSet<u64> = seqs.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            5,
+            "no seq was lost or duplicated across the walk"
+        );
+    }
+
+    #[test]
+    fn tool_result_on_a_newer_page_is_reconciled_once_the_call_arrives_via_history() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let call = ToolCall {
+            id: CallId::new(),
+            provider_id: "1".into(),
+            name: "read_file".into(),
+            args: serde_json::json!({"path": "a.rs"}),
+        };
+        let output = message_record(
+            5,
+            5,
+            Message {
+                role: Role::User,
+                parts: vec![Part::ToolOutput {
+                    call_id: call.id.clone(),
+                    provider_id: "1".into(),
+                    result: ToolResult::text("done"),
+                }],
+            },
+        );
+        view.snapshot = Some(snapshot(&chat, vec![output]));
+        view.expanded.insert(call.id.clone());
+        view.rebuild_transcript();
+        assert!(view.tlines.iter().all(|l| l.call.is_none()));
+
+        let call_record = message_record(
+            1,
+            1,
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::ToolCall { call: call.clone() }],
+            },
+        );
+        view.apply_history(vec![call_record]);
+
+        let fold_lines: Vec<&TLine> = view
+            .tlines
+            .iter()
+            .filter(|l| l.call.as_ref() == Some(&call.id))
+            .collect();
+        assert!(fold_lines.iter().any(|l| l.text.contains("status: Ok")));
+        assert!(!view.joined_text.contains("(running)"));
+    }
+
+    #[test]
+    fn late_job_completion_after_a_reset_is_discarded() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        let stale_generation = view.generation;
+        view.invalidate_preview_jobs();
+        assert_ne!(view.generation, stale_generation);
+
+        view.image_tx
+            .try_send(ImageJobResult {
+                kind: ImageJobKind::Thumbnail {
+                    key,
+                    generation: stale_generation,
+                },
+                result: Ok(Prepared {
+                    image: None,
+                    raster: Some(raster(1, 1, vec![1, 2, 3])),
+                }),
+            })
+            .expect("channel has room");
+        view.drain_image_jobs();
+
+        assert!(
+            !view.raster_cache.contains_key(&key),
+            "a stale generation's result must not be cached"
+        );
+    }
+
+    #[test]
+    fn matching_generation_results_are_applied() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        let generation = view.generation;
+        view.image_tx
+            .try_send(ImageJobResult {
+                kind: ImageJobKind::Thumbnail { key, generation },
+                result: Ok(Prepared {
+                    image: None,
+                    raster: Some(raster(1, 1, vec![9, 8, 7])),
+                }),
+            })
+            .expect("channel has room");
+        view.drain_image_jobs();
+
+        assert_eq!(
+            view.raster_cache.get(&key),
+            Some(&Some(raster(1, 1, vec![9, 8, 7])))
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_does_not_abort_the_compose_job_so_the_draft_can_still_be_sent() {
+        let _lock = semaphore_test_lock().lock().await;
+        let mut view = ChatView::new(ChatId::new());
+        let path = write_test_png("reset-keeps-compose");
+        assert!(view.prompt.begin_attach_path(path.clone()));
+        view.start_compose_job(Source::Path(path.clone()));
+        assert!(view.compose_job.is_some());
+
+        view.invalidate_preview_jobs();
+        assert!(
+            view.compose_job.is_some(),
+            "a reset must not abort the compose job"
+        );
+
+        let resolved = wait_until(std::time::Duration::from_secs(10), || {
+            view.drain_image_jobs();
+            view.compose_job.is_none()
+        })
+        .await;
+        assert!(resolved, "the compose job must still finish");
+        assert!(matches!(
+            view.prompt.pending_image.as_ref().map(|i| &i.state),
+            Some(PendingImageState::Ready { .. })
+        ));
+        assert!(view.can_submit());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn removing_and_reattaching_ignores_a_stale_compose_result_for_the_old_slot() {
+        let mut view = ChatView::new(ChatId::new());
+        assert!(view.prompt.begin_attach_path("/tmp/old.png".to_string()));
+        view.next_compose_id += 1;
+        let old_id = view.next_compose_id;
+        view.active_compose_id = Some(old_id);
+
+        view.remove_image();
+        assert!(view.active_compose_id.is_none());
+
+        assert!(view.prompt.begin_attach_path("/tmp/new.png".to_string()));
+        view.next_compose_id += 1;
+        let new_id = view.next_compose_id;
+        view.active_compose_id = Some(new_id);
+
+        view.image_tx
+            .try_send(ImageJobResult {
+                kind: ImageJobKind::Compose(old_id),
+                result: Ok(Prepared {
+                    image: Some(Part::Image {
+                        media_type: "image/png".into(),
+                        data: "OLD".into(),
+                    }),
+                    raster: None,
+                }),
+            })
+            .expect("channel has room");
+        view.drain_image_jobs();
+        assert!(
+            matches!(
+                view.prompt.pending_image.as_ref().map(|i| &i.state),
+                Some(PendingImageState::Loading)
+            ),
+            "a stale result for the old slot must be ignored"
+        );
+
+        view.image_tx
+            .try_send(ImageJobResult {
+                kind: ImageJobKind::Compose(new_id),
+                result: Ok(Prepared {
+                    image: Some(Part::Image {
+                        media_type: "image/png".into(),
+                        data: "NEW".into(),
+                    }),
+                    raster: None,
+                }),
+            })
+            .expect("channel has room");
+        view.drain_image_jobs();
+        match view.prompt.pending_image.as_ref().map(|i| &i.state) {
+            Some(PendingImageState::Ready {
+                image: Part::Image { data, .. },
+                ..
+            }) => {
+                assert_eq!(data, "NEW");
+            }
+            other => panic!("expected a Ready image with data \"NEW\", got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_visible_images_decoding_skips_a_visible_key_when_no_permit_is_free() {
+        let _lock = semaphore_test_lock().lock().await;
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![message_record(
+                1,
+                1,
+                image_message(Role::Assistant, "image/png", "AAAA"),
+            )],
+        ));
+        view.rebuild_transcript();
+
+        // Held exclusively via `semaphore_test_lock`, so both permits should already be free;
+        // still wait with a generous deadline rather than assuming the very first try succeeds,
+        // in case a just-finished job's permit release is still in flight.
+        let mut acquired: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> = None;
+        wait_until(std::time::Duration::from_secs(10), || {
+            if let (Ok(a), Ok(b)) = (
+                image_job_semaphore().try_acquire_owned(),
+                image_job_semaphore().try_acquire_owned(),
+            ) {
+                acquired = Some((a, b));
+                true
+            } else {
+                false
+            }
+        })
+        .await;
+        let (permit_a, permit_b) =
+            acquired.expect("both permits never became free at once within the deadline");
+
+        view.ensure_visible_images_decoding();
+        assert!(view.thumbnail_jobs.is_empty());
+
+        drop(permit_a);
+        drop(permit_b);
+        view.ensure_visible_images_decoding();
+        assert_eq!(view.thumbnail_jobs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aborting_a_thumbnail_job_before_its_first_poll_still_releases_the_permit() {
+        let _lock = semaphore_test_lock().lock().await;
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![message_record(
+                1,
+                1,
+                image_message(Role::Assistant, "image/png", "AAAA"),
+            )],
+        ));
+        view.rebuild_transcript();
+
+        let before = image_job_semaphore().available_permits();
+        view.ensure_visible_images_decoding();
+        assert_eq!(view.thumbnail_jobs.len(), 1);
+        assert_eq!(
+            image_job_semaphore().available_permits(),
+            before - 1,
+            "dispatch must hold a permit for the new job"
+        );
+
+        // No `.await` has happened since `tokio::spawn` above, so the task has never been
+        // polled; aborting it here exercises that exact race.
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        let handle = view
+            .thumbnail_jobs
+            .remove(&key)
+            .expect("the job was just dispatched");
+        handle.abort();
+
+        let released = wait_until(std::time::Duration::from_secs(10), || {
+            image_job_semaphore().available_permits() == before
+        })
+        .await;
+        assert!(
+            released,
+            "an abort before the task's first poll must still release its permit"
+        );
+    }
+
+    #[test]
+    fn cache_raster_never_evicts_a_protected_key_for_another_entry() {
+        let mut view = ChatView::new(ChatId::new());
+        let first_key = ImageKey {
+            seq: 0,
+            part: 0,
+            content: None,
+        };
+        for seq in 0..8u64 {
+            let key = ImageKey {
+                seq,
+                part: 0,
+                content: None,
+            };
+            view.cache_raster(key, Some(raster(1, 1, vec![1, 2, 3])), &[]);
+        }
+        assert_eq!(view.raster_cache.len(), 8);
+
+        let ninth = ImageKey {
+            seq: 9,
+            part: 0,
+            content: None,
+        };
+        view.cache_raster(ninth, Some(raster(1, 1, vec![9, 9, 9])), &[first_key]);
+        assert!(
+            view.raster_cache.contains_key(&first_key),
+            "a protected key must survive eviction for a new entry"
+        );
+        assert_eq!(view.raster_cache.len(), 8);
+
+        let all_cached: Vec<ImageKey> = view.raster_cache_order.iter().cloned().collect();
+        let tenth = ImageKey {
+            seq: 10,
+            part: 0,
+            content: None,
+        };
+        view.cache_raster(tenth, Some(raster(1, 1, vec![10, 10, 10])), &all_cached);
+        assert!(
+            !view.raster_cache.contains_key(&tenth),
+            "with every cached entry protected, the new result must be dropped rather than \
+             grow past the cap"
+        );
+        assert_eq!(view.raster_cache.len(), 8);
+    }
+
+    #[test]
+    fn ensure_visible_images_decoding_never_exceeds_eight_active_among_visible_images() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let records: Vec<LogRecord> = (0..10u64)
+            .map(|seq| {
+                message_record(
+                    seq,
+                    seq,
+                    image_message(Role::Assistant, "image/png", "AAAA"),
+                )
+            })
+            .collect();
+        view.snapshot = Some(snapshot(&chat, records));
+        view.rebuild_transcript();
+        view.transcript_rows = 1000;
+        view.transcript_top = 0;
+
+        let visible = view.visible_image_keys();
+        assert_eq!(visible.len(), 10, "all ten images must be in the viewport");
+        for &key in visible.iter().take(8) {
+            view.cache_raster(key, Some(raster(1, 1, vec![0, 0, 0])), &[]);
+        }
+
+        // With eight already active (cached), redrawing must never dispatch the other two,
+        // instead of re-queuing them (and evicting a visible entry) on every pass.
+        for _ in 0..5 {
+            view.drain_image_jobs();
+            view.ensure_visible_images_decoding();
+            assert!(
+                view.thumbnail_jobs.is_empty(),
+                "the two remaining visible images must stay on the text fallback, not retried"
+            );
+            assert_eq!(view.raster_cache.len(), 8);
+        }
+    }
+
+    #[test]
+    fn visible_image_keys_includes_a_key_whose_caption_row_is_scrolled_off() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![message_record(
+                1,
+                1,
+                image_message(Role::Assistant, "image/png", "AAAA"),
+            )],
+        ));
+        view.rebuild_transcript();
+        view.transcript_top = 1;
+        view.transcript_rows = 6;
+
+        assert_eq!(view.visible_image_keys().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pasting_an_image_path_starts_its_compose_job() {
+        let _lock = semaphore_test_lock().lock().await;
+        let mut view = ChatView::new(ChatId::new());
+        let path = write_test_png("paste-starts-compose");
+
+        view.handle_pasted_text(&path);
+        assert!(matches!(
+            view.prompt.pending_image.as_ref().map(|i| &i.state),
+            Some(PendingImageState::Loading)
+        ));
+        assert!(view.compose_job.is_some());
+
+        let resolved = wait_until(std::time::Duration::from_secs(10), || {
+            view.drain_image_jobs();
+            view.compose_job.is_none()
+        })
+        .await;
+        assert!(resolved, "the compose job must still finish");
+        assert!(matches!(
+            view.prompt.pending_image.as_ref().map(|i| &i.state),
+            Some(PendingImageState::Ready { .. })
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pasting_plain_text_does_not_start_a_compose_job() {
+        let mut view = ChatView::new(ChatId::new());
+        view.handle_pasted_text("hello");
+        assert!(view.compose_job.is_none());
+        assert!(view.prompt.pending_image.is_none());
+    }
+
+    #[test]
+    fn raster_cache_is_bounded_to_eight_entries_oldest_evicted_first() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        for i in 0..10u64 {
+            let key = ImageKey {
+                seq: i,
+                part: 0,
+                content: None,
+            };
+            view.cache_raster(key, Some(raster(1, 1, vec![i as u8, 0, 0])), &[]);
+        }
+        assert_eq!(view.raster_cache.len(), 8);
+        assert!(!view.raster_cache.contains_key(&ImageKey {
+            seq: 0,
+            part: 0,
+            content: None
+        }));
+        assert!(!view.raster_cache.contains_key(&ImageKey {
+            seq: 1,
+            part: 0,
+            content: None
+        }));
+        assert!(view.raster_cache.contains_key(&ImageKey {
+            seq: 9,
+            part: 0,
+            content: None
+        }));
+    }
+
+    #[test]
+    fn raster_cache_counts_negative_results_toward_the_bound() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        for i in 0..8u64 {
+            view.cache_raster(
+                ImageKey {
+                    seq: i,
+                    part: 0,
+                    content: None,
+                },
+                None,
+                &[],
+            );
+        }
+        view.cache_raster(
+            ImageKey {
+                seq: 100,
+                part: 0,
+                content: None,
+            },
+            Some(raster(1, 1, vec![1, 2, 3])),
+            &[],
+        );
+        assert_eq!(view.raster_cache.len(), 8);
+        assert!(!view.raster_cache.contains_key(&ImageKey {
+            seq: 0,
+            part: 0,
+            content: None
+        }));
+    }
+
+    #[test]
+    fn two_chats_with_the_same_seq_paint_their_own_cached_colors() {
+        let chat_a = ChatId::from("chat-a-same-seq");
+        let chat_b = ChatId::from("chat-b-same-seq");
+        let mut view_a = ChatView::new(chat_a.clone());
+        let mut view_b = ChatView::new(chat_b.clone());
+        view_a.snapshot = Some(snapshot(
+            &chat_a,
+            vec![message_record(
+                1,
+                1,
+                image_message(Role::Assistant, "image/png", "AAAA"),
+            )],
+        ));
+        view_b.snapshot = Some(snapshot(
+            &chat_b,
+            vec![message_record(
+                1,
+                1,
+                image_message(Role::Assistant, "image/png", "BBBB"),
+            )],
+        ));
+        view_a.rebuild_transcript();
+        view_b.rebuild_transcript();
+
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        view_a.cache_raster(key, Some(raster(1, 1, vec![255, 0, 0])), &[]);
+        view_b.cache_raster(key, Some(raster(1, 1, vec![0, 0, 255])), &[]);
+
+        let theme = Theme::default();
+        let line_a = view_a.image_row_line(key, 1, 10, true, &theme);
+        let line_b = view_b.image_row_line(key, 1, 10, true, &theme);
+        assert_eq!(line_a.spans[0].style.fg, Some(Color::Rgb(255, 0, 0)));
+        assert_eq!(line_b.spans[0].style.fg, Some(Color::Rgb(0, 0, 255)));
+    }
+
+    #[tokio::test]
+    async fn bounded_decode_count_stays_at_one_job_across_many_live_deltas() {
+        let _lock = semaphore_test_lock().lock().await;
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![message_record(
+                1,
+                1,
+                image_message(Role::Assistant, "image/png", "AAAA"),
+            )],
+        ));
+        view.rebuild_transcript();
+
+        view.ensure_visible_images_decoding();
+        assert_eq!(view.thumbnail_jobs.len(), 1);
+
+        for _ in 0..20 {
+            view.apply_live_push(&LiveEvent::TextDelta { text: "x".into() });
+            view.ensure_visible_images_decoding();
+            assert_eq!(
+                view.thumbnail_jobs.len(),
+                1,
+                "a still-pending key must not be re-dispatched"
+            );
+        }
+
+        let resolved = wait_until(std::time::Duration::from_secs(10), || {
+            view.drain_image_jobs();
+            view.thumbnail_jobs.is_empty()
+        })
+        .await;
+        assert!(
+            resolved,
+            "the one job must have resolved (even to a negative result, with no helper here)"
+        );
+        assert_eq!(view.raster_cache.len(), 1);
+    }
+
+    #[test]
+    fn image_row_line_paints_rgb_colors_from_a_cached_raster() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        // A 10x12 raster matching the box exactly (width 10, the fixed 12px paint height):
+        // scale_to_fit then maps 1:1, so row 1 (pixel rows 0 and 1) samples exactly the
+        // raster's own row 0 (red) and row 1 (blue), with no nearest-neighbor rounding.
+        let mut rgb = vec![0u8; 10 * 12 * 3];
+        for x in 0..10usize {
+            rgb[x * 3..x * 3 + 3].copy_from_slice(&[255, 0, 0]);
+            let row1 = (10 + x) * 3;
+            rgb[row1..row1 + 3].copy_from_slice(&[0, 0, 255]);
+        }
+        view.cache_raster(key, Some(raster(10, 12, rgb)), &[]);
+        let theme = Theme::default();
+        let line = view.image_row_line(key, 1, 10, true, &theme);
+        assert_eq!(line.spans.len(), 10);
+        for span in &line.spans {
+            assert_eq!(span.style.fg, Some(Color::Rgb(255, 0, 0)));
+            assert_eq!(span.style.bg, Some(Color::Rgb(0, 0, 255)));
+            assert_eq!(span.content.as_ref(), "▀");
+        }
+    }
+
+    #[test]
+    fn tiny_pane_and_disabled_color_both_fall_back_to_safe_text() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        view.cache_raster(key, Some(raster(4, 4, vec![100; 4 * 4 * 3])), &[]);
+        let theme = Theme::default();
+
+        let tiny = view.image_row_line(key, 1, 3, true, &theme);
+        assert!(tiny.spans[0].content.contains("preview unavailable"));
+        assert!(tiny.spans[0].style.fg != Some(Color::Rgb(100, 100, 100)));
+
+        let no_color = view.image_row_line(key, 1, 60, false, &theme);
+        assert!(no_color.spans[0].content.contains("preview unavailable"));
+    }
+
+    #[test]
+    fn missing_and_unavailable_rasters_show_distinct_safe_labels() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        let loading_key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        let failed_key = ImageKey {
+            seq: 2,
+            part: 0,
+            content: None,
+        };
+        view.cache_raster(failed_key, None, &[]);
+        let theme = Theme::default();
+
+        let loading = view.image_row_line(loading_key, 1, 60, true, &theme);
+        assert!(loading.spans[0].content.contains("loading preview"));
+
+        let failed = view.image_row_line(failed_key, 1, 60, true, &theme);
+        assert!(failed.spans[0].content.contains("preview unavailable"));
+    }
+
+    #[test]
+    fn render_enlarged_paints_more_cells_than_the_inline_thumbnail() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        view.cache_raster(key, Some(raster(40, 40, vec![200; 40 * 40 * 3])), &[]);
+        let theme = Theme::default();
+
+        let inline_count: usize = (1..=6u8)
+            .map(|row| {
+                let line = view.image_row_line(key, row, 60, true, &theme);
+                line.spans
+                    .iter()
+                    .filter(|s| s.content.as_ref() == "▀")
+                    .count()
+            })
+            .sum();
+
+        let enlarged_area = Rect::new(0, 0, 60, 24);
+        let mut buf = Buffer::empty(enlarged_area);
+        view.render_enlarged(key, enlarged_area, &mut buf, true, &theme);
+        let enlarged_count = (0..enlarged_area.width)
+            .flat_map(|x| (0..enlarged_area.height).map(move |y| (x, y)))
+            .filter(|&(x, y)| buf.cell((x, y)).map(|c| c.symbol() == "▀").unwrap_or(false))
+            .count();
+
+        assert!(
+            enlarged_count > inline_count,
+            "enlarging to the full pane must paint more cells than the 6-row inline thumbnail \
+             ({inline_count} vs {enlarged_count})"
+        );
+    }
+
+    #[test]
+    fn render_enlarged_falls_back_safely_without_color_or_a_cached_raster() {
+        let chat = ChatId::new();
+        let view = ChatView::new(chat);
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 60, 24);
+
+        let mut buf = Buffer::empty(area);
+        view.render_enlarged(key, area, &mut buf, false, &theme);
+        assert!(
+            !(0..area.width)
+                .flat_map(|x| (0..area.height).map(move |y| (x, y)))
+                .any(|(x, y)| buf.cell((x, y)).map(|c| c.symbol() == "▀").unwrap_or(false))
+        );
+    }
+
+    // Send/response/enlarge flows need `Cx`, which cannot be constructed outside
+    // gakode-tui, so those paths are tested via Harness in tests/behavior.rs instead.
+
+    #[test]
+    fn cannot_submit_while_an_image_is_still_loading() {
+        let mut view = ChatView::new(ChatId::default());
+        assert!(
+            view.prompt
+                .begin_attach_path("/tmp/loading.png".to_string())
+        );
+        assert!(!view.can_submit());
     }
 }

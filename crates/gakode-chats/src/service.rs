@@ -6,16 +6,26 @@ use std::time::Duration;
 use async_trait::async_trait;
 use gakode_contracts::{
     Attention, AttentionBody, ChatChange, ChatPush, ChatSnapshot, ChatState, ChatStore,
-    ChatSummary, Chats, Decision, EngineKind, Engines, LiveEvent, LogBody, LogRecord, Message,
-    ModelRegistry, NewChat, Part, Projects, Role, ServiceError, SettingsHandle, SpawnAgent,
-    SubagentReport, TaskBoard, ToolCtx, ToolGateway, ToolStatus, TurnOutcome, WorkerRequest,
+    ChatSummary, Chats, ClientResponse, ClientResult, Decision, EngineKind, Engines, LiveEvent,
+    LogBody, LogRecord, Message, ModelRegistry, NewChat, Part, Projects, Push, Role, ServerFrame,
+    ServiceError, SettingsHandle, SpawnAgent, SubagentReport, TaskBoard, ToolCtx, ToolGateway,
+    ToolStatus, TurnOutcome, WorkerRequest, WorkerResponse,
 };
-use gakode_core::{AttentionId, ChatId, ProjectId};
+use gakode_core::{AttentionId, ChatId, MAX_FRAME, ProjectId};
+use serde::Serialize;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{ChatCell, ChatData, Queued, TurnDone, new_cell};
 use crate::recovery;
+
+/// The longest contiguous newest suffix of a watch/history page must fit this many bytes as
+/// a serialized JSON array - brackets, separating commas and all - before the full response
+/// (that array plus everything else actually sent) is checked against `MAX_FRAME`.
+const RECORDS_BUDGET: usize = 8 * 1024 * 1024;
+/// Bytes reserved for the response outside the records array itself (snapshot metadata plus
+/// the protocol envelope), so a page is only ever allowed to use `MAX_FRAME - ENVELOPE_RESERVE`.
+const ENVELOPE_RESERVE: usize = 64 * 1024;
 
 pub struct ChatDeps {
     pub settings: Arc<SettingsHandle>,
@@ -127,10 +137,10 @@ impl ChatService {
         let mut guard = cell.data.lock().unwrap();
         let record = self.deps.store.append(chat, body).map_err(crate::io_err)?;
         guard.cached_seq = record.seq;
-        drop(guard);
         let _ = cell.push.send(ChatPush::Record {
             record: record.clone(),
         });
+        drop(guard);
         Ok(record)
     }
 
@@ -153,17 +163,20 @@ impl ChatService {
         }
     }
 
-    /// Runs the store's blocking file read on a blocking-pool thread, so a long log never
-    /// stalls the async runtime.
-    async fn read_blocking(&self, chat: &ChatId) -> Result<Vec<LogRecord>, ServiceError> {
+    /// Runs the store's blocking file read, and `page` on what it returned, on a blocking-pool
+    /// thread, so neither a long log nor measuring large records ever stalls the async runtime.
+    async fn read_blocking<T: Send + 'static>(
+        &self,
+        chat: &ChatId,
+        page: impl FnOnce(Vec<LogRecord>) -> Result<T, ServiceError> + Send + 'static,
+    ) -> Result<T, ServiceError> {
         let store = self.deps.store.clone();
         let chat = chat.clone();
-        tokio::task::spawn_blocking(move || store.read(&chat))
+        tokio::task::spawn_blocking(move || page(store.read(&chat).map_err(crate::io_err)?))
             .await
             .map_err(|e| ServiceError::Failed {
                 message: format!("store read task panicked: {e}"),
             })?
-            .map_err(crate::io_err)
     }
 
     fn overlay_attention(&self, summary: &mut ChatSummary) {
@@ -531,13 +544,26 @@ impl Chats for ChatService {
                 t.cancel();
             }
         }
+
+        // A stop ticket for each affected project (only those that actually lose a chat here)
+        // is captured now, before any EndChat call below.
+        let mut tickets: HashMap<ProjectId, Option<(u64, u64)>> = HashMap::new();
+        for (_, project, _) in &targets {
+            tickets
+                .entry(project.clone())
+                .or_insert_with(|| self.deps.projects.idle_ticket(project));
+        }
+
         for (id, _, _) in &targets {
             self.chats.write().unwrap().remove(id);
             self.auto_edit.lock().unwrap().remove(id);
         }
+
+        let mut cleanup_confirmed: HashMap<ProjectId, bool> =
+            tickets.keys().cloned().map(|p| (p, true)).collect();
         for (id, project, _) in &targets {
-            let _ = self.deps.store.delete(id);
-            let _ = self
+            let persisted = self.deps.store.delete(id).is_ok();
+            let response = self
                 .deps
                 .projects
                 .worker(
@@ -547,8 +573,31 @@ impl Chats for ChatService {
                     CancellationToken::new(),
                 )
                 .await;
+            // An ambiguous (non-`Done`) or failed reply means this chat's cleanup is not
+            // confirmed, so its project must not be offered for an idle stop below.
+            let confirmed = persisted && matches!(response, Ok(WorkerResponse::Done));
+            if !confirmed {
+                cleanup_confirmed.insert(project.clone(), false);
+            }
         }
         self.refresh_summaries();
+
+        // Only once every removed chat's own cleanup for a project is confirmed, and only
+        // while holding the chats map's read guard (never across an await), claim an idle stop
+        // for a project that now has no surviving chat left at all - idle or recovered.
+        for (project, ticket) in tickets {
+            let Some(ticket) = ticket else { continue };
+            if !cleanup_confirmed.get(&project).copied().unwrap_or(false) {
+                continue;
+            }
+            let chats = self.chats.read().unwrap();
+            let survives = chats
+                .values()
+                .any(|cell| cell.data.lock().unwrap().project == project);
+            if !survives {
+                let _ = self.deps.projects.stop_if_idle(&project, ticket);
+            }
+        }
         Ok(())
     }
 
@@ -582,28 +631,45 @@ impl Chats for ChatService {
             )
         };
 
-        let records = self.read_blocking(chat).await?;
-        let records: Vec<_> = records
-            .into_iter()
-            .filter(|r| r.seq <= cached_seq)
-            .collect();
-        let total = records.len();
-        let start = total.saturating_sub(limit);
-        let slice = records[start..].to_vec();
-        let more_before = if start > 0 {
-            slice.first().map(|r| r.seq)
-        } else {
-            None
-        };
+        let svc = self.arc();
+        let id = chat.clone();
+        let snapshot = self
+            .read_blocking(chat, move |mut records| {
+                records.retain(|r| r.seq <= cached_seq);
+                let total = records.len();
+                let capped = records.split_off(total.saturating_sub(limit));
 
-        self.overlay_attention(&mut summary);
-        let snapshot = ChatSnapshot {
-            summary,
-            records: slice,
-            more_before,
-            live_text,
-            live_reasoning,
-        };
+                svc.overlay_attention(&mut summary);
+                // Measured with an empty records array first, so the real snapshot metadata
+                // (summary, live strings, more_before) and the real protocol envelope this
+                // page is actually sent in both count towards the frame budget, on every page,
+                // not just an oversized one.
+                let mut snapshot = ChatSnapshot {
+                    summary,
+                    records: Vec::new(),
+                    more_before: None,
+                    live_text,
+                    live_reasoning,
+                };
+                let empty_envelope = serialized_len(&ServerFrame::Push {
+                    push: Push::Chat {
+                        chat: id,
+                        item: ChatPush::Reset {
+                            snapshot: snapshot.clone(),
+                        },
+                    },
+                })?;
+
+                let bounded = bound_page(capped, empty_envelope)?;
+                snapshot.more_before = if bounded.len() < total {
+                    bounded.first().map(|r| r.seq)
+                } else {
+                    None
+                };
+                snapshot.records = bounded;
+                Ok(snapshot)
+            })
+            .await?;
         Ok((snapshot, rx))
     }
 
@@ -614,13 +680,22 @@ impl Chats for ChatService {
         limit: usize,
     ) -> Result<Vec<LogRecord>, ServiceError> {
         self.cell(chat).ok_or(ServiceError::NotFound)?;
-        let records = self.read_blocking(chat).await?;
-        let mut out: Vec<LogRecord> = records.into_iter().filter(|r| r.seq < before).collect();
-        if out.len() > limit {
-            let start = out.len() - limit;
-            out = out.split_off(start);
-        }
-        Ok(out)
+        self.read_blocking(chat, move |mut records| {
+            records.retain(|r| r.seq < before);
+            let capped = records.split_off(records.len().saturating_sub(limit));
+            // The same frame-bounded trimming as subscribe(), measured against the real
+            // `ChatHistory` wire response (just the outer envelope here; no snapshot metadata).
+            let empty_envelope = serialized_len(&ServerFrame::Response {
+                id: 0,
+                result: ClientResult::Ok {
+                    value: ClientResponse::Records {
+                        records: Vec::new(),
+                    },
+                },
+            })?;
+            bound_page(capped, empty_envelope)
+        })
+        .await
     }
 
     async fn run_subagent(
@@ -747,7 +822,7 @@ impl Chats for ChatService {
         let text = match &outcome {
             TurnOutcome::Failed { message } => message.clone(),
             _ => self
-                .read_blocking(&sub_id)
+                .read_blocking(&sub_id, Ok)
                 .await
                 .ok()
                 .and_then(|records| {
@@ -888,6 +963,82 @@ impl Chats for ChatService {
 
 fn is_spawn_agent(name: &str) -> bool {
     name.rsplit("__").next() == Some("spawn_agent")
+}
+
+/// The length of `value` as JSON, without holding a serialized copy of it in memory.
+fn serialized_len(value: &impl Serialize) -> Result<usize, ServiceError> {
+    struct Counter(usize);
+
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|e| ServiceError::Failed {
+        message: format!("failed to measure a chat page: {e}"),
+    })?;
+    Ok(counter.0)
+}
+
+/// Trims `records` (already filtered by seq and capped by count, chronological ascending,
+/// newest last) to the newest ones that `page_len` allows in one response.
+fn bound_page(
+    mut records: Vec<LogRecord>,
+    empty_envelope: usize,
+) -> Result<Vec<LogRecord>, ServiceError> {
+    let kept = page_len(empty_envelope, records.iter().rev().map(serialized_len))?;
+    Ok(records.split_off(records.len() - kept))
+}
+
+/// How many of the newest records, given their serialized `sizes` newest first, make up the
+/// longest suffix whose own JSON array bytes - "[r1,r2,...]", punctuation included - fit in
+/// `RECORDS_BUDGET`, while keeping the real response (that suffix embedded in the actual wire
+/// structure, which takes `empty_envelope` bytes with an empty records array) within
+/// `MAX_FRAME - ENVELOPE_RESERVE`. When not even the single newest record clears the ordinary
+/// budget, it is still sent alone if the real response fits the frame; otherwise this returns
+/// `ServiceError::Invalid` rather than an empty page that would disguise the overflow.
+///
+/// `sizes` is consumed lazily and never past the first record that does not fit, because
+/// measuring a record costs as much as serializing it.
+fn page_len(
+    empty_envelope: usize,
+    sizes: impl Iterator<Item = Result<usize, ServiceError>>,
+) -> Result<usize, ServiceError> {
+    let frame_budget = MAX_FRAME.saturating_sub(ENVELOPE_RESERVE);
+    if empty_envelope > frame_budget {
+        return Err(ServiceError::Invalid {
+            message: "chat page metadata alone exceeds the maximum frame size".into(),
+        });
+    }
+
+    let mut array_bytes = 2usize; // "[" + "]"
+    let mut kept = 0;
+    for size in sizes {
+        let candidate_array = array_bytes + size? + usize::from(kept > 0);
+        let fits_frame = empty_envelope - 2 + candidate_array <= frame_budget;
+        if fits_frame && candidate_array <= RECORDS_BUDGET {
+            array_bytes = candidate_array;
+            kept += 1;
+            continue;
+        }
+        if kept > 0 {
+            break;
+        }
+        if fits_frame {
+            return Ok(1);
+        }
+        return Err(ServiceError::Invalid {
+            message: "chat record too large to deliver in one page".into(),
+        });
+    }
+    Ok(kept)
 }
 
 fn state_group(state: &ChatState) -> u8 {
@@ -1195,5 +1346,49 @@ mod tests {
         }
         finish_child(&svc, &engine, &id).await;
         assert!(svc.running_subagents.lock().unwrap().is_empty());
+    }
+
+    // Yields the given sizes, then fails the test if one more is asked for.
+    fn no_more_than(sizes: Vec<usize>) -> impl Iterator<Item = Result<usize, ServiceError>> {
+        sizes.into_iter().map(Ok).chain(std::iter::from_fn(|| {
+            panic!("measured a record past the one that ended the page")
+        }))
+    }
+
+    #[test]
+    fn page_len_stops_measuring_at_the_first_record_that_does_not_fit() {
+        const MIB: usize = 1024 * 1024;
+
+        assert_eq!(page_len(100, no_more_than(vec![3 * MIB; 3])).unwrap(), 2);
+        assert_eq!(page_len(100, no_more_than(vec![9 * MIB])).unwrap(), 1);
+        assert!(matches!(
+            page_len(100, no_more_than(vec![17 * MIB])),
+            Err(ServiceError::Invalid { .. })
+        ));
+        assert!(matches!(
+            page_len(17 * MIB, no_more_than(vec![])),
+            Err(ServiceError::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn page_len_honours_both_budgets_to_the_byte() {
+        // "[" + 4 MiB + "," + rest + "]" is exactly 8 MiB, then one byte more.
+        let half = 4 * 1024 * 1024;
+        let sizes = |rest| [half, rest].into_iter().map(Ok);
+        assert_eq!(page_len(100, sizes(half - 3)).unwrap(), 2);
+        assert_eq!(page_len(100, sizes(half - 2)).unwrap(), 1);
+
+        // 16 MiB minus the 64 KiB reserve leaves 16_711_680 bytes for the whole response.
+        let single = |size| std::iter::once(Ok(size));
+        assert_eq!(page_len(100, single(16_711_580)).unwrap(), 1);
+        assert!(page_len(100, single(16_711_581)).is_err());
+        assert_eq!(page_len(16_711_680, std::iter::empty()).unwrap(), 0);
+        assert!(page_len(16_711_681, std::iter::empty()).is_err());
+    }
+
+    #[test]
+    fn serialized_len_counts_escaped_json_bytes() {
+        assert_eq!(serialized_len(&"a\"\n\u{e9}").unwrap(), 9);
     }
 }

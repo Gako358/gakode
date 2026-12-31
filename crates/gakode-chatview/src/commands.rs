@@ -32,6 +32,9 @@ pub const BINDINGS: &[(&str, &str, &str)] = &[
     ("e A", "Next agent", "chat.next-agent"),
     ("e t", "Automatic edits", "chat.toggle-auto-edit"),
     ("e @", "Add file to prompt", "chat.add-file"),
+    ("e i", "Attach image", "chat.attach-image"),
+    ("e v", "Paste clipboard image", "chat.paste-image"),
+    ("e x", "Remove image", "chat.remove-image"),
     ("e y", "Approve all", "chat.approve-all"),
     ("e Y", "Approve and remember", "chat.approve-and-remember"),
     ("e j", "Reject next", "chat.reject-next"),
@@ -205,5 +208,52 @@ mod tests {
     #[test]
     fn open_last_or_new_without_a_project_shows_the_no_project_notice() {
         assert!(shows_no_project_notice(open_last_or_new));
+    }
+
+    #[test]
+    fn image_bindings_are_registered_without_colliding_with_existing_keys() {
+        let image_commands = ["chat.attach-image", "chat.paste-image", "chat.remove-image"];
+        for command in image_commands {
+            assert!(
+                BINDINGS.iter().any(|(_, _, c)| *c == command),
+                "missing binding for {command}"
+            );
+        }
+        let mut keys: Vec<&str> = BINDINGS.iter().map(|(keys, _, _)| *keys).collect();
+        let before = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), before, "duplicate key binding in BINDINGS");
+    }
+
+    #[test]
+    fn every_existing_binding_is_still_present() {
+        let expected = [
+            "chat.open-last-or-new",
+            "chat.new",
+            "chat.new-lead-github",
+            "chat.pick-agent-private",
+            "chat.stop",
+            "chat.toggle-window",
+            "chat.find",
+            "chat.rename",
+            "chat.compact",
+            "chat.delete",
+            "chat.delete-and-new",
+            "chat.profile",
+            "chat.agent",
+            "chat.next-agent",
+            "chat.toggle-auto-edit",
+            "chat.add-file",
+            "chat.approve-all",
+            "chat.approve-and-remember",
+            "chat.reject-next",
+        ];
+        for command in expected {
+            assert!(
+                BINDINGS.iter().any(|(_, _, c)| *c == command),
+                "missing pre-existing binding for {command}"
+            );
+        }
     }
 }

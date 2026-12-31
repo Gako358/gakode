@@ -197,7 +197,7 @@ Known limits: the first build may be slow depending on what is already in `targe
 | `SPC p p`, `p r`, `p d`, `p c` | Switch project; add directory; discover projects; clean missing |
 | `SPC p b`, `SPC TAB` | Chats and terminals of current project |
 | `SPC p f`, `p w`, `SPC SPC`, `SPC f f`, `f g` | Find file in Neovim (current / split); search text |
-| `SPC e E`, `e R`, `e S` | Open project unjailed; restart project worker; project status |
+| `SPC e E`, `e R`, `e S` | Open project unjailed; restart project worker; global status (`p` filter current project, `i` diagnostics, `RET` open target in split, `q`/`Esc` close) |
 | `C-w` + `s v c o h j k l w m` | Vim window split, close, only, focus, maximize |
 | `SPC w` + `m r t v h > < + -` | Maximize, rotate, transpose, flip, resize |
 | `SPC Backspace`, `SPC k p` | Close window; close other windows of current project |
@@ -211,8 +211,9 @@ Known limits: the first build may be slow depending on what is already in `targe
 | `SPC e k`, `e K` | Delete chat; delete and start new |
 | `SPC e m`, `e a`, `e A`, `e t`, `e @` | Switch profile; switch/next agent; toggle auto-edits; add file |
 | `SPC e y`, `e Y`, `e j` | Approve all; approve and remember; reject next |
+| `SPC e i`, `e v`, `e x` | Attach image by path; paste clipboard image (Wayland PNG); remove staged image |
 | Prompt: `i`, `RET` (Normal), `C-RET`, `C-c C-c`, `C-x C-e` | Write; send; send; stop; edit prompt in Neovim |
-| Transcript: `TAB`, `]]`, `[[`, `gx` | Fold tool call; next/prev message; open file |
+| Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Fold tool call; next/prev message; open file; enlarge image (`q`/`Esc` restores) |
 | `SPC t t`, `t n`, `t o`, `t p`, `t v` | Terminal: toggle, new, split, floating, Neovim |
 | `SPC t l`, `t f`, `t b`, `t r`, `t k` | Terminal: list, next, previous, rename, send interrupt (`C-c`) |
 
@@ -231,7 +232,9 @@ Known limits: the first build may be slow depending on what is already in `targe
 
 - **Jail scope**: Jailed projects run inside `bubblewrap` with only the project root (must be strictly below `$HOME` and not inside a dot-directory), a per-session `/tmp`, and read-only `/nix/store` mounted. Host `$HOME`, `~/.ssh`, `~/.local/state/gakode/credentials.json`, and the daemon socket are not visible inside the jail, and `.git/config` and `.git/hooks` are read-only. Jailed workers still share network access (`--share-net`) and can reach configured host MCP servers (`nix`, `gh`, `git`, `bus`, `docker`), so treat untrusted code with care.
 - **New repositories inside the jail**: in a project that has no `.git` at launch, a jailed agent can run `git init` and add remotes; those remotes are then treated as the project's own and grant GitHub/git access from the next session onward, up to whatever the `gh` login can see. This is accepted and only closed for repositories that already have a `.git` at launch.
+- **Sandbox lifetime**: Deleting a project's last chat (`SPC e k`) checks once, right then, whether its jailed worker is idle, and if so releases that project's Bubblewrap session; the project stays registered and visible as Closed, and reopening it starts a fresh worker. If other work is still running at that moment — for example a call from a turn that was just cancelled, or a background shell command — the worker keeps running until an ordinary close or restart (`SPC e R`). Deleting one of several chats only cleans up that chat and its descendants, and `SPC e K` (delete and start new) still creates its replacement safely.
 - **Unjailed projects**: Opening a project unjailed (`SPC e E` or `U` on a failed project) requires explicit confirmation and gives agents your full filesystem, credentials, and daemon socket access. Use unjailed mode only for trusted projects.
+- **Chat images**: `SPC e i` enters an image path, `SPC e v` pastes a clipboard PNG (Wayland), and `SPC e x` removes the staged image; `RET` on an inline image enlarges it in place (`q`/`Esc` restores). Staged and decoded images are capped at 5 MiB, 8192 px per side, and 16,777,216 pixels total; oversized or malformed images are rejected before sending. Original (not thumbnail) image bytes are sent in provider requests and kept in stored chat history like any other message.
 - **Approvals and automatic edits**: Tools default to `ask` unless allowed by policy (`DEFAULT_ALLOW` read-only tools are confined to the project root). Automatic edits (`SPC e t`) are off for every new chat, apply only to file writes inside the project root, and prompt for confirmation in unjailed projects.
 - **Secrets**: Never put API keys in Nix expressions or `config.json` directly (Nix-managed configs are world-readable in `/nix/store`). Use `gakode login` (writes to `~/.local/state/gakode/credentials.json` under `0700` state dirs) or `apiKeyFile` pointing to a secret path outside `/nix/store`.
 - **Git and PR confirmations**: Committing directly on `main`/`master`/`trunk`, discarding changes, force-pushing with `--force-with-lease`, removing worktrees, and submitting PR approvals or change requests all require explicit confirmation before executing.

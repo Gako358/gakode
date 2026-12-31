@@ -1,7 +1,116 @@
-use gakode_tui::Registry;
+use std::str::FromStr;
+
+use gakode_contracts::ClientRequest;
+use gakode_core::{InputEvent, Key};
+use gakode_tui::{App, Registry, ViewSpec};
+
+const README: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
 
 #[test]
 fn register_does_not_panic_on_duplicate_bindings() {
     let mut r = Registry::new();
     gakode_views::register(&mut r);
+}
+
+fn app_with_our_bindings() -> App {
+    let mut r = Registry::new();
+    gakode_views::register(&mut r);
+    let leader = Key::from_str("C-SPC").expect("C-SPC parses");
+    App::new(r, ViewSpec::overview(), 80, 24, leader).expect("app starts")
+}
+
+fn press(app: &mut App, token: &str) {
+    let key = Key::from_str(token).unwrap_or_else(|_| panic!("invalid key token: {token}"));
+    app.handle_input(InputEvent::Key { key });
+}
+
+/// `Registry`'s own lookups (`matches`/`global_fn`/`create`) are `pub(crate)` to
+/// `gakode_tui`, so this crate's tests have no API to list or query the real bindings
+/// directly; `register_does_not_panic_on_duplicate_bindings` above already catches a
+/// literal key-sequence collision via `Registry::bind`'s own panic. These two drive a real
+/// `App` built from our `Registry` instead, to confirm `e S` actually dispatches
+/// `project.status` and lowercase `e s` is not taken, without that introspection API.
+#[test]
+fn e_capital_s_dispatches_project_status() {
+    let mut app = app_with_our_bindings();
+    press(&mut app, "SPC");
+    press(&mut app, "e");
+    press(&mut app, "S");
+    let outbox = app.take_outbox();
+    assert!(
+        outbox
+            .iter()
+            .any(|(_, req)| matches!(req, ClientRequest::Status)),
+        "SPC e S must dispatch project.status, which requests Status"
+    );
+    assert!(app.has_float(), "SPC e S opens the status float");
+}
+
+#[test]
+fn lowercase_e_s_is_not_bound_in_this_crate() {
+    let mut app = app_with_our_bindings();
+    press(&mut app, "SPC");
+    press(&mut app, "e");
+    press(&mut app, "s");
+    let outbox = app.take_outbox();
+    assert!(
+        !outbox
+            .iter()
+            .any(|(_, req)| matches!(req, ClientRequest::Status)),
+        "lowercase e s must not trigger project.status"
+    );
+    assert!(!app.has_float(), "lowercase e s must not open a float");
+}
+
+/// The README checks below only compare against these literal strings, not against the
+/// real `Registry` (see the comment above `e_capital_s_dispatches_project_status`).
+#[test]
+fn readme_documents_the_global_status_keys() {
+    assert!(
+        README.contains("`SPC e E`, `e R`, `e S`"),
+        "README must still list the e S binding"
+    );
+    assert!(
+        README.contains("`p` filter current project"),
+        "README must document the status float's p key"
+    );
+    assert!(
+        README.contains("`i` diagnostics"),
+        "README must document the status float's i key"
+    );
+    assert!(
+        README.contains("`RET` open target in split"),
+        "README must document RET opening the target in a split"
+    );
+}
+
+#[test]
+fn readme_documents_the_image_keys_and_limits() {
+    assert!(
+        README.contains("`SPC e i`, `e v`, `e x`"),
+        "README must document the attach/paste/remove image bindings"
+    );
+    assert!(
+        README.contains("RET` on image"),
+        "README must document RET enlarging an inline image"
+    );
+    assert!(
+        README.contains("5 MiB")
+            && README.contains("8192 px")
+            && README.contains("16,777,216 pixels"),
+        "README must document the image size limits"
+    );
+    assert!(
+        README.contains("provider requests") && README.contains("stored chat history"),
+        "README must document that original images reach providers and stored history"
+    );
+}
+
+#[test]
+fn readme_documents_the_last_chat_sandbox_release_rule() {
+    assert!(
+        README.contains("Sandbox lifetime")
+            && README.contains("releases that project's Bubblewrap session"),
+        "README must document that deleting the last chat releases the idle sandbox"
+    );
 }

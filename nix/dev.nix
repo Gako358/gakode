@@ -1,7 +1,13 @@
 { self, ... }:
 {
   perSystem =
-    { pkgs, lib, ... }:
+    {
+      pkgs,
+      lib,
+      imageHelperPath,
+      wlPastePath,
+      ...
+    }:
     let
       # Stands in for `programs.gakode.package` while evaluating the real
       # home-manager module below, so that evaluation never forces a build of
@@ -91,6 +97,8 @@
 
           (
             export PATH="${cargoToolsPath}:$PATH"
+            export GAKODE_IMAGE_HELPER="${imageHelperPath}"
+            export GAKODE_WL_PASTE="${wlPastePath}"
             cd "$repo" || exit 1
             cargo build --locked --target-dir "$repo/target" -p gakode --bin gakode -p gakode-worker --bin gakode-worker
           )

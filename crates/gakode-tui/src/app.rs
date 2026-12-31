@@ -1551,6 +1551,10 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
                     }
                 }
             }
+            // A view-local completion elsewhere (e.g. an image decode) calling
+            // `request_redraw` wakes this branch so the loop draws once more without
+            // any new input, push or response, and without polling on a timer.
+            _ = crate::REDRAW.notified() => {}
         }
 
         if app.exit.is_none() {
@@ -1602,12 +1606,13 @@ mod tests {
         App, TerminalGuard, TerminalIo, leave_with_best_effort, load_terminal_leader,
         translate_event,
     };
-    use crate::view::{Capture, Cx, Handled, Registry, RenderCx, View, ViewSpec};
+    use crate::view::{Action, Capture, Cx, Handled, Place, Registry, RenderCx, View, ViewSpec};
     use gakode_contracts::{ClientRequest, ClientResponse, ClientResult};
-    use gakode_core::{InputEvent, Key, TermId};
+    use gakode_core::{InputEvent, Key, KeyCode, TermId};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use serde_json::Value;
+    use std::cell::RefCell;
     use std::str::FromStr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -2400,6 +2405,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_loop_enqueues_before_the_post_input_draw() {
+        let _run_loop = RUN_LOOP.lock().await;
         assert!(
             RUN_LOOP_ORDER_STATE
                 .set(Arc::new(Mutex::new(RunLoopOrderState::default())))
@@ -2416,8 +2422,14 @@ mod tests {
         check_order(&state, true).await;
     }
 
-    async fn check_order(state: &Arc<Mutex<RunLoopOrderState>>, detach: bool) {
-        let dir = unique_dir("run-loop-order");
+    /// `REDRAW` is process-wide, so two concurrent `run_loop`s would steal each other's wakes.
+    static RUN_LOOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A client of a daemon that never replies, so nothing it sends can drive a frame.
+    async fn connect_to_silent_daemon(
+        name: &str,
+    ) -> (crate::client::Client, tokio::task::JoinHandle<()>) {
+        let dir = unique_dir(name);
         let socket_path = dir.join("daemon.sock");
         let _ = std::fs::remove_file(&socket_path);
         let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind test socket");
@@ -2439,7 +2451,6 @@ mod tests {
                 .await
                 .expect("write welcome");
 
-            // Withhold every reply so only input can drive frames.
             while gakode_core::read_frame::<gakode_contracts::ClientFrame, _>(&mut read_half)
                 .await
                 .expect("read frame")
@@ -2452,9 +2463,14 @@ mod tests {
             state_dir: dir.clone(),
             runtime_dir: dir,
         };
-        let mut client = crate::client::Client::connect(&paths)
+        let client = crate::client::Client::connect(&paths)
             .await
             .expect("handshake should succeed");
+        (client, server)
+    }
+
+    async fn check_order(state: &Arc<Mutex<RunLoopOrderState>>, detach: bool) {
+        let (mut client, server) = connect_to_silent_daemon("run-loop-order").await;
         let hook_state = state.clone();
         client.enqueue_hook = Some(Arc::new(move |req| {
             let event = match req {
@@ -2516,5 +2532,209 @@ mod tests {
             .await
             .expect("server should not hang")
             .expect("server task panicked");
+    }
+
+    thread_local! {
+        /// Everything the scripted views of the current test saw, in order. Thread-local
+        /// because `Registry::view` takes a plain `fn` pointer and each test drives its app
+        /// on one thread.
+        static SCRIPT_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn log(event: String) {
+        SCRIPT_LOG.with_borrow_mut(|events| events.push(event));
+    }
+
+    fn take_log() -> Vec<String> {
+        SCRIPT_LOG.take()
+    }
+
+    fn scripted_spec(name: &str) -> ViewSpec {
+        ViewSpec {
+            kind: "scripted".to_string(),
+            arg: Value::from(name),
+        }
+    }
+
+    /// `home` opens float `a`, which stacks float `b`; `home` and `b` also prompt.
+    fn scripted_actions(name: &str, key: Key) -> Vec<Action> {
+        let open = |name: &str, place| Action::Open {
+            spec: scripted_spec(name),
+            place,
+        };
+        match (name, key.code) {
+            ("home", KeyCode::Char('a')) => vec![open("a", Place::Float)],
+            ("a", KeyCode::Char('b')) => vec![open("b", Place::Float)],
+            ("b", KeyCode::Enter) => vec![Action::CloseWindow, open("split", Place::Split)],
+            ("home" | "b", KeyCode::Char('p')) => vec![Action::Prompt {
+                label: "path".to_string(),
+                initial: String::new(),
+                run: Box::new(|text| {
+                    vec![Action::Message {
+                        value: serde_json::json!({ "path": text }),
+                    }]
+                }),
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    struct ScriptedView {
+        name: String,
+    }
+
+    impl View for ScriptedView {
+        fn spec(&self) -> ViewSpec {
+            scripted_spec(&self.name)
+        }
+        fn title(&self) -> String {
+            self.name.clone()
+        }
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+        fn open(&mut self, _cx: &mut Cx) {
+            log(format!("open {}", self.name));
+        }
+        fn close(&mut self, _cx: &mut Cx) {
+            log(format!("close {}", self.name));
+        }
+        fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+            let InputEvent::Key { key } = ev else {
+                return Handled::No;
+            };
+            for action in scripted_actions(&self.name, *key) {
+                cx.act(action);
+            }
+            Handled::Yes
+        }
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn message(&mut self, value: Value, _cx: &mut Cx) {
+            if let Some(path) = value.get("path") {
+                log(format!("message {} {path}", self.name));
+            }
+        }
+        fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            log(format!("draw {}", self.name));
+            None
+        }
+    }
+
+    /// An app showing the scripted `home` view, with its opening already logged and taken.
+    fn scripted_app() -> App {
+        take_log();
+        let mut registry = Registry::new();
+        registry.view("scripted", |arg| {
+            Box::new(ScriptedView {
+                name: arg.as_str().expect("scripted view name").to_string(),
+            })
+        });
+        let app = App::new(
+            registry,
+            scripted_spec("home"),
+            80,
+            24,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("scripted view registered");
+        assert_eq!(take_log(), ["open home"]);
+        app
+    }
+
+    fn press(app: &mut App, keys: &[&str]) {
+        for key in keys {
+            app.handle_input(InputEvent::Key {
+                key: Key::from_str(key).unwrap(),
+            });
+        }
+    }
+
+    /// `request_redraw` must wake the idle loop exactly once per call, and the loop must
+    /// not draw at all while idle otherwise (no polling timer).
+    #[tokio::test]
+    async fn request_redraw_wakes_the_idle_loop_without_polling() {
+        let _run_loop = RUN_LOOP.lock().await;
+        let (client, server) = connect_to_silent_daemon("redraw-wake").await;
+        let app = scripted_app();
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(8);
+        let (_resize_tx, resize_rx) = tokio::sync::mpsc::channel(8);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test backend");
+
+        // Waits for a first draw, then long enough for any further one to show up.
+        async fn settled_draws() -> Vec<String> {
+            let mut draws = Vec::new();
+            while draws.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                draws = take_log();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            draws.extend(take_log());
+            draws
+        }
+        let script = async move {
+            assert_eq!(
+                settled_draws().await,
+                ["draw home"],
+                "only the initial draw"
+            );
+            for _ in 0..2 {
+                crate::request_redraw();
+                assert_eq!(settled_draws().await, ["draw home"], "one draw per wake");
+            }
+            drop(input_tx);
+        };
+        let (exit, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                super::run_loop(&mut terminal, client, app, input_rx, resize_rx),
+                script
+            )
+        })
+        .await
+        .expect("every wake should draw and run_loop should not hang");
+        assert_eq!(
+            exit.expect("run_loop should not fail"),
+            super::Exit::Disconnected
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server should not hang")
+            .expect("server task panicked");
+    }
+
+    /// `b` emits the `[CloseWindow, Open(Split)]` pair the status float uses for RET.
+    #[test]
+    fn close_window_then_open_split_from_a_stacked_float_closes_only_that_float() {
+        let mut app = scripted_app();
+        press(&mut app, &["a", "b"]);
+        assert_eq!(take_log(), ["open a", "open b"]);
+        assert_eq!((app.pane_count(), app.floats.len()), (1, 2));
+
+        press(&mut app, &["RET"]);
+        assert_eq!(take_log(), ["close b", "open split"]);
+        assert_eq!((app.pane_count(), app.floats.len()), (2, 1));
+        assert_eq!(app.floats[0].spec(), scripted_spec("a"));
+    }
+
+    #[test]
+    fn a_prompts_message_action_returns_to_the_view_that_opened_it() {
+        let mut app = scripted_app();
+        press(&mut app, &["p"]);
+        assert_eq!(app.floats.len(), 1, "the prompt should open as a float");
+        press(&mut app, &["x", "RET"]);
+        assert_eq!(take_log(), ["message home \"x\""]);
+        assert_eq!(app.floats.len(), 0, "the prompt should close itself on RET");
+
+        press(&mut app, &["a", "b", "p"]);
+        assert_eq!(take_log(), ["open a", "open b"]);
+        assert_eq!(app.floats.len(), 3);
+        press(&mut app, &["y", "RET"]);
+        assert_eq!(take_log(), ["message b \"y\""]);
+        assert_eq!(app.floats.len(), 2, "only the prompt should close");
     }
 }

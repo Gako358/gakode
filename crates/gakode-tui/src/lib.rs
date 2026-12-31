@@ -19,3 +19,11 @@ pub use view::{
 
 #[cfg(any(test, feature = "testing"))]
 pub use harness::Harness;
+
+static REDRAW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Wakes the running UI loop to draw immediately, without a polling timer; the next
+/// iteration of `run_loop`'s `tokio::select!` picks it up alongside its other events.
+pub fn request_redraw() {
+    REDRAW.notify_one();
+}

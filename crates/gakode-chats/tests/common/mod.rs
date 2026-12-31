@@ -1,12 +1,16 @@
 #![allow(dead_code)]
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use gakode_chats::ChatDeps;
 use gakode_contracts::testing::*;
 use gakode_contracts::*;
-use gakode_core::ProjectId;
+use gakode_core::{ChatId, ProjectId};
 use serde_json::json;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 pub fn lead_agent() -> AgentDef {
     AgentDef {
@@ -246,6 +250,22 @@ pub fn make_deps_with_projects(
     native_turns: Vec<EngineStep>,
     claude_turns: Vec<EngineStep>,
 ) -> ChatDeps {
+    make_deps_with_projects_and_store(
+        settings,
+        projects,
+        MemoryStore::new(),
+        native_turns,
+        claude_turns,
+    )
+}
+
+pub fn make_deps_with_projects_and_store(
+    settings: Arc<SettingsHandle>,
+    projects: Arc<dyn Projects>,
+    store: Arc<dyn ChatStore>,
+    native_turns: Vec<EngineStep>,
+    claude_turns: Vec<EngineStep>,
+) -> ChatDeps {
     let gateway = FakeGateway::new(Vec::new(), |_call| ToolResult::text(""));
     let attention = FakeAttention::new();
     let info = model_info("fake", "model-a", EngineKind::Native);
@@ -255,7 +275,7 @@ pub fn make_deps_with_projects(
     let claude = FakeEngine::new(claude_turns) as Arc<dyn TurnEngine>;
     ChatDeps {
         settings,
-        store: MemoryStore::new(),
+        store,
         projects,
         gateway,
         attention,
@@ -385,5 +405,353 @@ pub async fn wait_for_turn_finished(rx: &mut tokio::sync::broadcast::Receiver<Ch
             Ok(_) => {}
             Err(_) => return,
         }
+    }
+}
+
+/// What a scripted `EndChat` should answer with, for L tests: a confirmed `Done`, a reply the
+/// production code cannot treat as a confirmation even though the call itself succeeded, or an
+/// outright failure.
+#[derive(Clone, Copy)]
+pub enum EndChatOutcome {
+    Done,
+    Ambiguous,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+struct Activity {
+    generation: u64,
+    epoch: u64,
+    live: bool,
+}
+
+/// One recorded `stop_if_idle` call: the project, the ticket it was called with, and whether
+/// it was the claim that won.
+pub type Claim = (ProjectId, (u64, u64), bool);
+
+/// A `Projects` double that tracks one `idle_ticket`/`stop_if_idle` generation+epoch per
+/// project, coalescing repeated or stale claims the same way the real implementation is
+/// contracted to (`stop_if_idle` claims a given (project, generation, epoch) at most once), so
+/// tests can assert on `successful_claims()`/`claims()` directly instead of relying on sleeps.
+pub struct LifecycleProjects {
+    projects: watch::Sender<Vec<ProjectSummary>>,
+    activity: Mutex<HashMap<ProjectId, Activity>>,
+    stopped: Mutex<HashSet<(ProjectId, u64, u64)>>,
+    requests: Mutex<Vec<WorkerRequest>>,
+    end_chat_outcomes: Mutex<HashMap<ChatId, EndChatOutcome>>,
+    claims: Mutex<Vec<Claim>>,
+    gate_chat: Mutex<Option<ChatId>>,
+    gate_entered: Notify,
+    gate_release: Notify,
+}
+
+impl LifecycleProjects {
+    pub fn new(projects: Vec<ProjectSummary>) -> Arc<Self> {
+        let activity = projects
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    Activity {
+                        generation: 1,
+                        epoch: 1,
+                        live: true,
+                    },
+                )
+            })
+            .collect();
+        let (tx, _rx) = watch::channel(projects);
+        Arc::new(Self {
+            projects: tx,
+            activity: Mutex::new(activity),
+            stopped: Mutex::new(HashSet::new()),
+            requests: Mutex::new(Vec::new()),
+            end_chat_outcomes: Mutex::new(HashMap::new()),
+            claims: Mutex::new(Vec::new()),
+            gate_chat: Mutex::new(None),
+            gate_entered: Notify::new(),
+            gate_release: Notify::new(),
+        })
+    }
+
+    pub fn requests(&self) -> Vec<WorkerRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn end_chat_ids(&self) -> Vec<ChatId> {
+        self.requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                WorkerRequest::EndChat { chat } => Some(chat),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn set_end_chat_outcome(&self, chat: ChatId, outcome: EndChatOutcome) {
+        self.end_chat_outcomes.lock().unwrap().insert(chat, outcome);
+    }
+
+    /// Simulates a non-cleanup worker admission (a new/resumed chat, a restart, ...) bumping
+    /// this project's activity epoch: a ticket captured before this call becomes stale.
+    pub fn bump_epoch(&self, project: &ProjectId) {
+        if let Some(a) = self.activity.lock().unwrap().get_mut(project) {
+            a.epoch += 1;
+        }
+    }
+
+    pub fn set_live(&self, project: &ProjectId, live: bool) {
+        if let Some(a) = self.activity.lock().unwrap().get_mut(project) {
+            a.live = live;
+        }
+    }
+
+    pub fn claims(&self) -> Vec<Claim> {
+        self.claims.lock().unwrap().clone()
+    }
+
+    pub fn successful_claims(&self) -> usize {
+        self.claims
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, claimed)| *claimed)
+            .count()
+    }
+
+    /// Makes `worker()` pause right before answering an `EndChat` for `chat`, until
+    /// `release_gate()` is called, so a test can inject work between this chat's cleanup and
+    /// `delete()`'s final survivor recheck without a sleep.
+    pub fn gate_end_chat(&self, chat: ChatId) {
+        *self.gate_chat.lock().unwrap() = Some(chat);
+    }
+
+    pub async fn wait_for_gate(&self) {
+        self.gate_entered.notified().await;
+    }
+
+    pub fn release_gate(&self) {
+        self.gate_release.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl Projects for LifecycleProjects {
+    fn watch(&self) -> watch::Receiver<Vec<ProjectSummary>> {
+        self.projects.subscribe()
+    }
+
+    async fn open(&self, root: PathBuf, _mode: OpenMode) -> Result<ProjectId, ServiceError> {
+        Ok(ProjectId::from_root(&root))
+    }
+
+    async fn close(&self, _id: &ProjectId) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn restart(&self, _id: &ProjectId) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn forget(&self, _id: &ProjectId) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn discover(&self) -> Result<Vec<PathBuf>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    async fn worker(
+        &self,
+        _id: &ProjectId,
+        req: WorkerRequest,
+        _progress: Option<mpsc::Sender<ToolProgress>>,
+        _cancel: CancellationToken,
+    ) -> Result<WorkerResponse, WorkerError> {
+        self.requests.lock().unwrap().push(req.clone());
+        let WorkerRequest::EndChat { chat } = &req else {
+            return Ok(WorkerResponse::Done);
+        };
+        let gated = *self.gate_chat.lock().unwrap() == Some(chat.clone());
+        if gated {
+            self.gate_entered.notify_one();
+            self.gate_release.notified().await;
+        }
+        match self.end_chat_outcomes.lock().unwrap().get(chat) {
+            Some(EndChatOutcome::Done) | None => Ok(WorkerResponse::Done),
+            Some(EndChatOutcome::Ambiguous) => Ok(WorkerResponse::Tool {
+                result: ToolResult::text(""),
+            }),
+            Some(EndChatOutcome::Failed) => Err(WorkerError::Crashed {
+                message: "end chat failed".into(),
+            }),
+        }
+    }
+
+    async fn ready(&self, _id: &ProjectId) -> Result<WorkerReady, WorkerError> {
+        Ok(WorkerReady {
+            protocol: 1,
+            tools: Vec::new(),
+            mcp: Vec::new(),
+            agents_md: Vec::new(),
+        })
+    }
+
+    fn set_client_env(&self, _env: BTreeMap<String, String>) {}
+
+    async fn shutdown(&self) {}
+
+    fn idle_ticket(&self, id: &ProjectId) -> Option<(u64, u64)> {
+        let activity = self.activity.lock().unwrap();
+        activity
+            .get(id)
+            .and_then(|a| a.live.then_some((a.generation, a.epoch)))
+    }
+
+    fn stop_if_idle(&self, id: &ProjectId, ticket: (u64, u64)) -> bool {
+        let matches_live = {
+            let activity = self.activity.lock().unwrap();
+            activity
+                .get(id)
+                .is_some_and(|a| a.live && (a.generation, a.epoch) == ticket)
+        };
+        let claimed = matches_live
+            && self
+                .stopped
+                .lock()
+                .unwrap()
+                .insert((id.clone(), ticket.0, ticket.1));
+        self.claims
+            .lock()
+            .unwrap()
+            .push((id.clone(), ticket, claimed));
+        claimed
+    }
+}
+
+/// A `ChatStore` double that delegates everything to `inner`, except that `delete()` fails
+/// (without touching the inner store) for chat IDs listed in `failing`, simulating a
+/// persistence failure during cleanup.
+pub struct FailingDeleteStore {
+    inner: Arc<dyn ChatStore>,
+    failing: Mutex<HashSet<ChatId>>,
+}
+
+impl FailingDeleteStore {
+    pub fn new(inner: Arc<dyn ChatStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            failing: Mutex::new(HashSet::new()),
+        })
+    }
+
+    pub fn fail_delete(&self, chat: ChatId) {
+        self.failing.lock().unwrap().insert(chat);
+    }
+}
+
+impl ChatStore for FailingDeleteStore {
+    fn create(&self, chat: &ChatId, body: LogBody) -> std::io::Result<LogRecord> {
+        self.inner.create(chat, body)
+    }
+
+    fn append(&self, chat: &ChatId, body: LogBody) -> std::io::Result<LogRecord> {
+        self.inner.append(chat, body)
+    }
+
+    fn read(&self, chat: &ChatId) -> std::io::Result<Vec<LogRecord>> {
+        self.inner.read(chat)
+    }
+
+    fn list(&self) -> std::io::Result<Vec<ChatId>> {
+        self.inner.list()
+    }
+
+    fn delete(&self, chat: &ChatId) -> std::io::Result<()> {
+        if self.failing.lock().unwrap().contains(chat) {
+            return Err(std::io::Error::other("simulated persistence failure"));
+        }
+        self.inner.delete(chat)
+    }
+
+    fn put_blob(&self, chat: &ChatId, data: &[u8]) -> std::io::Result<String> {
+        self.inner.put_blob(chat, data)
+    }
+
+    fn get_blob(&self, chat: &ChatId, sha: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.get_blob(chat, sha)
+    }
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// A `ChatStore` double that runs one-shot hooks inside its next `read()` or `append()`, so a
+/// test can place work at an exact point of the calling service without sleeping.
+pub struct HookedStore {
+    inner: Arc<dyn ChatStore>,
+    around_read: Mutex<Option<(Hook, Hook)>>,
+    before_append: Mutex<Option<Hook>>,
+}
+
+impl HookedStore {
+    pub fn new(inner: Arc<dyn ChatStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            around_read: Mutex::new(None),
+            before_append: Mutex::new(None),
+        })
+    }
+
+    pub fn hook_next_read(
+        &self,
+        before: impl FnOnce() + Send + 'static,
+        after: impl FnOnce() + Send + 'static,
+    ) {
+        *self.around_read.lock().unwrap() = Some((Box::new(before), Box::new(after)));
+    }
+
+    pub fn hook_next_append(&self, before: impl FnOnce() + Send + 'static) {
+        *self.before_append.lock().unwrap() = Some(Box::new(before));
+    }
+}
+
+impl ChatStore for HookedStore {
+    fn create(&self, chat: &ChatId, body: LogBody) -> std::io::Result<LogRecord> {
+        self.inner.create(chat, body)
+    }
+
+    fn append(&self, chat: &ChatId, body: LogBody) -> std::io::Result<LogRecord> {
+        let hook = self.before_append.lock().unwrap().take();
+        if let Some(before) = hook {
+            before();
+        }
+        self.inner.append(chat, body)
+    }
+
+    fn read(&self, chat: &ChatId) -> std::io::Result<Vec<LogRecord>> {
+        let hooks = self.around_read.lock().unwrap().take();
+        let Some((before, after)) = hooks else {
+            return self.inner.read(chat);
+        };
+        before();
+        let records = self.inner.read(chat);
+        after();
+        records
+    }
+
+    fn list(&self) -> std::io::Result<Vec<ChatId>> {
+        self.inner.list()
+    }
+
+    fn delete(&self, chat: &ChatId) -> std::io::Result<()> {
+        self.inner.delete(chat)
+    }
+
+    fn put_blob(&self, chat: &ChatId, data: &[u8]) -> std::io::Result<String> {
+        self.inner.put_blob(chat, data)
+    }
+
+    fn get_blob(&self, chat: &ChatId, sha: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.get_blob(chat, sha)
     }
 }

@@ -4,6 +4,8 @@ _: {
       pkgs,
       lib,
       rustSource,
+      imageHelperPath,
+      wlPastePath,
       ...
     }:
     let
@@ -35,6 +37,8 @@ _: {
               "gakode-worker"
             ];
             doCheck = false;
+            GAKODE_IMAGE_HELPER = imageHelperPath;
+            GAKODE_WL_PASTE = wlPastePath;
             meta = {
               description = "Terminal client, daemon and worker for agentic coding sessions";
               license = lib.licenses.mit;

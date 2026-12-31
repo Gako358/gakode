@@ -1,7 +1,25 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use gakode_contracts::{ChatState, ChatSummary, Overview, ProjectState, ProjectSummary};
-use gakode_core::ChatId;
+use gakode_core::{ChatId, sanitize};
+
+/// `sanitize` strips control characters but deliberately keeps `\n`/`\t` for callers that
+/// render multi-line text. Overview rows are always a single line, so any remaining
+/// newline/tab is flattened to a space on top of `sanitize`.
+pub(crate) fn single_line(s: &str) -> Cow<'_, str> {
+    let sanitized = sanitize(s);
+    if sanitized.contains(['\n', '\t']) {
+        Cow::Owned(
+            sanitized
+                .chars()
+                .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        sanitized
+    }
+}
 
 #[derive(Clone)]
 pub enum OverviewRow {
@@ -61,7 +79,10 @@ fn chat_key(c: &ChatSummary) -> u64 {
 
 /// Waiting rows first, then failed, running, idle; newest first inside each group. Sub-agents
 /// are nested directly under their parent chat (depth 1, 2, ...), not mixed into the top-level
-/// ordering, so a parent and its children always stay together.
+/// ordering, so a parent and its children always stay together. A chat whose declared parent
+/// is missing, or that only reaches itself through a cycle of `parent` links, is never dropped:
+/// once every reachable chat has been placed, whatever is left over is promoted to additional
+/// roots so every chat is reachable exactly once.
 pub fn build_rows(overview: &Overview) -> Vec<OverviewRow> {
     let mut children: HashMap<ChatId, Vec<ChatSummary>> = HashMap::new();
     let mut primaries: Vec<ChatSummary> = Vec::new();
@@ -74,6 +95,8 @@ pub fn build_rows(overview: &Overview) -> Vec<OverviewRow> {
             None => primaries.push(chat.clone()),
         }
     }
+
+    let mut visited: HashSet<ChatId> = HashSet::new();
 
     let mut top: Vec<OverviewRow> = overview
         .projects
@@ -97,12 +120,35 @@ pub fn build_rows(overview: &Overview) -> Vec<OverviewRow> {
         match row {
             OverviewRow::Chat { chat, depth } => {
                 let id = chat.id.clone();
+                visited.insert(id.clone());
                 rows.push(OverviewRow::Chat { chat, depth });
-                append_children(&mut rows, &id, depth + 1, &mut children);
+                append_children(&mut rows, &id, depth, &mut children, &mut visited);
             }
             other => rows.push(other),
         }
     }
+
+    let mut leftover: Vec<ChatSummary> = children
+        .values()
+        .flatten()
+        .filter(|c| !visited.contains(&c.id))
+        .cloned()
+        .collect();
+    leftover.sort_by(|a, b| {
+        chat_group(&a.state)
+            .cmp(&chat_group(&b.state))
+            .then_with(|| chat_key(b).cmp(&chat_key(a)))
+    });
+    for chat in leftover {
+        if visited.contains(&chat.id) {
+            continue;
+        }
+        let id = chat.id.clone();
+        visited.insert(id.clone());
+        rows.push(OverviewRow::Chat { chat, depth: 0 });
+        append_children(&mut rows, &id, 0, &mut children, &mut visited);
+    }
+
     rows
 }
 
@@ -111,19 +157,26 @@ fn append_children(
     parent: &ChatId,
     depth: u8,
     children: &mut HashMap<ChatId, Vec<ChatSummary>>,
+    visited: &mut HashSet<ChatId>,
 ) {
     let Some(mut kids) = children.remove(parent) else {
         return;
     };
+    kids.retain(|kid| !visited.contains(&kid.id));
     kids.sort_by(|a, b| {
         chat_group(&a.state)
             .cmp(&chat_group(&b.state))
             .then_with(|| chat_key(b).cmp(&chat_key(a)))
     });
+    let child_depth = depth.saturating_add(1);
     for kid in kids {
         let id = kid.id.clone();
-        rows.push(OverviewRow::Chat { chat: kid, depth });
-        append_children(rows, &id, depth + 1, children);
+        visited.insert(id.clone());
+        rows.push(OverviewRow::Chat {
+            chat: kid,
+            depth: child_depth,
+        });
+        append_children(rows, &id, child_depth, children, visited);
     }
 }
 
@@ -162,7 +215,7 @@ pub fn format_state(state: &ChatState) -> String {
         ChatState::WaitingAgents => "waiting agents".into(),
         ChatState::RateLimited { .. } => "rate limited".into(),
         ChatState::Compacting => "compacting".into(),
-        ChatState::Failed { message } => format!("failed: {message}"),
+        ChatState::Failed { message } => format!("failed: {}", single_line(message)),
         ChatState::Interrupted => "interrupted".into(),
     }
 }
@@ -170,9 +223,54 @@ pub fn format_state(state: &ChatState) -> String {
 pub fn format_project_state(state: &ProjectState) -> String {
     match state {
         ProjectState::Closed => "closed".into(),
-        ProjectState::Starting { detail, .. } => format!("starting: {detail}"),
+        ProjectState::Starting { detail, .. } => format!("starting: {}", single_line(detail)),
         ProjectState::Ready => "ready".into(),
-        ProjectState::Failed { failure } => format!("failed: {}", failure.message),
+        ProjectState::Failed { failure } => format!("failed: {}", single_line(&failure.message)),
+    }
+}
+
+/// Short, bounded-width state tag without the free-text detail embedded in
+/// `format_state`/`format_project_state`; pairs with `chat_state_detail`/
+/// `project_state_detail` so a long error can be placed last instead of clipping
+/// everything after it.
+pub(crate) fn chat_state_label(state: &ChatState) -> &'static str {
+    match state {
+        ChatState::Idle => "idle",
+        ChatState::Starting => "starting",
+        ChatState::Thinking => "thinking",
+        ChatState::Responding => "responding",
+        ChatState::Tool => "tool",
+        ChatState::WaitingApproval => "waiting approval",
+        ChatState::WaitingQuestion => "waiting question",
+        ChatState::WaitingAgents => "waiting agents",
+        ChatState::RateLimited { .. } => "rate limited",
+        ChatState::Compacting => "compacting",
+        ChatState::Failed { .. } => "failed",
+        ChatState::Interrupted => "interrupted",
+    }
+}
+
+pub(crate) fn chat_state_detail(state: &ChatState) -> Option<Cow<'_, str>> {
+    match state {
+        ChatState::Failed { message } => Some(single_line(message)),
+        _ => None,
+    }
+}
+
+pub(crate) fn project_state_label(state: &ProjectState) -> &'static str {
+    match state {
+        ProjectState::Closed => "closed",
+        ProjectState::Starting { .. } => "starting",
+        ProjectState::Ready => "ready",
+        ProjectState::Failed { .. } => "failed",
+    }
+}
+
+pub(crate) fn project_state_detail(state: &ProjectState) -> Option<Cow<'_, str>> {
+    match state {
+        ProjectState::Starting { detail, .. } => Some(single_line(detail)),
+        ProjectState::Failed { failure } => Some(single_line(&failure.message)),
+        _ => None,
     }
 }
 
@@ -215,7 +313,104 @@ pub fn project_state_kind(state: &ProjectState) -> StateKind {
 
 #[cfg(test)]
 mod tests {
+    use gakode_core::config::ModelRef;
+
     use super::*;
+
+    fn chat(id: &str, parent: Option<&str>, state: ChatState, updated: u64) -> ChatSummary {
+        ChatSummary {
+            id: id.into(),
+            project: "p-1".into(),
+            parent: parent.map(ChatId::from),
+            agent: "lead".into(),
+            profile: "github".into(),
+            model: ModelRef {
+                provider: "github-copilot".into(),
+                model: "gpt-6.3-astra".into(),
+            },
+            variant: None,
+            title: id.into(),
+            state,
+            step: None,
+            tasks_done: 0,
+            tasks_total: 0,
+            usage: gakode_contracts::Usage::default(),
+            context_percent: None,
+            cost_usd: None,
+            cost_estimated: false,
+            auto_edit: false,
+            queued: 0,
+            turn_started: None,
+            updated,
+        }
+    }
+
+    fn overview(chats: Vec<ChatSummary>) -> Overview {
+        Overview {
+            projects: vec![],
+            chats,
+            attention: vec![],
+            terminals: vec![],
+        }
+    }
+
+    fn chat_ids(rows: &[OverviewRow]) -> Vec<String> {
+        rows.iter()
+            .filter_map(|r| match r {
+                OverviewRow::Chat { chat, .. } => Some(chat.id.as_str().to_string()),
+                OverviewRow::Project(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_chat_with_a_missing_parent_becomes_a_root() {
+        let rows = build_rows(&overview(vec![chat(
+            "c-orphan",
+            Some("c-missing"),
+            ChatState::Idle,
+            1,
+        )]));
+        assert_eq!(chat_ids(&rows), vec!["c-orphan"]);
+    }
+
+    #[test]
+    fn a_two_cycle_of_parent_links_is_reachable_exactly_once() {
+        let rows = build_rows(&overview(vec![
+            chat("c-a", Some("c-b"), ChatState::Idle, 1),
+            chat("c-b", Some("c-a"), ChatState::Idle, 2),
+        ]));
+        let ids = chat_ids(&rows);
+        assert_eq!(ids.len(), 2, "both chats of the cycle appear, got {ids:?}");
+        assert!(ids.contains(&"c-a".to_string()));
+        assert!(ids.contains(&"c-b".to_string()));
+    }
+
+    #[test]
+    fn a_chat_that_is_its_own_parent_appears_once() {
+        let rows = build_rows(&overview(vec![chat(
+            "c-self",
+            Some("c-self"),
+            ChatState::Idle,
+            1,
+        )]));
+        assert_eq!(chat_ids(&rows), vec!["c-self"]);
+    }
+
+    #[test]
+    fn a_deep_chain_of_parents_keeps_every_chat_reachable() {
+        let mut chats = vec![chat("c-0", None, ChatState::Idle, 0)];
+        for i in 1..60u64 {
+            chats.push(chat(
+                &format!("c-{i}"),
+                Some(&format!("c-{}", i - 1)),
+                ChatState::Idle,
+                i,
+            ));
+        }
+        let rows = build_rows(&overview(chats));
+        assert_eq!(chat_ids(&rows).len(), 60);
+    }
 
     #[test]
     fn missing_cost_renders_as_dash() {
@@ -252,6 +447,59 @@ mod tests {
             cache_write: 0,
         };
         assert_eq!(format_tokens(&usage, Some(40)), "6.5k tok 40%");
+    }
+
+    #[test]
+    fn single_line_flattens_embedded_newlines_and_tabs_to_spaces() {
+        assert_eq!(single_line("a\nb\tc"), "a b c");
+        assert_eq!(single_line("no control chars"), "no control chars");
+    }
+
+    #[test]
+    fn failed_chat_state_renders_its_message_as_one_line() {
+        let state = ChatState::Failed {
+            message: "boom\nline two".into(),
+        };
+        assert_eq!(format_state(&state), "failed: boom line two");
+    }
+
+    #[test]
+    fn starting_and_failed_project_state_render_as_one_line() {
+        let starting = ProjectState::Starting {
+            since: 0,
+            detail: "building\tflake".into(),
+        };
+        assert_eq!(format_project_state(&starting), "starting: building flake");
+
+        let failed = ProjectState::Failed {
+            failure: gakode_contracts::StartFailure {
+                kind: gakode_contracts::StartFailureKind::BadConfig,
+                message: "bad\nconfig".into(),
+                can_open_unjailed: false,
+            },
+        };
+        assert_eq!(format_project_state(&failed), "failed: bad config");
+    }
+
+    #[test]
+    fn chat_and_project_state_labels_omit_the_detail() {
+        let failed = ChatState::Failed {
+            message: "boom".into(),
+        };
+        assert_eq!(chat_state_label(&failed), "failed");
+        assert_eq!(chat_state_detail(&failed).as_deref(), Some("boom"));
+        assert_eq!(chat_state_detail(&ChatState::Idle), None);
+
+        let failed = ProjectState::Failed {
+            failure: gakode_contracts::StartFailure {
+                kind: gakode_contracts::StartFailureKind::BadConfig,
+                message: "boom".into(),
+                can_open_unjailed: false,
+            },
+        };
+        assert_eq!(project_state_label(&failed), "failed");
+        assert_eq!(project_state_detail(&failed).as_deref(), Some("boom"));
+        assert_eq!(project_state_detail(&ProjectState::Ready), None);
     }
 
     #[test]
