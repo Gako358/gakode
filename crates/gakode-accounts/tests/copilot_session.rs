@@ -42,6 +42,13 @@ async fn caches_token_until_near_expiry() {
         1,
         "no second renewal request"
     );
+    assert!(
+        server.captured_requests().await[0]
+            .headers
+            .iter()
+            .any(|(name, value)| name == "user-agent" && value.starts_with("gakode/")),
+        "GitHub rejects renewals without a user-agent"
+    );
 }
 
 #[tokio::test]

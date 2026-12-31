@@ -2,7 +2,7 @@ use gakode_contracts::{
     ClientRequest, ClientResponse, ClientResult, McpStatus, Overview, ProjectState, ProjectSummary,
 };
 use gakode_core::ProjectId;
-use gakode_tui::Harness;
+use gakode_tui::{Action, Harness};
 
 fn project(id: &ProjectId) -> ProjectSummary {
     ProjectSummary {
@@ -71,4 +71,13 @@ fn shows_project_state_jail_mcp_servers_warnings_and_the_daemon_status_answer() 
     assert!(screen.contains("2 turns"));
     assert!(screen.contains("3 terminals"));
     assert!(screen.contains("1 clients"));
+    assert!(screen.contains("q or Esc to close"));
+
+    for key in ["q", "ESC"] {
+        h.key(key);
+        assert!(
+            matches!(h.actions().as_slice(), [Action::CloseWindow]),
+            "{key} closes the status window"
+        );
+    }
 }

@@ -56,6 +56,42 @@ async fn a_sub_agent_never_sees_spawn_agent() {
     assert!(sub.iter().any(|t| t.name == "gakode__read_file"));
 }
 
+fn assert_arrays_have_items(tool: &str, schema: &serde_json::Value) {
+    match schema {
+        serde_json::Value::Object(map) => {
+            if map.get("type") == Some(&json!("array")) {
+                assert!(
+                    map.contains_key("items"),
+                    "{tool}: OpenAI models reject an array schema without items: {schema}"
+                );
+            }
+            map.values().for_each(|v| assert_arrays_have_items(tool, v));
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .for_each(|v| assert_arrays_have_items(tool, v)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn own_tool_schemas_declare_items_for_every_array() {
+    let settings = settings(json!({}), vec![agent("lead", AgentMode::Primary, &[], &[])]);
+    let gateway = Gateway::new(FakeProjects::new(ready_with(vec![]), echo_handler()));
+    let lead = settings.assets.agents.get("lead").unwrap();
+    let project = ProjectId::from_root(Path::new("/tmp/gateway-tools-test"));
+
+    let tools = gateway
+        .tools(&project, &settings, lead, ChatKind::Primary)
+        .await
+        .unwrap();
+
+    assert!(tools.iter().any(|t| t.name == "gakode__task"));
+    for tool in tools.iter() {
+        assert_arrays_have_items(&tool.name, &tool.input_schema);
+    }
+}
+
 /// A minimal `Chats` double that actually persists the task board between calls, unlike
 /// `testing::FakeChats` whose `tasks()` always answers the default board.
 struct BoardChats {

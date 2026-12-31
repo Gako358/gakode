@@ -253,6 +253,15 @@ pub(crate) async fn compact_chat(
 }
 
 fn task_spec() -> ToolSpec {
+    let item = json!({
+        "type": "object",
+        "properties": {
+            "subject": { "type": "string" },
+            "description": { "type": "string" },
+            "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+            "blocked_by": { "type": "array", "items": { "type": "integer" } }
+        }
+    });
     ToolSpec {
         name: "gakode__task".into(),
         description: "Read or change the chat's task board.".into(),
@@ -263,8 +272,8 @@ fn task_spec() -> ToolSpec {
                     "type": "string",
                     "enum": ["read", "plan", "add", "update", "start", "complete", "delete", "clear"]
                 },
-                "task": { "type": "object" },
-                "tasks": { "type": "array" },
+                "task": item,
+                "tasks": { "type": "array", "items": item },
                 "id": { "type": "integer" },
                 "ids": { "type": "array", "items": { "type": "integer" } },
                 "active_summary": { "type": "string" }

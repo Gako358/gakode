@@ -64,7 +64,7 @@ impl View for StatusView {
         let InputEvent::Key { key } = ev else {
             return Handled::No;
         };
-        if matches!(key.code, KeyCode::Esc) {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
             cx.act(Action::CloseWindow);
             return Handled::Yes;
         }
@@ -160,6 +160,10 @@ impl View for StatusView {
             )),
             None => {}
         }
+        lines.push(Line::styled(
+            "q or Esc to close",
+            Style::default().fg(theme.muted),
+        ));
         Paragraph::new(lines).render(area, buf);
         None
     }

@@ -81,6 +81,7 @@ pub(crate) fn build_body(req: &ModelRequest, provider: &str) -> Value {
     }
     if let Some(effort) = &req.effort {
         body.insert("reasoning".into(), json!({ "effort": effort }));
+        body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
     for (k, v) in &req.extra {
         body.insert(k.clone(), v.clone());
@@ -94,6 +95,7 @@ fn tool_to_responses(spec: &ToolSpec) -> Value {
         "name": spec.name,
         "description": spec.description,
         "parameters": spec.input_schema,
+        "strict": false,
     })
 }
 
@@ -139,7 +141,10 @@ fn append_assistant(input: &mut Vec<Value>, message: &Message, provider: &str, m
             Part::Reasoning {
                 opaque: Some(opaque),
                 ..
-            } if opaque_matches(opaque, provider, model) => {
+            } if opaque_matches(opaque, provider, model)
+                // With `store: false` the server cannot look the item up by id.
+                && opaque.data["encrypted_content"].is_string() =>
+            {
                 flush_content(input, "assistant", &mut content);
                 input.push(opaque.data.clone());
             }
@@ -471,6 +476,25 @@ mod tests {
         req.effort = Some("high".into());
         let body = build_body(&req, "openai");
         assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    #[test]
+    fn reasoning_item_without_encrypted_content_is_left_out() {
+        let mut req = base_request();
+        req.messages.push(Message {
+            role: Role::Assistant,
+            parts: vec![Part::Reasoning {
+                text: String::new(),
+                opaque: Some(Opaque {
+                    provider: "openai".into(),
+                    model: "gpt-5".into(),
+                    data: json!({ "type": "reasoning", "id": "rs_1", "summary": [] }),
+                }),
+            }],
+        });
+        let body = build_body(&req, "openai");
+        assert!(body["input"].as_array().unwrap().is_empty());
     }
 
     #[test]

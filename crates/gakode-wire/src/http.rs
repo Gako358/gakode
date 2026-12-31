@@ -17,6 +17,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(test)]
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 
+const MAX_ERROR_DETAIL_CHARS: usize = 500;
+
 #[derive(Clone)]
 pub struct Http {
     client: Client,
@@ -112,10 +114,21 @@ fn status_error(status: StatusCode, retry_after_ms: Option<u64>, body: &[u8]) ->
         kind = ModelErrorKind::RateLimited { retry_after_ms };
     }
 
+    let mut text = format!("provider returned status {}", status.as_u16());
+    if kind == ModelErrorKind::InvalidRequest {
+        let raw = String::from_utf8_lossy(body);
+        let detail = if parsed.is_some() { message } else { &raw };
+        let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !detail.is_empty() {
+            text.push_str(": ");
+            text.extend(detail.chars().take(MAX_ERROR_DETAIL_CHARS));
+        }
+    }
+
     ModelError {
         kind,
         status: Some(status.as_u16()),
-        message: format!("provider returned status {}", status.as_u16()),
+        message: text,
     }
 }
 
@@ -214,6 +227,29 @@ mod tests {
             Ok(_) => panic!("expected an error"),
             Err(err) => err,
         }
+    }
+
+    #[test]
+    fn an_invalid_request_reports_the_providers_reason() {
+        let json_body = br#"{"error":{"message":"Invalid schema for function 'x'"}}"#;
+        let err = status_error(StatusCode::BAD_REQUEST, None, json_body);
+        assert_eq!(
+            err.message,
+            "provider returned status 400: Invalid schema for function 'x'"
+        );
+
+        let err = status_error(StatusCode::BAD_REQUEST, None, b"bad request:\n no model\n");
+        assert_eq!(
+            err.message,
+            "provider returned status 400: bad request: no model"
+        );
+    }
+
+    #[test]
+    fn an_auth_error_never_repeats_the_providers_text() {
+        let body = br#"{"error":{"message":"Incorrect API key provided: sk-secret"}}"#;
+        let err = status_error(StatusCode::UNAUTHORIZED, None, body);
+        assert_eq!(err.message, "provider returned status 401");
     }
 
     #[tokio::test]

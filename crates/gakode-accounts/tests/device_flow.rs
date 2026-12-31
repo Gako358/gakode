@@ -74,6 +74,19 @@ async fn device_flow_success_stores_credentials_0600() {
         .expect("device code was shown");
     assert_eq!(shown.user_code, "ABCD-1234");
 
+    let requests = server.captured_requests().await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "user-agent" && value.starts_with("gakode/")),
+            "GitHub rejects requests without a user-agent: {}",
+            request.path
+        );
+    }
+
     let creds_path = paths.credentials();
     let body = std::fs::read_to_string(&creds_path).expect("credentials.json written");
     assert!(body.contains("ghu_success"));

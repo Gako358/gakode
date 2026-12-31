@@ -20,6 +20,14 @@ fn ide_headers() -> [(&'static str, &'static str); 3] {
     ]
 }
 
+/// api.github.com answers 403 to any request without a `User-Agent`, and
+/// reqwest sends none by default.
+fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .user_agent(concat!("gakode/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
 /// Injectable base URLs for GitHub's OAuth device flow and the Copilot token
 /// endpoint. Production code uses `Default`; tests point both at a local
 /// fake server so no real GitHub endpoint is ever contacted.
@@ -321,7 +329,7 @@ impl CopilotSession {
     pub fn new(endpoints: CopilotEndpoints, github_token: Secret) -> Self {
         Self {
             endpoints,
-            http: reqwest::Client::new(),
+            http: http_client().expect("static http client configuration is valid"),
             state: tokio::sync::Mutex::new(SessionState {
                 github_token,
                 access_token: None,
@@ -404,7 +412,7 @@ pub async fn login_copilot_with_endpoints(
     show: impl Fn(&DeviceCode) + Send + Sync,
     cancel: CancellationToken,
 ) -> Result<(), AccountError> {
-    let http = reqwest::Client::new();
+    let http = http_client()?;
     let device = start_device_flow(&endpoints, &http).await?;
     show(&DeviceCode {
         user_code: device.user_code.clone(),
