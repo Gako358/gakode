@@ -139,8 +139,9 @@ fn start(kind: &str, cols: u16, rows: u16) -> App {
 fn a_pane_is_told_its_inner_size_once_after_open() {
     let mut app = start("size-a", 40, 10);
     let screen = app.screen(40, 10).join("\n");
-    // Block::inner() of a 40x10 rect with Borders::ALL is 38x8.
-    assert!(screen.contains("size-a:38x8"), "screen was:\n{screen}");
+    // The status bars take rows 0 and 9; Block::inner() of the remaining 40x8 rect
+    // with Borders::ALL is 38x6.
+    assert!(screen.contains("size-a:38x6"), "screen was:\n{screen}");
 }
 
 #[test]
@@ -149,7 +150,7 @@ fn panes_are_told_their_new_size_after_a_split() {
     press(&mut app, "o");
     let screen = app.screen(40, 10).join("\n");
     assert!(
-        !screen.contains("size-a:38x8"),
+        !screen.contains("size-a:38x6"),
         "the left pane should have shrunk:\n{screen}"
     );
     assert!(
@@ -165,10 +166,10 @@ fn panes_are_told_their_new_size_after_a_split() {
 #[test]
 fn panes_are_told_their_new_size_after_the_outer_terminal_resizes() {
     let mut app = start("size-a", 40, 10);
-    assert!(app.screen(40, 10).join("\n").contains("size-a:38x8"));
+    assert!(app.screen(40, 10).join("\n").contains("size-a:38x6"));
     app.resize(20, 6);
     let screen = app.screen(20, 6).join("\n");
-    assert!(screen.contains("size-a:18x4"), "screen was:\n{screen}");
+    assert!(screen.contains("size-a:18x2"), "screen was:\n{screen}");
 }
 
 // -- a Raw-capture view that records the last command id it received --
@@ -885,7 +886,7 @@ fn then_open_test(response: ClientResponse, expected_marker: &'static str) {
     let screen = app.screen(40, 10).join("\n");
     assert!(screen.contains(expected_marker), "screen was:\n{screen}");
     assert!(
-        screen.contains(&format!("{expected_marker}:38x8")),
+        screen.contains(&format!("{expected_marker}:38x6")),
         "replaced view never received the area message: {screen}"
     );
 }

@@ -27,8 +27,11 @@ fn chat(id: &str, project: &ProjectId, state: ChatState) -> ChatSummary {
         cost_usd: None,
         cost_estimated: false,
         auto_edit: false,
+        allow_all: false,
         queued: 0,
         turn_started: None,
+        worked_ms: 0,
+        last_worked_ms: None,
         updated: 1,
     }
 }

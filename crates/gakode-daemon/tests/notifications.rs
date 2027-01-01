@@ -8,6 +8,7 @@ use gakode_contracts::{
 use gakode_core::{AttentionId, CallId, ChatId, ProjectId};
 use gakode_daemon::{Notification, NotificationKind, Notifier};
 use serde_json::Value;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -89,6 +90,7 @@ async fn each_notification_kind_fires_exactly_once() {
                 description: None,
             }],
             allow_freeform: false,
+            multiple: false,
         },
     };
     daemon.attention.set(vec![approval, question]);
@@ -190,6 +192,148 @@ async fn a_chat_that_was_only_starting_does_not_fire_a_finished_notification() {
     assert!(
         notifier.seen.lock().unwrap().is_empty(),
         "Starting -> Idle must not be reported as a finished turn"
+    );
+}
+
+#[tokio::test]
+async fn project_close_suppresses_the_finished_notification_for_its_own_chat() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let daemon = spawn_daemon("notify-close-finished", notifier.clone()).await;
+
+    let project = ProjectId::from_root(Path::new("/tmp/gakode-notify-close-a"));
+    let mut running = chat_summary("c-running", ChatState::Thinking);
+    running.project = project.clone();
+    running.turn_started = Some(now_ms() - 100_000);
+    daemon.chats.set_chats(vec![running.clone()]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut stream = connect(&daemon.paths).await;
+    hello(&mut stream, PROTOCOL).await;
+    let resp = request(&mut stream, 1, ClientRequest::ProjectClose { project }).await;
+    assert!(matches!(resp, ServerFrame::Response { .. }));
+
+    let mut idle = running;
+    idle.state = ChatState::Idle;
+    daemon.chats.set_chats(vec![idle]);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        notifier.seen.lock().unwrap().is_empty(),
+        "a chat stopped by a project close must not notify when it goes idle"
+    );
+}
+
+#[tokio::test]
+async fn project_close_suppresses_the_failed_notification_for_its_own_chat() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let daemon = spawn_daemon("notify-close-failed", notifier.clone()).await;
+
+    let project = ProjectId::from_root(Path::new("/tmp/gakode-notify-close-b"));
+    let mut running = chat_summary("c-running", ChatState::Thinking);
+    running.project = project.clone();
+    running.turn_started = Some(now_ms() - 100_000);
+    daemon.chats.set_chats(vec![running.clone()]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut stream = connect(&daemon.paths).await;
+    hello(&mut stream, PROTOCOL).await;
+    let resp = request(&mut stream, 1, ClientRequest::ProjectClose { project }).await;
+    assert!(matches!(resp, ServerFrame::Response { .. }));
+
+    let mut failed = running;
+    failed.state = ChatState::Failed {
+        message: "cancelled".to_string(),
+    };
+    daemon.chats.set_chats(vec![failed]);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        notifier.seen.lock().unwrap().is_empty(),
+        "a chat stopped by a project close must not notify when it fails"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_send_after_project_close_restores_notifications_for_the_next_turn() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let daemon = spawn_daemon("notify-close-then-send", notifier.clone()).await;
+
+    let project = ProjectId::from_root(Path::new("/tmp/gakode-notify-close-c"));
+    let mut running = chat_summary("c-running", ChatState::Thinking);
+    running.project = project.clone();
+    running.turn_started = Some(now_ms() - 100_000);
+    daemon.chats.set_chats(vec![running.clone()]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut stream = connect(&daemon.paths).await;
+    hello(&mut stream, PROTOCOL).await;
+    let resp = request(&mut stream, 1, ClientRequest::ProjectClose { project }).await;
+    assert!(matches!(resp, ServerFrame::Response { .. }));
+
+    let resp = request(
+        &mut stream,
+        2,
+        ClientRequest::ChatSend {
+            chat: running.id.clone(),
+            input: Vec::new(),
+        },
+    )
+    .await;
+    assert!(matches!(resp, ServerFrame::Response { .. }));
+
+    let mut idle = running;
+    idle.state = ChatState::Idle;
+    daemon.chats.set_chats(vec![idle]);
+
+    let kinds = wait_until(&notifier, 1).await;
+    assert_eq!(
+        kinds,
+        vec![NotificationKind::Finished],
+        "a chat sent to again after a project close must notify once more"
+    );
+}
+
+#[tokio::test]
+async fn project_close_does_not_suppress_another_project_s_chat() {
+    let notifier = Arc::new(RecordingNotifier::default());
+    let daemon = spawn_daemon("notify-close-other-project", notifier.clone()).await;
+
+    let closed_project = ProjectId::from_root(Path::new("/tmp/gakode-notify-close-d"));
+    let other_project = ProjectId::from_root(Path::new("/tmp/gakode-notify-close-e"));
+    let mut closed_chat = chat_summary("c-closed", ChatState::Thinking);
+    closed_chat.project = closed_project.clone();
+    closed_chat.turn_started = Some(now_ms() - 100_000);
+    let mut other_chat = chat_summary("c-other", ChatState::Thinking);
+    other_chat.project = other_project;
+    other_chat.turn_started = Some(now_ms() - 100_000);
+    daemon
+        .chats
+        .set_chats(vec![closed_chat.clone(), other_chat.clone()]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut stream = connect(&daemon.paths).await;
+    hello(&mut stream, PROTOCOL).await;
+    let resp = request(
+        &mut stream,
+        1,
+        ClientRequest::ProjectClose {
+            project: closed_project,
+        },
+    )
+    .await;
+    assert!(matches!(resp, ServerFrame::Response { .. }));
+
+    let mut closed_idle = closed_chat;
+    closed_idle.state = ChatState::Idle;
+    let mut other_idle = other_chat;
+    other_idle.state = ChatState::Idle;
+    daemon.chats.set_chats(vec![closed_idle, other_idle]);
+
+    let kinds = wait_until(&notifier, 1).await;
+    assert_eq!(
+        kinds,
+        vec![NotificationKind::Finished],
+        "the other project's chat must still notify"
     );
 }
 

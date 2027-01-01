@@ -68,6 +68,9 @@ pub enum AttentionBody {
         question: String,
         options: Vec<QuestionOption>,
         allow_freeform: bool,
+        /// Several options may be chosen; the answer then lists them one per line.
+        #[serde(default)]
+        multiple: bool,
     },
 }
 
@@ -181,6 +184,7 @@ pub trait Chats: Send + Sync {
     async fn set_tasks(&self, chat: &ChatId, board: TaskBoard) -> Result<(), ServiceError>;
     async fn tasks(&self, chat: &ChatId) -> Result<TaskBoard, ServiceError>;
     fn auto_edit(&self, root_chat: &ChatId) -> bool;
+    fn allow_all(&self, root_chat: &ChatId) -> bool;
     fn notice(&self, chat: &ChatId, text: String);
     fn attention_resolved(
         &self,
@@ -208,6 +212,7 @@ pub enum ChatChange {
     Agent { agent: String },
     Profile { profile: String },
     AutoEdit { on: bool },
+    AllowAll { on: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, thiserror::Error)]

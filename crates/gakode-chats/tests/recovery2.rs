@@ -594,3 +594,41 @@ async fn one_damaged_chat_log_does_not_stop_the_others_from_loading() {
         "the damaged chat must not load"
     );
 }
+
+#[tokio::test]
+async fn allow_all_is_off_for_a_new_chat_and_survives_a_restart_until_turned_off() {
+    let settings = common::settings_for("test", "fake", "model-a", vec![common::lead_agent()]);
+    let project = common::make_project("recovery2-allow-all");
+    let store = MemoryStore::new();
+    let start = || {
+        ChatService::new(common::make_deps_with_store(
+            settings.clone(),
+            &project,
+            Vec::new(),
+            Vec::new(),
+            store.clone(),
+        ))
+        .expect("starts")
+    };
+    let svc = start();
+    let chat = svc
+        .create(gakode_contracts::NewChat {
+            project: project.id.clone(),
+            agent: None,
+            profile: None,
+            title: None,
+        })
+        .await
+        .unwrap();
+    assert!(!svc.allow_all(&chat));
+
+    for on in [true, false] {
+        start()
+            .update(&chat, ChatChange::AllowAll { on })
+            .await
+            .unwrap();
+        let recovered = start();
+        assert_eq!(recovered.allow_all(&chat), on);
+        assert_eq!(recovered.watch().borrow()[0].allow_all, on);
+    }
+}

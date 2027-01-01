@@ -16,6 +16,7 @@ use ratatui::{
 };
 use serde_json::Value;
 
+use crate::commands::{live_terminals, running_chats};
 use crate::rows::{
     OverviewRow, StateKind, build_rows, chat_state_detail, chat_state_kind, chat_state_label,
     format_cost, format_tokens, mcp_failure_badge, project_state_detail, project_state_label,
@@ -24,7 +25,7 @@ use crate::rows::{
 
 /// A row's stable identity, used instead of a numeric index so selection survives
 /// reordering.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RowKey {
     Project(ProjectId),
     Chat(ChatId),
@@ -62,6 +63,8 @@ pub struct OverviewView {
     /// has happened, in which case `a`/`d`/`A` fall back to a fresh lookup (this is the
     /// only case tests/pickers.rs relies on; the real event loop always renders first).
     displayed: Option<HashMap<ChatId, RowAttention>>,
+    /// Rows marked for deletion by `d`, executed by `x`.
+    marked: HashSet<RowKey>,
 }
 
 struct RowAttention {
@@ -145,6 +148,83 @@ fn subtree_chat_ids(rows: &[OverviewRow], start: usize) -> Vec<&ChatId> {
         }
     }
     ids
+}
+
+/// Every row that deleting `marked` removes: a project takes its chats with it, and a chat
+/// takes its sub-agents.
+fn doomed_rows(rows: &[OverviewRow], marked: &HashSet<RowKey>) -> HashSet<RowKey> {
+    let mut doomed = HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let key = row_key(row);
+        match row {
+            OverviewRow::Project(_) => {
+                if marked.contains(&key) {
+                    doomed.insert(key);
+                }
+            }
+            OverviewRow::Chat { chat, .. } => {
+                if marked.contains(&key) || marked.contains(&RowKey::Project(chat.project.clone()))
+                {
+                    doomed.extend(
+                        subtree_chat_ids(rows, i)
+                            .into_iter()
+                            .map(|id| RowKey::Chat(id.clone())),
+                    );
+                }
+            }
+        }
+    }
+    doomed
+}
+
+fn delete_requests(
+    rows: &[OverviewRow],
+    overview: &Overview,
+    doomed: &HashSet<RowKey>,
+) -> Vec<ClientRequest> {
+    let mut requests: Vec<ClientRequest> = overview
+        .terminals
+        .iter()
+        .filter(|t| {
+            t.project
+                .as_ref()
+                .is_some_and(|p| doomed.contains(&RowKey::Project(p.clone())))
+        })
+        .map(|t| ClientRequest::TermClose { term: t.id.clone() })
+        .collect();
+    // The daemon deletes a root chat together with its sub-agents, but deletes only the
+    // chat itself when it is a sub-agent or an orphan.
+    let mut root_deleted = false;
+    let mut projects = Vec::new();
+    for row in rows {
+        let is_doomed = doomed.contains(&row_key(row));
+        match row {
+            OverviewRow::Project(p) => {
+                if is_doomed {
+                    projects.push(ClientRequest::ProjectForget {
+                        project: p.id.clone(),
+                    });
+                }
+            }
+            OverviewRow::Chat { chat, depth } => {
+                if *depth == 0 {
+                    root_deleted = false;
+                }
+                if is_doomed && !root_deleted {
+                    requests.push(ClientRequest::ChatDelete {
+                        chat: chat.id.clone(),
+                    });
+                    root_deleted = chat.parent.is_none();
+                }
+            }
+        }
+    }
+    requests.extend(projects);
+    requests
+}
+
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Approval/question counts (deduplicated by `AttentionId`) are what "N waiting" counts;
@@ -357,7 +437,13 @@ impl View for OverviewView {
             KeyCode::Char('d') => {
                 if let Some(id) = self.approval_for_selection(cx) {
                     send_decide_or_notice(cx, id, Decision::Deny { reason: None });
+                } else {
+                    self.toggle_mark(cx);
                 }
+                Handled::Yes
+            }
+            KeyCode::Char('x') => {
+                self.delete_marked(cx);
                 Handled::Yes
             }
             KeyCode::Char('A') => {
@@ -388,6 +474,7 @@ impl View for OverviewView {
             self.selected = Selection::None;
             self.offset = 0;
             self.displayed = Some(HashMap::new());
+            self.marked.clear();
             let message = if self.filter.is_some() {
                 "this project is no longer available: p shows all"
             } else {
@@ -404,6 +491,9 @@ impl View for OverviewView {
             self.select_index(&rows, i);
         }
         self.displayed = Some(capture_row_attention(&rows, &overview));
+        self.marked
+            .retain(|key| rows.iter().any(|row| &row_key(row) == key));
+        let doomed = doomed_rows(&rows, &self.marked);
 
         let visible = area.height.max(1) as usize;
         self.clamp_offset(selected_idx, rows.len(), visible);
@@ -427,6 +517,12 @@ impl View for OverviewView {
                     if selected { "> " } else { "  " },
                     marker_style,
                 )];
+                if doomed.contains(&row_key(row)) {
+                    spans.push(Span::styled(
+                        "D ",
+                        Style::default().fg(theme.red).add_modifier(Modifier::BOLD),
+                    ));
+                }
                 match row {
                     OverviewRow::Project(p) => {
                         let mut state_text = project_state_label(&p.state).to_string();
@@ -549,6 +645,7 @@ impl OverviewView {
             offset: 0,
             filter: None,
             displayed: None,
+            marked: HashSet::new(),
         }
     }
 
@@ -641,6 +738,80 @@ impl OverviewView {
         }
     }
 
+    fn toggle_mark(&mut self, cx: &mut Cx) {
+        let rows = build_rows(&self.filtered_overview(cx.overview()));
+        let Some(i) = self.revalidate(&rows) else {
+            return;
+        };
+        let key = row_key(&rows[i]);
+        if self.marked.remove(&key) {
+            return;
+        }
+        let text = match &rows[i] {
+            OverviewRow::Project(_) => {
+                "Marked project and its chats (files on disk are kept): x deletes, d unmarks"
+            }
+            OverviewRow::Chat { .. } => "Marked chat: x deletes, d unmarks",
+        };
+        self.marked.insert(key);
+        cx.act(Action::Notice {
+            level: NoticeLevel::Info,
+            text: text.into(),
+        });
+    }
+
+    fn delete_marked(&mut self, cx: &mut Cx) {
+        let marked = std::mem::take(&mut self.marked);
+        let overview = self.filtered_overview(cx.overview());
+        let rows = build_rows(&overview);
+        let doomed = doomed_rows(&rows, &marked);
+        let actions: Vec<Action> = delete_requests(&rows, &overview, &doomed)
+            .into_iter()
+            .map(|req| Action::Request {
+                req,
+                then: Then::Nothing,
+            })
+            .collect();
+        if actions.is_empty() {
+            cx.act(Action::Notice {
+                level: NoticeLevel::Info,
+                text: "Nothing marked: d marks a project or chat for deletion".into(),
+            });
+            return;
+        }
+
+        let (mut projects, mut chats, mut terminals) = (0, 0, 0);
+        for key in &doomed {
+            if let RowKey::Project(id) = key {
+                projects += 1;
+                chats += running_chats(&overview, id);
+                terminals += live_terminals(&overview, id);
+            }
+        }
+        if chats == 0 && terminals == 0 {
+            for action in actions {
+                cx.act(action);
+            }
+            return;
+        }
+        let mut lines = vec![
+            format!("Delete {} with all chats?", counted(projects, "project")),
+            format!(
+                "Stops {} and {}.",
+                counted(chats, "running chat"),
+                counted(terminals, "terminal")
+            ),
+        ];
+        if terminals > 0 {
+            lines.push("Unsaved Neovim edits are lost.".to_string());
+        }
+        lines.push("y: delete  n: cancel".to_string());
+        cx.act(Action::Confirm {
+            text: lines.join("\n"),
+            yes: actions,
+        });
+    }
+
     fn clamp_offset(&mut self, selected: Option<usize>, total: usize, visible: usize) {
         if visible == 0 {
             return;
@@ -710,7 +881,20 @@ fn answer_or_notice(
     options: Vec<QuestionOption>,
     allow_freeform: bool,
 ) {
-    if !cx.overview().attention.iter().any(|item| item.id == id) {
+    let current = cx.overview().attention.iter().find(|item| item.id == id);
+    // A picker chooses exactly one item, so these are answered in the chat itself.
+    let multiple_in = current.and_then(|item| match item.body {
+        AttentionBody::Question { multiple: true, .. } => Some(item.chat.clone()),
+        _ => None,
+    });
+    if let Some(chat) = multiple_in {
+        cx.act(Action::Open {
+            spec: ViewSpec::chat(&chat),
+            place: Place::Current,
+        });
+        return;
+    }
+    if current.is_none() {
         cx.act(Action::Notice {
             level: NoticeLevel::Warn,
             text: "That item was already resolved or replaced".into(),
@@ -806,8 +990,11 @@ mod tests {
             cost_usd: None,
             cost_estimated: false,
             auto_edit: false,
+            allow_all: false,
             queued: 0,
             turn_started: None,
+            worked_ms: 0,
+            last_worked_ms: None,
             updated: 1,
         }
     }

@@ -68,6 +68,8 @@ pub(crate) struct ChatData {
     pub(crate) cost_usd: Option<f64>,
     pub(crate) cost_estimated: bool,
     pub(crate) turn_started: Option<u64>,
+    pub(crate) worked_ms: u64,
+    pub(crate) last_worked_ms: Option<u64>,
     pub(crate) updated: u64,
     pub(crate) engine_state: Option<Value>,
     pub(crate) live_text: String,
@@ -134,6 +136,8 @@ impl ChatData {
             cost_usd: None,
             cost_estimated: false,
             turn_started: None,
+            worked_ms: 0,
+            last_worked_ms: None,
             updated: at,
             engine_state: None,
             live_text: String::new(),
@@ -144,7 +148,7 @@ impl ChatData {
         }
     }
 
-    pub(crate) fn summary(&self, auto_edit: bool) -> ChatSummary {
+    pub(crate) fn summary(&self, auto_edit: bool, allow_all: bool) -> ChatSummary {
         let state = match self.rate_limit_until {
             Some(until) => ChatState::RateLimited { until: Some(until) },
             None => self.state.clone(),
@@ -183,9 +187,20 @@ impl ChatData {
             cost_usd: self.cost_usd,
             cost_estimated: self.cost_estimated,
             auto_edit,
+            allow_all,
             queued: self.queue.len() as u32,
             turn_started: self.turn_started,
+            worked_ms: self.worked_ms,
+            last_worked_ms: self.last_worked_ms,
             updated: self.updated,
+        }
+    }
+
+    pub(crate) fn finish_prompt_clock(&mut self, now: u64) {
+        if let (Some(started), None) = (self.turn_started, self.last_worked_ms) {
+            let worked = now.saturating_sub(started);
+            self.last_worked_ms = Some(worked);
+            self.worked_ms += worked;
         }
     }
 }

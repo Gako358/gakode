@@ -3,7 +3,7 @@ use crate::focus::Focus;
 use crate::session::ClientWriter;
 use crate::term_size::TermSizeTracker;
 use gakode_contracts::Overview;
-use gakode_core::TermId;
+use gakode_core::{ChatId, TermId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,11 @@ pub(crate) struct Shared {
     pub(crate) term_last_input: Mutex<HashMap<TermId, u64>>,
     pub(crate) term_size: Mutex<TermSizeTracker>,
     pub(crate) env: Mutex<BTreeMap<String, String>>,
+    /// Chat ids whose next Finished/Failed transition should raise no
+    /// notification: set by a project close for the chats it stopped, and
+    /// consumed (removed) by `notify::handle_chats` once that transition is
+    /// seen, or by a later `ChatSend` to that chat.
+    pub(crate) quiet_chats: Mutex<HashSet<ChatId>>,
     next_client_id: AtomicU64,
 }
 
@@ -39,6 +44,7 @@ impl Shared {
             term_last_input: Mutex::new(HashMap::new()),
             term_size: Mutex::new(TermSizeTracker::default()),
             env: Mutex::new(BTreeMap::new()),
+            quiet_chats: Mutex::new(HashSet::new()),
             next_client_id: AtomicU64::new(1),
         })
     }

@@ -61,7 +61,7 @@ pub(crate) fn skill(ctx: &ToolCtx, call: &ToolCall) -> ToolResult {
 fn ask_user_spec() -> ToolSpec {
     ToolSpec {
         name: "gakode__ask_user".into(),
-        description: "Ask the user a question and wait for an answer.".into(),
+        description: "Ask the user one question and wait for the answer. Ask several questions with one call each. Set multiple when more than one option may apply; the answer then lists every chosen option on its own line.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -74,7 +74,8 @@ fn ask_user_spec() -> ToolSpec {
                         "required": ["label"]
                     }
                 },
-                "allowFreeform": { "type": "boolean" }
+                "allowFreeform": { "type": "boolean" },
+                "multiple": { "type": "boolean" }
             },
             "required": ["question"]
         }),

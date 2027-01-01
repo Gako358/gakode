@@ -482,6 +482,64 @@ async fn cancel_during_a_tool_call_stops_the_turn_quickly() {
     drop(drain(rx).await);
 }
 
+/// Regression for the restart path where claude exits mid-call: without a
+/// cancellation that actually reaches the in-flight gateway call, the turn
+/// fails but the call it dispatched keeps running, which admits a late
+/// worker request that could restart a closed project's jail.
+#[tokio::test]
+async fn exiting_during_a_tool_call_still_resolves_the_in_flight_call() {
+    let paths = test_paths("exd");
+    let engine = ClaudeCodeEngine::new(
+        paths.clone(),
+        PathBuf::from("/nix/store/placeholder/bin/gakode"),
+    );
+    let input = fixture(
+        "gakode-test-exit-during-call",
+        vec![text_message(Role::User, "run it")],
+        None,
+    );
+    let (tx, rx) = mpsc::channel(32);
+    let started = Arc::new(Notify::new());
+    let resolved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gateway = Arc::new(SlowGateway {
+        started: started.clone(),
+        resolved: resolved.clone(),
+    });
+    let listener = fixture_listener(&paths);
+
+    let handle = tokio::spawn(async move {
+        engine
+            .run_turn(input, gateway, tx, CancellationToken::new())
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(30), started.notified())
+        .await
+        .expect("the gateway must have been called");
+
+    let mut probe = fixture_ready(&listener).await;
+    probe.write_all(b"?").await.unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("the turn must not hang")
+        .expect("the turn task must not panic");
+    assert!(matches!(outcome, TurnOutcome::Failed { .. }), "{outcome:?}");
+
+    let became_resolved = tokio::time::timeout(Duration::from_secs(5), async {
+        while !resolved.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        became_resolved,
+        "the call dispatched before claude exited must still resolve, not keep running"
+    );
+    drop(drain(rx).await);
+}
+
 #[tokio::test]
 async fn a_missing_program_gives_failed() {
     let paths = test_paths("mis");

@@ -56,7 +56,7 @@ Add `gakode` to your existing Home Manager flake inputs, pass `gakode` to your m
 }
 ```
 
-Activate with `home-manager switch --flake .#you`. The module installs `gakode`, writes `~/.config/gakode/config.json`, and registers `gakode.service` (a `keep-old` user unit, so switching generations does not kill active sessions). For optional Docker container support inside jailed projects, also enable `gakode.nixosModules.docker-proxy` on NixOS and set `programs.gakode.dockerMcp.enable = true`. Docker tools are enabled wherever the jailed Nix MCP server is, so with both `nixMcp` and `dockerMcp` enabled every jailed project gets them.
+Activate with `home-manager switch --flake .#you`. The module installs `gakode`, writes `~/.config/gakode/config.json`, and registers `gakode.service` (a `keep-old` user unit, so switching generations does not kill active sessions). After an upgrade, a client that connects to the still-running old daemon keeps using it until `gakode stop`. For optional Docker container support inside jailed projects, also enable `gakode.nixosModules.docker-proxy` on NixOS and set `programs.gakode.dockerMcp.enable = true`. Docker tools are enabled wherever the jailed Nix MCP server is, so with both `nixMcp` and `dockerMcp` enabled every jailed project gets them.
 
 **Automatic project access**: every opened project automatically gets its own Nix MCP tools (no `roots` needed), and its GitHub and git MCP access follows the GitHub owners of that project's own `github.com` remotes, compared case-insensitively. `nixMcp.roots` and `nixMcp.rootParents` are extra flake directories exposed to *unjailed* sessions only. Remove `nixMcp.roots` entries you no longer need, because every listed root stays open to every unjailed session. `ghMcp.owners` and `gitMcp.owners` are extra GitHub owners allowed on top of what each project's own remotes already grant. A project with no `github.com` remotes has no GitHub tools unless you list owners explicitly. `GH_TOKEN` and `GH_CONFIG_DIR` from your shell never reach the GitHub MCP server; run `gh auth login` once so the bundled `gh` has its own credentials.
 
@@ -192,12 +192,13 @@ Known limits: the first build may be slow depending on what is already in `targe
 
 | Keys | Action |
 | --- | --- |
-| `SPC o` | Overview (`j`/`k` move, `RET` open, `a` approve, `d` deny, `A` answer) |
+| `SPC o` | Overview (`j`/`k` move, `RET` open, `a` approve, `d` deny, `A` answer; on a row without a pending approval `d` marks or unmarks it for deletion and `x` deletes everything marked). Deleting a project removes its chats, terminals and worker from gakode, never its files on disk; it asks for confirmation only when something is running |
 | `SPC q` | Detach client (daemon stays running) |
 | `SPC p p`, `p r`, `p d`, `p c` | Switch project; add directory; discover projects; clean missing |
 | `SPC p b`, `SPC TAB` | Chats and terminals of current project |
 | `SPC p f`, `p w`, `SPC SPC`, `SPC f f`, `f g` | Find file in Neovim (current / split); search text |
 | `SPC e E`, `e R`, `e S` | Open project unjailed; restart project worker; global status (`p` filter current project, `i` diagnostics, `RET` open target in split, `q`/`Esc` close) |
+| `SPC e s` | Shut down project: cancels its turns, closes its terminals and worker/jail, and returns to the overview. Asks for confirmation only when something is running |
 | `C-w` + `s v c o h j k l w m` | Vim window split, close, only, focus, maximize |
 | `SPC w` + `m r t v h > < + -` | Maximize, rotate, transpose, flip, resize |
 | `SPC Backspace`, `SPC k p` | Close window; close other windows of current project |
@@ -207,9 +208,10 @@ Known limits: the first build may be slow depending on what is already in `targe
 | Keys | Action |
 | --- | --- |
 | `SPC e e`, `e n`, `e g`, `e p` | Last/new chat; new chat; new `lead` (`github`); pick agent (`private`) |
-| `SPC e f`, `e w`, `e r`, `e c`, `e s` | Find chat; toggle chat window; rename; compact; stop turn |
+| `SPC e f`, `e w`, `e r`, `e c`, `e q` | Find chat; toggle chat window; rename; compact; stop turn |
 | `SPC e k`, `e K` | Delete chat; delete and start new |
-| `SPC e m`, `e a`, `e A`, `e t`, `e @` | Switch profile; switch/next agent; toggle auto-edits; add file |
+| `SPC e m`, `e a`, `e A`, `e t`, `e T`, `e @` | Switch profile; switch/next agent; toggle auto-edits; toggle allow all; add file |
+| Question: `j`/`k`, `TAB`, `RET`, `/` | Move; select several (when the question accepts more than one); answer; free text, sent together with the selected options. Several questions are shown one after another |
 | `SPC e y`, `e Y`, `e j` | Approve all; approve and remember; reject next |
 | `SPC e i`, `e v`, `e x` | Attach image by path; paste clipboard image (Wayland PNG); remove staged image |
 | Prompt: `i`, `RET` (Normal), `C-RET`, `C-c C-c`, `C-x C-e` | Write; send; send; stop; edit prompt in Neovim |
@@ -228,13 +230,17 @@ Known limits: the first build may be slow depending on what is already in `targe
 | `SPC n n`, `n t`, `n p`, `n P`, `n w` | Notes: capture; `tasks.org`; today; tomorrow; this week |
 | `SPC t m` | Open Mugge |
 
+### Status bars
+
+A top bar spans the full width and shows `PROJECT │ AGENT │ PROVIDER/MODEL` (with `(VARIANT)` appended when one is set) for the focused chat, or the project's most recently updated chat from other panes of that project; without a project it shows only `gakode`. A bottom bar shows `total TIME` and, once the chat has a prompt, `working TIME` while it runs or `last TIME` once it finishes. Both times in the bottom bar tick once per second while the shown chat is working. Durations are written as `14s`, `2m 04s`, or `1h 02m 03s`.
+
 ## Safe use
 
 - **Jail scope**: Jailed projects run inside `bubblewrap` with only the project root (must be strictly below `$HOME` and not inside a dot-directory), a per-session `/tmp`, and read-only `/nix/store` mounted. Host `$HOME`, `~/.ssh`, `~/.local/state/gakode/credentials.json`, and the daemon socket are not visible inside the jail, and `.git/config` and `.git/hooks` are read-only. Jailed workers still share network access (`--share-net`) and can reach configured host MCP servers (`nix`, `gh`, `git`, `bus`, `docker`), so treat untrusted code with care.
 - **New repositories inside the jail**: in a project that has no `.git` at launch, a jailed agent can run `git init` and add remotes; those remotes are then treated as the project's own and grant GitHub/git access from the next session onward, up to whatever the `gh` login can see. This is accepted and only closed for repositories that already have a `.git` at launch.
-- **Sandbox lifetime**: Deleting a project's last chat (`SPC e k`) checks once, right then, whether its jailed worker is idle, and if so releases that project's Bubblewrap session; the project stays registered and visible as Closed, and reopening it starts a fresh worker. If other work is still running at that moment — for example a call from a turn that was just cancelled, or a background shell command — the worker keeps running until an ordinary close or restart (`SPC e R`). Deleting one of several chats only cleans up that chat and its descendants, and `SPC e K` (delete and start new) still creates its replacement safely.
+- **Sandbox lifetime**: Deleting a project's last chat (`SPC e k`) checks once, right then, whether its jailed worker is idle, and if so releases that project's Bubblewrap session; the project stays registered and visible as Closed, and reopening it starts a fresh worker. If other work is still running at that moment — for example a call from a turn that was just cancelled, or a background shell command — the worker keeps running until an ordinary close or restart (`SPC e R`). Deleting one of several chats only cleans up that chat and its descendants, and `SPC e K` (delete and start new) still creates its replacement safely. `SPC e s` shuts down the whole project at once: it cancels every chat's turns and queued messages, closes its terminals (Neovim included) and background shell jobs, and stops the project's worker and jail. Chat history is kept, and only the sandbox goes away; reopen a project that was running unjailed with `SPC e E` before resuming it, since an ordinary reopen defaults to jailed.
 - **Unjailed projects**: Opening a project unjailed (`SPC e E` or `U` on a failed project) requires explicit confirmation and gives agents your full filesystem, credentials, and daemon socket access. Use unjailed mode only for trusted projects.
 - **Chat images**: `SPC e i` enters an image path, `SPC e v` pastes a clipboard PNG (Wayland), and `SPC e x` removes the staged image; `RET` on an inline image enlarges it in place (`q`/`Esc` restores). Staged and decoded images are capped at 5 MiB, 8192 px per side, and 16,777,216 pixels total; oversized or malformed images are rejected before sending. Original (not thumbnail) image bytes are sent in provider requests and kept in stored chat history like any other message.
-- **Approvals and automatic edits**: Tools default to `ask` unless allowed by policy (`DEFAULT_ALLOW` read-only tools are confined to the project root). Automatic edits (`SPC e t`) are off for every new chat, apply only to file writes inside the project root, and prompt for confirmation in unjailed projects.
+- **Approvals and automatic edits**: Tools default to `ask` unless allowed by policy (`DEFAULT_ALLOW` read-only tools are confined to the project root). Automatic edits (`SPC e t`) are off for every new chat, apply only to file writes inside the project root, and prompt for confirmation in unjailed projects. Allow all (`SPC e T`) runs every tool call of the chat and its sub-agents without asking, approves what is already waiting, and shows `ALLOW ALL` in the chat header until you turn it off, also across daemon restarts. It overrides `ask` rules and hooks that ask; `deny` rules, rejecting hooks and disabled tools still block, and questions from the agent still wait for you. It is off for every new chat and prompts for confirmation in unjailed projects.
 - **Secrets**: Never put API keys in Nix expressions or `config.json` directly (Nix-managed configs are world-readable in `/nix/store`). Use `gakode login` (writes to `~/.local/state/gakode/credentials.json` under `0700` state dirs) or `apiKeyFile` pointing to a secret path outside `/nix/store`.
 - **Git and PR confirmations**: Committing directly on `main`/`master`/`trunk`, discarding changes, force-pushing with `--force-with-lease`, removing worktrees, and submitting PR approvals or change requests all require explicit confirmation before executing.

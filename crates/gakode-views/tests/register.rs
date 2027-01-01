@@ -29,7 +29,8 @@ fn press(app: &mut App, token: &str) {
 /// directly; `register_does_not_panic_on_duplicate_bindings` above already catches a
 /// literal key-sequence collision via `Registry::bind`'s own panic. These two drive a real
 /// `App` built from our `Registry` instead, to confirm `e S` actually dispatches
-/// `project.status` and lowercase `e s` is not taken, without that introspection API.
+/// `project.status` and lowercase `e s` dispatches `project.shutdown`, which shows the
+/// no-project notice without a project, without that introspection API.
 #[test]
 fn e_capital_s_dispatches_project_status() {
     let mut app = app_with_our_bindings();
@@ -47,23 +48,44 @@ fn e_capital_s_dispatches_project_status() {
 }
 
 #[test]
-fn lowercase_e_s_is_not_bound_in_this_crate() {
+fn lowercase_e_s_without_a_project_shows_the_no_project_notice() {
     let mut app = app_with_our_bindings();
     press(&mut app, "SPC");
     press(&mut app, "e");
     press(&mut app, "s");
     let outbox = app.take_outbox();
     assert!(
-        !outbox
-            .iter()
-            .any(|(_, req)| matches!(req, ClientRequest::Status)),
-        "lowercase e s must not trigger project.status"
+        !outbox.iter().any(|(_, req)| matches!(
+            req,
+            ClientRequest::Status | ClientRequest::ProjectClose { .. }
+        )),
+        "lowercase e s without a project must not queue Status or ProjectClose"
     );
-    assert!(!app.has_float(), "lowercase e s must not open a float");
+    assert!(
+        !app.has_float(),
+        "lowercase e s without a project must not open a float"
+    );
+    let screen = app.screen(80, 24).join("\n");
+    assert!(
+        screen.contains("No project selected"),
+        "lowercase e s without a project must show the no-project notice"
+    );
 }
 
 /// The README checks below only compare against these literal strings, not against the
 /// real `Registry` (see the comment above `e_capital_s_dispatches_project_status`).
+#[test]
+fn readme_documents_the_shutdown_and_stop_turn_keys() {
+    assert!(
+        README.contains("`SPC e s`"),
+        "README must document the project shutdown key"
+    );
+    assert!(
+        README.contains("`SPC e f`, `e w`, `e r`, `e c`, `e q`"),
+        "README must list e q, not e s, as the stop turn key"
+    );
+}
+
 #[test]
 fn readme_documents_the_global_status_keys() {
     assert!(

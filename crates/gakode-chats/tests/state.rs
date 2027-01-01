@@ -118,6 +118,7 @@ async fn attention_overlay_and_revert() {
             question: "which?".into(),
             options: Vec::new(),
             allow_freeform: true,
+            multiple: false,
         },
     }]);
     let (snap, _rx) = svc.subscribe(&chat, 10).await.expect("subscribe");

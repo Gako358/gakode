@@ -41,6 +41,8 @@ pub struct ChatService {
     pub(crate) deps: ChatDeps,
     pub(crate) chats: RwLock<HashMap<ChatId, Arc<ChatCell>>>,
     pub(crate) auto_edit: Mutex<HashMap<ChatId, bool>>,
+    /// Root chats whose tool calls run without asking.
+    pub(crate) allow_all: Mutex<HashSet<ChatId>>,
     pub(crate) running_subagents: Mutex<HashSet<ChatId>>,
     pub(crate) summaries_tx: watch::Sender<Vec<ChatSummary>>,
     // Keeping one receiver alive is not required by tokio::sync::watch, but costs nothing
@@ -94,6 +96,7 @@ impl ChatService {
             deps,
             chats: RwLock::new(HashMap::new()),
             auto_edit: Mutex::new(HashMap::new()),
+            allow_all: Mutex::new(HashSet::new()),
             running_subagents: Mutex::new(HashSet::new()),
             summaries_tx: tx,
             _summaries_rx: rx,
@@ -189,16 +192,26 @@ impl ChatService {
         }
     }
 
+    pub(crate) fn set_allow_all(&self, root_chat: &ChatId, on: bool) {
+        let mut allow_all = self.allow_all.lock().unwrap();
+        if on {
+            allow_all.insert(root_chat.clone());
+        } else {
+            allow_all.remove(root_chat);
+        }
+    }
+
     pub(crate) fn refresh_summaries(&self) {
         let mut list: Vec<ChatSummary> = {
             let chats = self.chats.read().unwrap();
             let auto_edit = self.auto_edit.lock().unwrap();
+            let allow_all = self.allow_all.lock().unwrap();
             chats
                 .values()
                 .map(|cell| {
                     let data = cell.data.lock().unwrap();
                     let ae = *auto_edit.get(&data.root_chat).unwrap_or(&false);
-                    data.summary(ae)
+                    data.summary(ae, allow_all.contains(&data.root_chat))
                 })
                 .collect()
         };
@@ -477,6 +490,14 @@ impl Chats for ChatService {
                 self.append(&root_chat, LogBody::Changed { change })?;
                 self.deps.attention.reevaluate(&root_chat);
             }
+            ChatChange::AllowAll { on } => {
+                let on = *on;
+                let root_chat = cell.data.lock().unwrap().root_chat.clone();
+                // Logged before it takes effect, so a failed write never leaves approvals off.
+                self.append(&root_chat, LogBody::Changed { change })?;
+                self.set_allow_all(&root_chat, on);
+                self.deps.attention.reevaluate(&root_chat);
+            }
         }
         self.refresh_summaries();
         Ok(())
@@ -557,6 +578,7 @@ impl Chats for ChatService {
         for (id, _, _) in &targets {
             self.chats.write().unwrap().remove(id);
             self.auto_edit.lock().unwrap().remove(id);
+            self.allow_all.lock().unwrap().remove(id);
         }
 
         let mut cleanup_confirmed: HashMap<ProjectId, bool> =
@@ -615,6 +637,8 @@ impl Chats for ChatService {
             .get(&root_chat)
             .unwrap_or(&false);
 
+        let allow_all = self.allow_all(&root_chat);
+
         // Captured under one brief lock, released before the (blocking) store read: append()
         // takes the same lock to write, update cached_seq and broadcast, in that order, so a
         // record appended concurrently either lands at seq <= cached_seq (and so is covered by
@@ -623,7 +647,7 @@ impl Chats for ChatService {
         let (mut summary, live_text, live_reasoning, cached_seq, rx) = {
             let data = cell.data.lock().unwrap();
             (
-                data.summary(ae),
+                data.summary(ae, allow_all),
                 data.live_text.clone(),
                 data.live_reasoning.clone(),
                 data.cached_seq,
@@ -884,6 +908,10 @@ impl Chats for ChatService {
             .unwrap()
             .get(root_chat)
             .unwrap_or(&false)
+    }
+
+    fn allow_all(&self, root_chat: &ChatId) -> bool {
+        self.allow_all.lock().unwrap().contains(root_chat)
     }
 
     fn notice(&self, chat: &ChatId, text: String) {

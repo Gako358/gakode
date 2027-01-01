@@ -199,6 +199,7 @@ pub struct FakeProjects {
     f: ProjectsFn,
     requests: Mutex<Vec<WorkerRequest>>,
     projects: watch::Sender<Vec<ProjectSummary>>,
+    closed: Mutex<Vec<ProjectId>>,
 }
 
 impl FakeProjects {
@@ -212,6 +213,7 @@ impl FakeProjects {
             f: Box::new(f),
             requests: Mutex::new(Vec::new()),
             projects,
+            closed: Mutex::new(Vec::new()),
         })
     }
 
@@ -221,6 +223,10 @@ impl FakeProjects {
 
     pub fn set_projects(&self, projects: Vec<ProjectSummary>) {
         self.projects.send_replace(projects);
+    }
+
+    pub fn closed(&self) -> Vec<ProjectId> {
+        self.closed.lock().unwrap().clone()
     }
 }
 
@@ -234,7 +240,8 @@ impl Projects for FakeProjects {
         Ok(ProjectId::from_root(&root))
     }
 
-    async fn close(&self, _id: &ProjectId) -> Result<(), ServiceError> {
+    async fn close(&self, id: &ProjectId) -> Result<(), ServiceError> {
+        self.closed.lock().unwrap().push(id.clone());
         Ok(())
     }
 
@@ -286,6 +293,7 @@ pub enum ChatsCall {
 pub struct FakeChats {
     chats: watch::Sender<Vec<ChatSummary>>,
     auto_edit: Mutex<bool>,
+    allow_all: Mutex<bool>,
     subagent: Mutex<Result<SubagentReport, ServiceError>>,
     calls: Mutex<Vec<ChatsCall>>,
     pushes: Mutex<BTreeMap<ChatId, broadcast::Sender<ChatPush>>>,
@@ -297,6 +305,7 @@ impl FakeChats {
         Arc::new(Self {
             chats,
             auto_edit: Mutex::new(false),
+            allow_all: Mutex::new(false),
             subagent: Mutex::new(Err(ServiceError::NotFound)),
             calls: Mutex::new(Vec::new()),
             pushes: Mutex::new(BTreeMap::new()),
@@ -313,6 +322,10 @@ impl FakeChats {
 
     pub fn set_auto_edit(&self, on: bool) {
         *self.auto_edit.lock().unwrap() = on;
+    }
+
+    pub fn set_allow_all(&self, on: bool) {
+        *self.allow_all.lock().unwrap() = on;
     }
 
     pub fn set_subagent(&self, report: Result<SubagentReport, ServiceError>) {
@@ -453,6 +466,10 @@ impl Chats for FakeChats {
         *self.auto_edit.lock().unwrap()
     }
 
+    fn allow_all(&self, _root_chat: &ChatId) -> bool {
+        *self.allow_all.lock().unwrap()
+    }
+
     fn notice(&self, _chat: &ChatId, _text: String) {}
 
     fn attention_resolved(
@@ -514,6 +531,7 @@ pub struct FakeTerminals {
     revision: watch::Sender<u64>,
     inputs: Mutex<Vec<InputEvent>>,
     effects: broadcast::Sender<TermEffect>,
+    closed: Mutex<Vec<TermId>>,
 }
 
 impl FakeTerminals {
@@ -538,6 +556,7 @@ impl FakeTerminals {
             revision,
             inputs: Mutex::new(Vec::new()),
             effects,
+            closed: Mutex::new(Vec::new()),
         })
     }
 
@@ -548,6 +567,14 @@ impl FakeTerminals {
 
     pub fn inputs(&self) -> Vec<InputEvent> {
         self.inputs.lock().unwrap().clone()
+    }
+
+    pub fn set_list(&self, terminals: Vec<TermSummary>) {
+        self.list.send_replace(terminals);
+    }
+
+    pub fn closed(&self) -> Vec<TermId> {
+        self.closed.lock().unwrap().clone()
     }
 }
 
@@ -590,7 +617,8 @@ impl Terminals for FakeTerminals {
         Ok(())
     }
 
-    async fn close(&self, _id: &TermId) -> Result<(), ServiceError> {
+    async fn close(&self, id: &TermId) -> Result<(), ServiceError> {
+        self.closed.lock().unwrap().push(id.clone());
         Ok(())
     }
 
@@ -793,8 +821,11 @@ pub fn chat_summary(id: &str, state: ChatState) -> ChatSummary {
         cost_usd: None,
         cost_estimated: false,
         auto_edit: false,
+        allow_all: false,
         queued: 0,
         turn_started: None,
+        worked_ms: 0,
+        last_worked_ms: None,
         updated: 0,
     }
 }

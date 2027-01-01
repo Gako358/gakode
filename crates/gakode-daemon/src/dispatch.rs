@@ -3,7 +3,7 @@ use gakode_contracts::{
     ChatState, ClientRequest, ClientResponse, ClientResult, NoticeLevel, ServiceError, ToolCall,
     WorkerError, WorkerRequest, WorkerResponse,
 };
-use gakode_core::{CallId, ChatId};
+use gakode_core::{CallId, ChatId, ProjectId, TermId};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -30,11 +30,74 @@ fn worker_err(err: WorkerError) -> ServiceError {
     }
 }
 
-fn is_running(state: &ChatState) -> bool {
+pub(crate) fn is_running(state: &ChatState) -> bool {
     !matches!(
         state,
         ChatState::Idle | ChatState::Failed { .. } | ChatState::Interrupted
     )
+}
+
+/// Cancels every chat of `project` (sub-agents included), closes every one
+/// of its terminals, then closes the project itself. `NotFound` for a
+/// single chat or terminal is ignored; any other error there does not skip
+/// the project close, but is returned in its place once that close
+/// succeeds.
+async fn close_project(
+    shared: &Arc<Shared>,
+    project: &ProjectId,
+) -> Result<ClientResponse, ServiceError> {
+    let chats: Vec<(ChatId, bool)> = {
+        let rx = shared.parts.chats.watch();
+        rx.borrow()
+            .iter()
+            .filter(|c| &c.project == project)
+            .map(|c| (c.id.clone(), is_running(&c.state)))
+            .collect()
+    };
+    let terminals: Vec<TermId> = {
+        let rx = shared.parts.terminals.watch_list();
+        rx.borrow()
+            .iter()
+            .filter(|t| t.project.as_ref() == Some(project))
+            .map(|t| t.id.clone())
+            .collect()
+    };
+
+    {
+        let mut quiet = shared.quiet_chats.lock().unwrap();
+        for (id, running) in &chats {
+            if *running {
+                quiet.insert(id.clone());
+            }
+        }
+    }
+
+    let mut first_error = None;
+    for (id, _) in &chats {
+        if let Err(err) = shared.parts.chats.cancel(id).await
+            && !matches!(err, ServiceError::NotFound)
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+    }
+    for term in &terminals {
+        if let Err(err) = shared.parts.terminals.close(term).await
+            && !matches!(err, ServiceError::NotFound)
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+        shared.forget_term(term);
+    }
+
+    match shared.parts.projects.close(project).await {
+        Ok(()) => match first_error {
+            Some(err) => Err(err),
+            None => Ok(ClientResponse::Done),
+        },
+        Err(err) => Err(err),
+    }
 }
 
 /// Handles every `ClientRequest` except the watch/unwatch/focus variants, which the
@@ -60,12 +123,7 @@ pub(crate) async fn dispatch(
             .open(root, mode)
             .await
             .map(|id| ClientResponse::Project { id }),
-        ClientRequest::ProjectClose { project } => shared
-            .parts
-            .projects
-            .close(&project)
-            .await
-            .map(|_| ClientResponse::Done),
+        ClientRequest::ProjectClose { project } => close_project(shared, &project).await,
         ClientRequest::ProjectRestart { project } => shared
             .parts
             .projects
@@ -156,12 +214,15 @@ pub(crate) async fn dispatch(
             .history(&chat, before, CHAT_HISTORY_PAGE)
             .await
             .map(|records| ClientResponse::Records { records }),
-        ClientRequest::ChatSend { chat, input } => shared
-            .parts
-            .chats
-            .send(&chat, input)
-            .await
-            .map(|_| ClientResponse::Done),
+        ClientRequest::ChatSend { chat, input } => {
+            shared.quiet_chats.lock().unwrap().remove(&chat);
+            shared
+                .parts
+                .chats
+                .send(&chat, input)
+                .await
+                .map(|_| ClientResponse::Done)
+        }
         ClientRequest::ChatCancel { chat } => shared
             .parts
             .chats

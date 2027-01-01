@@ -1,6 +1,6 @@
 use gakode_contracts::{
     AttentionBody, AttentionItem, ChatState, ChatSummary, ClientRequest, McpStatus, Overview,
-    ProjectState, ProjectSummary, QuestionOption, Usage,
+    ProjectState, ProjectSummary, QuestionOption, TermKind, TermSummary, Usage,
 };
 use gakode_core::config::ModelRef;
 use gakode_core::{AttentionId, ChatId, ProjectId};
@@ -28,8 +28,11 @@ fn chat(id: &str, project: &ProjectId, title: &str, state: ChatState, updated: u
         cost_usd: None,
         cost_estimated: false,
         auto_edit: false,
+        allow_all: false,
         queued: 0,
         turn_started: None,
+        worked_ms: 0,
+        last_worked_ms: None,
         updated,
     }
 }
@@ -351,6 +354,7 @@ fn a_row_with_two_waiting_items_shows_a_count() {
                     question: "which one?".into(),
                     options: vec![],
                     allow_freeform: true,
+                    multiple: false,
                 },
             },
         ],
@@ -460,6 +464,7 @@ fn answering_a_question_with_options_shows_a_pick_not_a_free_text_prompt() {
                     },
                 ],
                 allow_freeform: false,
+                multiple: false,
             },
         }],
         terminals: vec![],
@@ -512,6 +517,7 @@ fn question_item(id: &str, project: &ProjectId, chat: &ChatId, at: u64) -> Atten
             question: "continue?".into(),
             options: vec![],
             allow_freeform: true,
+            multiple: false,
         },
     }
 }
@@ -1272,4 +1278,227 @@ fn failed_project_rows_print_state_and_waiting_badge_before_the_error_detail() {
             "the long error cannot fit at {cols} cols; it must not have displaced anything, got: {project_line}"
         );
     }
+}
+
+fn project_summary(id: &ProjectId, name: &str) -> ProjectSummary {
+    ProjectSummary {
+        id: id.clone(),
+        root: format!("/tmp/{name}").into(),
+        name: name.into(),
+        state: ProjectState::Closed,
+        jailed: true,
+        profile: "github".into(),
+        mcp: vec![],
+        warnings: vec![],
+        last_used: 0,
+    }
+}
+
+fn select(h: &mut Harness, text: &str) {
+    for _ in 0..20 {
+        h.key("k");
+    }
+    for _ in 0..20 {
+        if h.screen()
+            .iter()
+            .any(|l| l.starts_with("> ") && l.contains(text))
+        {
+            return;
+        }
+        h.key("j");
+    }
+    panic!("no row contains {text}: {:?}", h.screen());
+}
+
+fn requested(actions: Vec<Action>) -> Vec<ClientRequest> {
+    actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Request { req, .. } => Some(req),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Project one: a root chat with a sub-agent. Project two: one chat.
+fn deletable_overview(state: ChatState) -> Overview {
+    let one = ProjectId::from("p-1");
+    let two = ProjectId::from("p-2");
+    Overview {
+        projects: vec![
+            project_summary(&one, "alpha"),
+            project_summary(&two, "beta"),
+        ],
+        chats: vec![
+            chat("c-root", &one, "root chat", state, 3),
+            with_parent(
+                chat("c-sub", &one, "sub chat", ChatState::Idle, 2),
+                "c-root",
+            ),
+            chat("c-other", &two, "other chat", ChatState::Idle, 1),
+        ],
+        attention: vec![],
+        terminals: vec![],
+    }
+}
+
+fn overview_harness(overview: Overview) -> Harness {
+    let mut h = Harness::new(
+        gakode_views::overview::create(&serde_json::Value::Null),
+        100,
+        24,
+    );
+    h.overview(overview);
+    h
+}
+
+#[test]
+fn d_marks_a_chat_with_its_sub_agents_and_x_deletes_it_once() {
+    let mut h = overview_harness(deletable_overview(ChatState::Idle));
+    select(&mut h, "root chat");
+    h.key("d");
+    assert!(requested(h.actions()).is_empty(), "d alone deletes nothing");
+    let screen = h.screen();
+    for (title, marked) in [
+        ("root chat", true),
+        ("sub chat", true),
+        ("other chat", false),
+    ] {
+        let line = screen.iter().find(|l| l.contains(title)).unwrap();
+        assert_eq!(line[2..].starts_with("D "), marked, "got: {line}");
+    }
+
+    h.key("x");
+    assert_eq!(
+        requested(h.actions()),
+        vec![ClientRequest::ChatDelete {
+            chat: "c-root".into()
+        }],
+        "the daemon removes the sub-agents of a root chat itself"
+    );
+    h.key("x");
+    assert!(requested(h.actions()).is_empty(), "x clears the marks");
+}
+
+#[test]
+fn a_second_d_unmarks_and_x_then_deletes_nothing() {
+    let mut h = overview_harness(deletable_overview(ChatState::Idle));
+    select(&mut h, "root chat");
+    h.key("d d x");
+    assert!(requested(h.actions()).is_empty());
+}
+
+#[test]
+fn a_marked_sub_agent_is_deleted_without_its_parent() {
+    let mut h = overview_harness(deletable_overview(ChatState::Idle));
+    select(&mut h, "sub chat");
+    h.key("d x");
+    assert_eq!(
+        requested(h.actions()),
+        vec![ClientRequest::ChatDelete {
+            chat: "c-sub".into()
+        }]
+    );
+}
+
+#[test]
+fn deleting_an_idle_project_deletes_its_chats_then_forgets_it() {
+    let mut h = overview_harness(deletable_overview(ChatState::Idle));
+    select(&mut h, "alpha [");
+    h.key("d x");
+    assert_eq!(
+        requested(h.actions()),
+        vec![
+            ClientRequest::ChatDelete {
+                chat: "c-root".into()
+            },
+            ClientRequest::ProjectForget {
+                project: "p-1".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn deleting_a_project_with_running_work_asks_first() {
+    let mut overview = deletable_overview(ChatState::Thinking);
+    overview.terminals = vec![TermSummary {
+        id: "t-1".into(),
+        project: Some("p-1".into()),
+        title: "shell".into(),
+        kind: TermKind::Shell,
+        exited: None,
+    }];
+    let mut h = overview_harness(overview);
+    select(&mut h, "alpha [");
+    h.key("d");
+    h.actions();
+    h.key("x");
+    let mut actions = h.actions();
+    assert_eq!(actions.len(), 1);
+    let Some(Action::Confirm { text, yes }) = actions.pop() else {
+        panic!("expected a confirmation");
+    };
+    assert!(
+        text.contains("Stops 1 running chat and 1 terminal."),
+        "got: {text}"
+    );
+    assert_eq!(
+        requested(yes),
+        vec![
+            ClientRequest::TermClose { term: "t-1".into() },
+            ClientRequest::ChatDelete {
+                chat: "c-root".into()
+            },
+            ClientRequest::ProjectForget {
+                project: "p-1".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn d_on_a_pending_approval_denies_it_and_marks_nothing() {
+    let mut overview = deletable_overview(ChatState::WaitingApproval);
+    overview.attention = vec![approval_item("a-1", &"p-1".into(), &"c-root".into(), 1)];
+    let mut h = overview_harness(overview);
+    select(&mut h, "root chat");
+    h.key("d");
+    assert!(matches!(
+        h.requests().as_slice(),
+        [(_, ClientRequest::Decide { .. })]
+    ));
+    h.key("x");
+    assert!(requested(h.actions()).is_empty());
+}
+
+#[test]
+fn a_mark_does_not_survive_its_row_disappearing() {
+    let full = deletable_overview(ChatState::Idle);
+    let mut h = overview_harness(full.clone());
+    select(&mut h, "alpha [");
+    h.key("d");
+    h.overview(empty_overview(vec![]));
+    h.screen();
+    h.overview(full);
+    h.screen();
+    h.key("x");
+    assert!(requested(h.actions()).is_empty());
+}
+
+#[test]
+fn answering_a_multiple_question_opens_its_chat() {
+    let mut overview = deletable_overview(ChatState::WaitingQuestion);
+    let mut item = question_item("a-1", &"p-1".into(), &"c-root".into(), 1);
+    if let AttentionBody::Question { multiple, .. } = &mut item.body {
+        *multiple = true;
+    }
+    overview.attention = vec![item];
+    let mut h = overview_harness(overview);
+    select(&mut h, "root chat");
+    h.key("A");
+    assert!(matches!(
+        h.actions().as_slice(),
+        [Action::Open { spec, .. }] if *spec == ViewSpec::chat(&ChatId::from("c-root"))
+    ));
 }

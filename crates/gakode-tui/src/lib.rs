@@ -1,4 +1,5 @@
 mod app;
+mod bars;
 mod client;
 mod floats;
 mod screen;

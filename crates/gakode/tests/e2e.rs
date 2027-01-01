@@ -998,7 +998,7 @@ async fn screen_chat_message_and_approval() {
     // Start a chat with the documented keys ("SPC e n": new chat).
     support::send_keys(&service, &term, &["SPC", "e", "n"]).await;
     support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
-        s.contains("test-lead")
+        s.contains("i: write a message")
     })
     .await;
 
@@ -1059,7 +1059,7 @@ async fn screen_terminal_navigation_detach_and_reattach() {
     support::open_project_unjailed(&service, &term, &project_root).await;
     support::send_keys(&service, &term, &["SPC", "e", "n"]).await;
     support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
-        s.contains("test-lead")
+        s.contains("i: write a message")
     })
     .await;
 
@@ -1235,4 +1235,249 @@ async fn screen_terminal_navigation_detach_and_reattach() {
     gakode_contracts::Terminals::close(&*service, &term2)
         .await
         .expect("close the final pty");
+}
+
+/// `ProjectClose` on a project with a chat running a tool call and a live terminal must
+/// cancel the turn, close the terminal, close the project, keep the chat listed with its
+/// history, leave no leftover process, and not let any late call reopen it.
+#[tokio::test]
+async fn ac01_project_close_cancels_the_turn_closes_the_terminal_and_stays_closed() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat_with_agent(&client, &project, Some("test-lead"), "test").await;
+
+    let dur = support::unique_sleep_seconds();
+    support::send_text(
+        &client,
+        &chat,
+        &format!("CANCEL_TEST dur={dur}: run a long command"),
+    )
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Tool)
+    })
+    .await;
+
+    let term_response = support::request(
+        &client,
+        ClientRequest::TermOpen {
+            open: TermOpen {
+                project: Some(project.clone()),
+                cwd: env.project_root(),
+                kind: TermKind::Shell,
+                title: None,
+                cols: 80,
+                rows: 24,
+            },
+        },
+    )
+    .await;
+    let term = match term_response {
+        ClientResponse::Term { id } => id,
+        other => panic!("expected a Term id, got {other:?}"),
+    };
+
+    let response = support::request(
+        &client,
+        ClientRequest::ProjectClose {
+            project: project.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(response, ClientResponse::Done),
+        "ProjectClose must succeed: {response:?}"
+    );
+
+    // All three conditions below (closed project, closed terminal, idle chat) can land in a
+    // single overview push: checked together so a wait never blocks on a push that already
+    // passed while an earlier, separate wait was still consuming it.
+    support::wait_for_overview(&mut pushes, Duration::from_secs(10), |overview| {
+        let project_closed = overview
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .is_some_and(|p| matches!(p.state, gakode_contracts::ProjectState::Closed));
+        let terminal_gone = !overview.terminals.iter().any(|t| t.id == term);
+        let chat_idle = overview
+            .chats
+            .iter()
+            .find(|c| c.id == chat)
+            .is_some_and(|c| matches!(c.state, ChatState::Idle));
+        project_closed && terminal_gone && chat_idle
+    })
+    .await;
+
+    let history = support::request(
+        &client,
+        ClientRequest::ChatHistory {
+            chat: chat.clone(),
+            before: u64::MAX,
+        },
+    )
+    .await;
+    let ClientResponse::Records { records } = history else {
+        panic!("expected chat history, got {history:?}");
+    };
+    let has_cancel_message = records.iter().any(|record| {
+        matches!(&record.body, gakode_contracts::LogBody::Message { message, .. }
+        if message.role == gakode_contracts::Role::User
+            && message.parts.iter().any(|part| matches!(
+                part,
+                gakode_contracts::Part::Text { text } if text.contains("CANCEL_TEST")
+            )))
+    });
+    assert!(
+        has_cancel_message,
+        "chat history after the close must still contain the CANCEL_TEST user message"
+    );
+    let has_finished_turn = records
+        .iter()
+        .any(|record| matches!(record.body, gakode_contracts::LogBody::TurnFinished { .. }));
+    assert!(
+        has_finished_turn,
+        "chat history after the close must contain the finished (cancelled) turn"
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if let Ok(leftover) = std::process::Command::new("pgrep")
+        .args(["-f", &format!("sleep {dur}")])
+        .output()
+    {
+        assert!(
+            !leftover.status.success(),
+            "shutdown must not leave the cancelled shell command (unique duration {dur}) running"
+        );
+    }
+
+    // No leftover call (e.g. from the cancelled turn's own tool call) must restart the
+    // worker/jail after the close.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut client2 = env.connect().await;
+    support::request(&client2, ClientRequest::WatchOverview).await;
+    let mut pushes2 = client2.pushes();
+    support::wait_for_project(&mut pushes2, &project, Duration::from_secs(5), |summary| {
+        matches!(summary.state, gakode_contracts::ProjectState::Closed)
+    })
+    .await;
+}
+
+/// The overview's `x` sends `TermClose`, `ChatDelete` and `ProjectForget` at once: the daemon
+/// runs them concurrently, and together they must remove a busy project without touching disk.
+#[tokio::test]
+async fn deleting_a_busy_project_removes_it_with_its_chats_and_keeps_its_files() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new(addr).await;
+    env.start_daemon().await;
+
+    let mut client = env.connect().await;
+    support::request(&client, ClientRequest::WatchOverview).await;
+    let mut pushes = client.pushes();
+    let project = support::open_unjailed_project(&client, &mut pushes, env.project_root()).await;
+    let chat = support::create_chat_with_agent(&client, &project, Some("test-lead"), "test").await;
+    let dur = support::unique_sleep_seconds();
+    support::send_text(
+        &client,
+        &chat,
+        &format!("CANCEL_TEST dur={dur}: run a long command"),
+    )
+    .await;
+    support::wait_for_chat(&mut pushes, &chat, Duration::from_secs(10), |summary| {
+        matches!(summary.state, ChatState::Tool)
+    })
+    .await;
+    let ClientResponse::Term { id: term } = support::request(
+        &client,
+        ClientRequest::TermOpen {
+            open: TermOpen {
+                project: Some(project.clone()),
+                cwd: env.project_root(),
+                kind: TermKind::Shell,
+                title: None,
+                cols: 80,
+                rows: 24,
+            },
+        },
+    )
+    .await
+    else {
+        panic!("expected a Term id");
+    };
+
+    let responses = tokio::join!(
+        support::request(&client, ClientRequest::TermClose { term }),
+        support::request(&client, ClientRequest::ChatDelete { chat }),
+        support::request(&client, ClientRequest::ProjectForget { project }),
+    );
+    assert!(
+        matches!(
+            responses,
+            (
+                ClientResponse::Done,
+                ClientResponse::Done,
+                ClientResponse::Done
+            )
+        ),
+        "every part of the deletion must succeed: {responses:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut client2 = env.connect().await;
+    support::request(&client2, ClientRequest::WatchOverview).await;
+    let mut pushes2 = client2.pushes();
+    support::wait_for_overview(&mut pushes2, Duration::from_secs(5), |overview| {
+        overview.projects.is_empty()
+            && overview.chats.is_empty()
+            && overview.terminals.is_empty()
+            && overview.attention.is_empty()
+    })
+    .await;
+    assert!(env.project_root().is_dir(), "project files must be kept");
+}
+
+/// Drives the real program through a pty to check the top and bottom bars show project,
+/// agent and model text, then that "SPC e s" returns to the overview with the project shown
+/// as closed.
+#[tokio::test]
+async fn screen_status_bars_and_shutdown_key_close_the_project() {
+    let (addr, _log) = support::spawn_fake_model_server().await;
+    let mut env = support::Env::new_for_screen_test(addr).await;
+    env.start_daemon().await;
+    let project_root = env.project_root();
+
+    let service = gakode_term::TermService::new();
+    let term = support::open_screen(&service, &env, 100, 30).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(15), |s| {
+        s.contains("Overview")
+    })
+    .await;
+
+    support::open_project_unjailed(&service, &term, &project_root).await;
+
+    support::send_keys(&service, &term, &["SPC", "e", "n"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("i: write a message")
+    })
+    .await;
+
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
+        s.contains("project \u{2502} test-lead \u{2502} test/test-model") && s.contains("total ")
+    })
+    .await;
+
+    support::send_keys(&service, &term, &["SPC", "e", "s"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        s.contains("Overview") && s.contains("closed")
+    })
+    .await;
+
+    gakode_contracts::Terminals::close(&*service, &term)
+        .await
+        .expect("close the pty");
 }

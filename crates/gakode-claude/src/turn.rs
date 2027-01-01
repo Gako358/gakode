@@ -431,11 +431,16 @@ async fn attempt_turn(
 
     let ready = Arc::new(AtomicBool::new(false));
     let registry = Arc::new(CallRegistry::new());
+    // rmcp runs handlers detached, so a call can outlive this function when
+    // claude exits early; this guard cancels it regardless, closing the
+    // restart path a dropped-but-uncancelled turn token would otherwise leave.
+    let calls_cancel = cancel.child_token();
+    let _calls_guard = calls_cancel.clone().drop_guard();
     let handler = GakodeMcpHandler::new(
         input.tools.clone(),
         gateway.clone(),
         Arc::new(input.ctx.clone()),
-        cancel.clone(),
+        calls_cancel,
         ready.clone(),
         registry.clone(),
     );

@@ -154,6 +154,7 @@ fn sample_attention_item() -> AttentionItem {
                 description: None,
             }],
             allow_freeform: false,
+            multiple: false,
         },
     }
 }
@@ -257,6 +258,7 @@ fn gateway_enums_roundtrip() {
                 description: Some("do it".into()),
             }],
             allow_freeform: true,
+            multiple: false,
         },
     ]);
     roundtrip_all(vec![
@@ -281,6 +283,7 @@ fn gateway_enums_roundtrip() {
             profile: "default".into(),
         },
         ChatChange::AutoEdit { on: true },
+        ChatChange::AllowAll { on: true },
     ]);
     roundtrip_all(vec![
         ServiceError::NotFound,

@@ -168,6 +168,10 @@ impl Chats for ChatsWithoutOne {
     fn auto_edit(&self, root_chat: &ChatId) -> bool {
         self.inner.auto_edit(root_chat)
     }
+
+    fn allow_all(&self, root_chat: &ChatId) -> bool {
+        self.inner.allow_all(root_chat)
+    }
     fn notice(&self, chat: &ChatId, text: String) {
         self.inner.notice(chat, text)
     }

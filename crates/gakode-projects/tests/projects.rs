@@ -574,7 +574,7 @@ async fn cancelled_wait_does_not_dispatch_and_next_request_succeeds() {
     );
     match &frames[0] {
         ToWorker::Init { init } => {
-            assert_eq!(init.protocol, 1);
+            assert_eq!(init.protocol, gakode_contracts::PROTOCOL);
             assert_eq!(init.project, id);
             assert_eq!(init.root, root);
             assert!(init.jailed);

@@ -62,6 +62,10 @@ impl Gateway {
             && gakode_policy::inside(&ctx.root, &call.args)
     }
 
+    fn allow_all(&self, root_chat: &ChatId) -> bool {
+        self.chats().is_some_and(|chats| chats.allow_all(root_chat))
+    }
+
     async fn decide_call(
         &self,
         ctx: &ToolCtx,
@@ -220,6 +224,11 @@ impl Gateway {
             },
         };
         let rx = self.attention.push(item, ctx.root.clone());
+        // Allow-all may have been turned on after this call was checked but before it became
+        // visible to `reevaluate`.
+        if self.allow_all(&ctx.root_chat) {
+            Attention::reevaluate(self, &ctx.root_chat);
+        }
         tokio::select! {
             res = rx => match res {
                 Ok(Resolution::AutoEdit) => ApprovalOutcome::Allow { confine: true },
@@ -273,6 +282,11 @@ impl Gateway {
             .get("allowFreeform")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let multiple = call
+            .args
+            .get("multiple")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let id = AttentionId::new();
         let item = AttentionItem {
             id: id.clone(),
@@ -286,6 +300,7 @@ impl Gateway {
                 question,
                 options,
                 allow_freeform,
+                multiple,
             },
         };
         let rx = self.attention.push(item, ctx.root.clone());
@@ -421,6 +436,7 @@ impl ToolGateway for Gateway {
         let confine = match self.decide_call(ctx, &call, agent, &cancel).await {
             Decided::Deny { reason } => return own_tools::denied(reason),
             Decided::Run { confine } => confine,
+            Decided::Ask { .. } if self.allow_all(&ctx.root_chat) => false,
             Decided::Ask { reason } => {
                 let preview = self.fetch_preview(ctx, &call, &cancel).await;
                 match self
@@ -494,6 +510,7 @@ impl Attention for Gateway {
     fn reevaluate(&self, root_chat: &ChatId) {
         let Some(chats) = self.chats() else { return };
         let auto_edit = chats.auto_edit(root_chat);
+        let allow_all = chats.allow_all(root_chat);
         let matching: Vec<_> = self
             .attention
             .snapshot()
@@ -503,6 +520,9 @@ impl Attention for Gateway {
                 let AttentionBody::Approval { tool, args, .. } = &item.body else {
                     return None;
                 };
+                if allow_all {
+                    return Some((item.id, Resolution::Explicit(Decision::Allow)));
+                }
                 if self.remembered.contains(root_chat, tool, args) {
                     return Some((item.id, Resolution::Remembered));
                 }

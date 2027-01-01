@@ -1,3 +1,4 @@
+use crate::dispatch::is_running;
 use crate::focus::root_of;
 use crate::shared::Shared;
 use gakode_contracts::{AttentionBody, AttentionItem, ChatState, ChatSummary};
@@ -145,6 +146,12 @@ fn handle_chats(
         let Some(before) = prev.iter().find(|p| p.id == c.id) else {
             continue;
         };
+        if is_running(&before.state)
+            && !is_running(&c.state)
+            && shared.quiet_chats.lock().unwrap().remove(&c.id)
+        {
+            continue;
+        }
         let root = root_of(cur, &c.id);
         if matches!(c.state, ChatState::Failed { .. })
             && !matches!(before.state, ChatState::Failed { .. })

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use gakode_contracts::{
@@ -16,6 +16,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::bars;
 use crate::client::{Client, ClientError};
 use crate::floats::{ConfirmView, PickerView, PromptView};
 use crate::screen::buffer_to_lines;
@@ -183,7 +184,7 @@ impl App {
     }
 
     fn sync_sizes(&mut self) {
-        let rects = self.windows.layout_rects(self.area);
+        let rects = self.windows.layout_rects(main_area(self.area));
         let mut seen = std::collections::HashSet::new();
         for (pid, rect) in rects {
             let inner = Block::default().borders(Borders::ALL).inner(rect);
@@ -283,6 +284,19 @@ impl App {
 
     pub fn has_float(&self) -> bool {
         !self.floats.is_empty()
+    }
+
+    /// True while `run_loop`'s one-second branch must stay armed: the focused pane's bar
+    /// clock is running, or a notice is shown and must be able to expire.
+    pub fn needs_tick(&self) -> bool {
+        if self.notice.is_some() {
+            return true;
+        }
+        self.windows
+            .pane(self.windows.focused_id())
+            .map(|pane| pane.view.spec())
+            .and_then(|spec| bars::bar_chat(&spec, &self.overview).map(bars::clock_running))
+            .unwrap_or(false)
     }
 
     pub fn take_outbox(&mut self) -> Vec<(u64, ClientRequest)> {
@@ -544,7 +558,7 @@ impl App {
 
     fn pane_at(&self, row: u16, col: u16) -> Option<(PaneId, Rect)> {
         self.windows
-            .layout_rects(self.area)
+            .layout_rects(main_area(self.area))
             .into_iter()
             .find(|(_, rect)| {
                 row >= rect.y
@@ -1071,7 +1085,8 @@ impl App {
     /// float is open (even `None`, which then hides the cursor), otherwise the focused
     /// pane's. A position outside the view's own render rect is dropped.
     fn render_into(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
-        let rects = self.windows.layout_rects(area);
+        let inner_area = main_area(area);
+        let rects = self.windows.layout_rects(inner_area);
         let focused = self.windows.focused_id();
         let theme = self.theme;
         let mut focused_cursor = None;
@@ -1106,6 +1121,9 @@ impl App {
             }
         }
         let now = now_ms();
+        if inner_area != area {
+            self.render_bars(area, buf, now);
+        }
         if let Some((_, _, until)) = &self.notice
             && now >= *until
         {
@@ -1165,9 +1183,40 @@ impl App {
             width: area.width,
             height: 1,
         };
+        Clear.render(rect, buf);
         Paragraph::new(text.to_string())
             .style(Style::default().fg(theme.white).bg(theme.bg_alt))
             .render(rect, buf);
+    }
+
+    /// Full-width top and bottom rows, following the focused pane even while a float is
+    /// open.
+    fn render_bars(&self, area: Rect, buf: &mut Buffer, now: u64) {
+        let Some(pane) = self.windows.pane(self.windows.focused_id()) else {
+            return;
+        };
+        let spec = pane.view.spec();
+        let style = Style::default().fg(self.theme.fg).bg(self.theme.bg_alt);
+        let top = bars::top_bar_text(&spec, &self.overview);
+        let bottom = bars::bottom_bar_text(&spec, &self.overview, now);
+        Paragraph::new(top).style(style).render(
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            },
+            buf,
+        );
+        Paragraph::new(bottom).style(style).render(
+            Rect {
+                x: area.x,
+                y: area.y + area.height - 1,
+                width: area.width,
+                height: 1,
+            },
+            buf,
+        );
     }
 }
 
@@ -1185,6 +1234,21 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
         y: area.y + (area.height.saturating_sub(height)) / 2,
         width,
         height,
+    }
+}
+
+/// The window area with one row reserved at the top and bottom for the status bars;
+/// unchanged below 5 rows, where the bars would leave no room for a pane.
+fn main_area(area: Rect) -> Rect {
+    if area.height >= 5 {
+        Rect {
+            x: area.x,
+            y: area.y + 1,
+            width: area.width,
+            height: area.height - 2,
+        }
+    } else {
+        area
     }
 }
 
@@ -1555,6 +1619,9 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
             // `request_redraw` wakes this branch so the loop draws once more without
             // any new input, push or response, and without polling on a timer.
             _ = crate::REDRAW.notified() => {}
+            // Ticks the bars' clock and lets a notice expire; disabled whenever neither
+            // applies, so an idle loop still does not poll.
+            _ = tokio::time::sleep(Duration::from_secs(1)), if app.needs_tick() => {}
         }
 
         if app.exit.is_none() {
@@ -1606,8 +1673,14 @@ mod tests {
         App, TerminalGuard, TerminalIo, leave_with_best_effort, load_terminal_leader,
         translate_event,
     };
-    use crate::view::{Action, Capture, Cx, Handled, Place, Registry, RenderCx, View, ViewSpec};
-    use gakode_contracts::{ClientRequest, ClientResponse, ClientResult};
+    use crate::view::{
+        Action, Binding, Capture, Cx, Handled, Place, Registry, RenderCx, View, ViewSpec,
+    };
+    use gakode_contracts::testing::{chat_summary, project_summary};
+    use gakode_contracts::{
+        ChatState, ClientRequest, ClientResponse, ClientResult, NoticeLevel, Overview,
+        ProjectState, TermKind, TermSummary,
+    };
     use gakode_core::{InputEvent, Key, KeyCode, TermId};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -2075,16 +2148,16 @@ mod tests {
 
     #[test]
     fn render_into_returns_the_focused_panes_cursor() {
-        let mut app = app_with_cursor_pane(Some((2, 1)), 10, 5);
+        let mut app = app_with_cursor_pane(Some((2, 2)), 10, 5);
         let area = Rect::new(0, 0, 10, 5);
         let mut buf = Buffer::empty(area);
-        assert_eq!(app.render_into(area, &mut buf), Some((2, 1)));
+        assert_eq!(app.render_into(area, &mut buf), Some((2, 2)));
     }
 
     #[test]
     fn render_into_ignores_a_cursor_outside_the_panes_own_rect() {
-        // The pane's inner rect at 10x5 with a border on every side is (1,1,8,3); (0, 0)
-        // is the border cell, outside it.
+        // The status bars take rows 0 and 4; the pane's inner rect at 10x5 with a
+        // border on every side is (1,2,8,1), so (0, 0) is outside it.
         let mut app = app_with_cursor_pane(Some((0, 0)), 10, 5);
         let area = Rect::new(0, 0, 10, 5);
         let mut buf = Buffer::empty(area);
@@ -2121,12 +2194,363 @@ mod tests {
 
     #[test]
     fn draw_sets_the_terminal_cursor_from_render_into() {
-        let mut app = app_with_cursor_pane(Some((2, 1)), 10, 5);
+        let mut app = app_with_cursor_pane(Some((2, 2)), 10, 5);
         let backend = ratatui::backend::TestBackend::new(10, 5);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         super::draw(&mut terminal, &mut app).unwrap();
         let position = terminal.get_cursor_position().unwrap();
-        assert_eq!((position.x, position.y), (2, 1));
+        assert_eq!((position.x, position.y), (2, 2));
+    }
+
+    fn app_with_project_pane(project_id: &str, cols: u16, rows: u16) -> App {
+        let mut registry = Registry::new();
+        registry.view("inert", |arg| {
+            Box::new(InertView {
+                spec: ViewSpec {
+                    kind: "project".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        App::new(
+            registry,
+            ViewSpec {
+                kind: "inert".to_string(),
+                arg: serde_json::json!({ "project": project_id }),
+            },
+            cols,
+            rows,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("inert view registered")
+    }
+
+    #[test]
+    fn bars_are_drawn_on_the_first_and_last_rows() {
+        let project = project_summary("PROJ", ProjectState::Ready);
+        let mut app = app_with_project_pane(project.id.as_str(), 20, 6);
+        let mut chat = chat_summary("c-1", ChatState::Idle);
+        chat.project = project.id.clone();
+        app.overview(Overview {
+            projects: vec![project],
+            chats: vec![chat],
+            ..Overview::default()
+        });
+
+        let screen = app.screen(20, 6);
+        assert!(screen[0].starts_with("PROJ"), "top bar missing: {screen:?}");
+        assert!(
+            screen[5].starts_with("total 0s"),
+            "bottom bar missing: {screen:?}"
+        );
+    }
+
+    #[test]
+    fn four_rows_draws_no_bars_and_does_not_panic() {
+        let project = project_summary("PROJ", ProjectState::Ready);
+        let mut app = app_with_project_pane(project.id.as_str(), 20, 4);
+        let mut chat = chat_summary("c-1", ChatState::Idle);
+        chat.project = project.id.clone();
+        app.overview(Overview {
+            projects: vec![project],
+            chats: vec![chat],
+            ..Overview::default()
+        });
+
+        let screen = app.screen(20, 4);
+        assert_eq!(screen.len(), 4);
+        for line in &screen {
+            assert!(!line.contains("PROJ"), "no bars under 5 rows: {screen:?}");
+            assert!(!line.contains("total"), "no bars under 5 rows: {screen:?}");
+        }
+    }
+
+    #[test]
+    fn the_leader_menu_covers_the_bottom_bar_and_it_returns_once_closed() {
+        let project = project_summary("PROJ", ProjectState::Ready);
+        let mut app = app_with_project_pane(project.id.as_str(), 20, 6);
+        let mut chat = chat_summary("c-1", ChatState::Idle);
+        chat.project = project.id.clone();
+        app.overview(Overview {
+            projects: vec![project],
+            chats: vec![chat],
+            ..Overview::default()
+        });
+        assert!(app.screen(20, 6)[5].starts_with("total 0s"));
+
+        app.handle_input(InputEvent::Key {
+            key: Key::from_str("SPC").unwrap(),
+        });
+        assert!(
+            !app.screen(20, 6)[5].starts_with("total 0s"),
+            "the leader menu must cover the bottom bar"
+        );
+
+        app.handle_input(InputEvent::Key {
+            key: Key::from_str("x").unwrap(),
+        });
+        assert!(
+            app.screen(20, 6)[5].starts_with("total 0s"),
+            "the bottom bar must return once the leader menu closes"
+        );
+    }
+
+    fn app_with_a_long_frozen_bottom_bar(
+        registry: Registry,
+        cols: u16,
+        rows: u16,
+    ) -> (App, String) {
+        let project = project_summary("PROJ", ProjectState::Ready);
+        let mut app = App::new(
+            registry,
+            ViewSpec {
+                kind: "inert".to_string(),
+                arg: serde_json::json!({ "project": project.id.as_str() }),
+            },
+            cols,
+            rows,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("inert view registered");
+        let mut chat = chat_summary("c-1", ChatState::Idle);
+        chat.project = project.id.clone();
+        chat.worked_ms = 3_723_000;
+        chat.turn_started = Some(1_000);
+        chat.last_worked_ms = Some(124_000);
+        app.overview(Overview {
+            projects: vec![project],
+            chats: vec![chat],
+            ..Overview::default()
+        });
+        let bar = app.screen(cols, rows)[(rows - 1) as usize].clone();
+        assert_eq!(
+            bar,
+            format!(
+                "{:<width$}",
+                "total 1h 02m 03s │ last 2m 04s",
+                width = cols as usize
+            )
+        );
+        (app, bar)
+    }
+
+    fn inert_project_registry() -> Registry {
+        let mut registry = Registry::new();
+        registry.view("inert", |arg| {
+            Box::new(InertView {
+                spec: ViewSpec {
+                    kind: "project".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        registry
+    }
+
+    #[test]
+    fn a_notice_shorter_than_the_bar_text_clears_the_leftover_and_the_bar_returns() {
+        let (mut app, bar) = app_with_a_long_frozen_bottom_bar(inert_project_registry(), 40, 6);
+
+        app.show_notice(NoticeLevel::Info, "Saved".to_string());
+        assert_eq!(
+            app.screen(40, 6)[5],
+            format!("{:<40}", "Saved"),
+            "the notice must clear the bar's leftover symbols, not just overwrite its own text"
+        );
+
+        app.notice = None;
+        assert_eq!(
+            app.screen(40, 6)[5],
+            bar,
+            "the bottom bar must return once the notice is gone"
+        );
+    }
+
+    #[test]
+    fn a_leader_menu_shorter_than_the_bar_text_clears_the_leftover_and_the_bar_returns() {
+        let mut registry = inert_project_registry();
+        registry.bind(Binding {
+            keys: "z a",
+            label: "Z",
+            command: "noop",
+        });
+        let (mut app, bar) = app_with_a_long_frozen_bottom_bar(registry, 40, 6);
+
+        app.handle_input(InputEvent::Key {
+            key: Key::from_str("SPC").unwrap(),
+        });
+        app.handle_input(InputEvent::Key {
+            key: Key::from_str("z").unwrap(),
+        });
+        assert_eq!(
+            app.screen(40, 6)[5],
+            format!("{:<40}", "a Z  "),
+            "the leader menu must clear the bar's leftover symbols even though it is shorter"
+        );
+
+        app.handle_input(InputEvent::Key {
+            key: Key::from_str("x").unwrap(),
+        });
+        assert_eq!(
+            app.screen(40, 6)[5],
+            bar,
+            "the bottom bar must return once the leader menu closes"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_bar_reaches_no_pane() {
+        let app = app_with_project_pane("p-1", 20, 6);
+        assert_eq!(app.pane_at(0, 0), None, "row 0 is the top bar, not a pane");
+        assert_eq!(
+            app.pane_at(5, 0),
+            None,
+            "the last row is the bottom bar, not a pane"
+        );
+    }
+
+    #[test]
+    fn needs_tick_is_true_for_a_running_chat_seen_from_a_terminal_pane() {
+        let term_id = TermId::from("t-1");
+        let mut registry = Registry::new();
+        registry.view("inert", |arg| {
+            Box::new(InertView {
+                spec: ViewSpec {
+                    kind: "term".to_string(),
+                    arg: arg.clone(),
+                },
+            })
+        });
+        let mut app = App::new(
+            registry,
+            ViewSpec {
+                kind: "inert".to_string(),
+                arg: serde_json::json!({ "term": term_id.as_str() }),
+            },
+            80,
+            24,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("inert view registered");
+        assert!(!app.needs_tick(), "no overview yet, nothing to tick for");
+
+        let project = project_summary("PROJ", ProjectState::Ready);
+        let mut chat = chat_summary("c-1", ChatState::Thinking);
+        chat.project = project.id.clone();
+        chat.turn_started = Some(1_000);
+        let term = TermSummary {
+            id: term_id.clone(),
+            project: Some(project.id.clone()),
+            title: "shell".to_string(),
+            kind: TermKind::Shell,
+            exited: None,
+        };
+        app.overview(Overview {
+            projects: vec![project],
+            chats: vec![chat],
+            terminals: vec![term],
+            ..Overview::default()
+        });
+
+        assert!(
+            app.needs_tick(),
+            "a running chat in the terminal's project must keep the tick armed"
+        );
+    }
+
+    struct TickView;
+
+    impl View for TickView {
+        fn spec(&self) -> ViewSpec {
+            ViewSpec {
+                kind: "chat".to_string(),
+                arg: serde_json::json!({ "chat": "c-tick" }),
+            }
+        }
+        fn title(&self) -> String {
+            "tick".to_string()
+        }
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+        fn open(&mut self, _cx: &mut Cx) {}
+        fn close(&mut self, _cx: &mut Cx) {}
+        fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+        fn push(&mut self, _push: &gakode_contracts::Push, _cx: &mut Cx) {}
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            log("draw".to_string());
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn run_loop_draws_again_without_input_while_a_clock_runs() {
+        let _run_loop = RUN_LOOP.lock().await;
+        take_log();
+        let (client, server) = connect_to_silent_daemon("tick-draw").await;
+        let mut registry = Registry::new();
+        registry.view("chat", |_| Box::new(TickView));
+        let mut app = App::new(
+            registry,
+            ViewSpec {
+                kind: "chat".to_string(),
+                arg: serde_json::json!({ "chat": "c-tick" }),
+            },
+            80,
+            24,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("chat view registered");
+        let mut chat = chat_summary("c-tick", ChatState::Thinking);
+        chat.turn_started = Some(super::now_ms());
+        app.overview(Overview {
+            chats: vec![chat],
+            ..Overview::default()
+        });
+        assert!(app.needs_tick(), "a running chat must keep the tick armed");
+
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(8);
+        let (_resize_tx, resize_rx) = tokio::sync::mpsc::channel(8);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+            .expect("test backend");
+
+        let script = async move {
+            let mut draws = 0usize;
+            while draws < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                draws += take_log().iter().filter(|e| e.as_str() == "draw").count();
+            }
+            drop(input_tx);
+            draws
+        };
+        let (exit, draws) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                super::run_loop(&mut terminal, client, app, input_rx, resize_rx),
+                script
+            )
+        })
+        .await
+        .expect("run_loop should draw the initial draw plus at least two ticks");
+        assert_eq!(
+            exit.expect("run_loop should not fail"),
+            super::Exit::Disconnected
+        );
+        assert!(
+            draws >= 3,
+            "expected the initial draw plus at least two ticks, got {draws}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server should not hang")
+            .expect("server task panicked");
     }
 
     struct FillView {

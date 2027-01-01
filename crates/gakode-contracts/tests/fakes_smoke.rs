@@ -173,6 +173,7 @@ async fn fake_projects_and_attention() {
                 description: None,
             }],
             allow_freeform: false,
+            multiple: false,
         },
     };
     attention.set(vec![item.clone()]);

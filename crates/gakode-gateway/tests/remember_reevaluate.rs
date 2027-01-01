@@ -242,3 +242,119 @@ async fn reevaluate_approves_pending_edits_but_not_one_in_git() {
     cancel2.cancel();
     let _ = handle2.await;
 }
+
+#[tokio::test]
+async fn allow_all_runs_what_would_ask_but_never_what_is_denied() {
+    let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+    let settings = settings(
+        json!({"approval": {
+            "byDefault": "ask",
+            "ask": {"gakode__shell_command": {}},
+            "deny": {"gakode__git": {}},
+        }}),
+        agents,
+    );
+    let gateway = Gateway::new(asking_projects());
+    let chats = FakeChats::new();
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    chats.set_allow_all(true);
+    let ctx = ctx(&settings, "lead");
+
+    let timeout = Duration::from_secs(2);
+    let run = tokio::time::timeout(
+        timeout,
+        gateway.call(&ctx, shell_call("ls"), CancellationToken::new()),
+    )
+    .await
+    .expect("allow-all must not wait for an approval");
+    assert!(matches!(run.status, ToolStatus::Ok));
+
+    let mut denied = shell_call("git push");
+    denied.name = "gakode__git".into();
+    let denied = gateway.call(&ctx, denied, CancellationToken::new()).await;
+    assert!(matches!(denied.status, ToolStatus::Denied));
+}
+
+#[tokio::test]
+async fn allow_all_overrides_a_hook_that_asks_but_not_one_that_rejects() {
+    for (reject, expected_ok) in [(None, true), (Some("no".to_string()), false)] {
+        let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+        let settings = settings(json!({}), agents);
+        let projects = FakeProjects::new(ready_empty(), move |req| match req {
+            WorkerRequest::Hooks { .. } => Ok(WorkerResponse::Hooks {
+                outcome: gakode_contracts::HookOutcome {
+                    reject: reject.clone(),
+                    ..outcome_with(gakode_core::config::ApprovalMode::Ask)
+                },
+            }),
+            _ => Ok(WorkerResponse::Tool {
+                result: gakode_contracts::ToolResult::text("ok"),
+            }),
+        });
+        let gateway = Gateway::new(projects);
+        let chats = FakeChats::new();
+        let chats_dyn: Arc<dyn Chats> = chats.clone();
+        gateway.set_chats(Arc::downgrade(&chats_dyn));
+        chats.set_allow_all(true);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            gateway.call(
+                &ctx(&settings, "lead"),
+                shell_call("ls"),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("allow-all must not wait for an approval");
+        assert_eq!(matches!(result.status, ToolStatus::Ok), expected_ok);
+    }
+}
+
+#[tokio::test]
+async fn turning_allow_all_on_approves_pending_calls_and_leaves_questions_waiting() {
+    let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+    let settings = settings(json!({"approval": {"byDefault": "ask"}}), agents);
+    let gateway = Gateway::new(asking_projects());
+    let chats = FakeChats::new();
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let ctx = ctx(&settings, "lead");
+    let root_chat = ctx.root_chat.clone();
+    let mut question = shell_call("");
+    question.name = "gakode__ask_user".into();
+    question.args = json!({"question": "Which?", "options": [{"label": "a"}], "multiple": true});
+
+    let spawn = |call: ToolCall| {
+        let (gateway, ctx) = (gateway.clone(), ctx.clone());
+        tokio::spawn(async move { gateway.call(&ctx, call, CancellationToken::new()).await })
+    };
+    let shell = spawn(shell_call("ls"));
+    let question = spawn(question);
+    let timeout = Duration::from_secs(2);
+    let mut pending = gateway.watch();
+    tokio::time::timeout(timeout, pending.wait_for(|v| v.len() == 2))
+        .await
+        .expect("both calls wait")
+        .unwrap();
+
+    chats.set_allow_all(true);
+    gateway.reevaluate(&root_chat);
+    let result = tokio::time::timeout(timeout, shell)
+        .await
+        .expect("the pending approval is released")
+        .unwrap();
+    assert!(matches!(result.status, ToolStatus::Ok));
+    let left = pending.borrow().clone();
+    assert!(matches!(
+        left.as_slice(),
+        [gakode_contracts::AttentionItem {
+            body: gakode_contracts::AttentionBody::Question { multiple: true, .. },
+            ..
+        }]
+    ));
+    gateway
+        .decide(&left[0].id, Decision::Answer { text: "a".into() })
+        .await;
+    assert!(matches!(question.await.unwrap().status, ToolStatus::Ok));
+}

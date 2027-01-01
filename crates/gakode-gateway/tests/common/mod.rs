@@ -207,6 +207,9 @@ impl Chats for RecordingChats {
     fn auto_edit(&self, _root_chat: &ChatId) -> bool {
         *self.auto_edit.lock().unwrap()
     }
+    fn allow_all(&self, _root_chat: &ChatId) -> bool {
+        false
+    }
     fn notice(&self, chat: &ChatId, text: String) {
         self.notices.lock().unwrap().push((chat.clone(), text));
     }

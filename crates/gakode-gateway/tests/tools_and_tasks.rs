@@ -169,6 +169,9 @@ impl Chats for BoardChats {
     fn auto_edit(&self, _root_chat: &ChatId) -> bool {
         false
     }
+    fn allow_all(&self, _root_chat: &ChatId) -> bool {
+        false
+    }
     fn notice(&self, _chat: &ChatId, _text: String) {}
     fn attention_resolved(
         &self,

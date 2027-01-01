@@ -127,6 +127,22 @@ fn main() {
         "gakode-test-crash-with-stderr" => {
             eprintln!("fake-claude: simulated crash, no API key configured");
         }
+        "gakode-test-exit-during-call" => {
+            emit(&json!({
+                "type": "system", "subtype": "init", "session_id": session_id,
+                "tools": ["mcp__gakode__shell_command"],
+                "mcp_servers": [{"name": "gakode", "status": "connected"}],
+            }));
+            read_one_stdin_line(&marker);
+            if let Some(path) = mcp_config.clone() {
+                thread::spawn(move || {
+                    call_tool_raw(&path, "shell_command", json!({"command": "sleep 5"}));
+                });
+            }
+            let mut probe = UnixStream::connect(fixture_socket(&marker)).unwrap();
+            let mut byte = [0u8; 1];
+            let _ = probe.read_exact(&mut byte);
+        }
         "gakode-test-orphan-child" => {
             emit(&json!({
                 "type": "system", "subtype": "init", "session_id": session_id,

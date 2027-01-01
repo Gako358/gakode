@@ -94,6 +94,7 @@ fn question_item(
             question: question.into(),
             options,
             allow_freeform,
+            multiple: false,
         },
     }
 }
@@ -270,6 +271,7 @@ fn question_option_selection_answers_with_the_label() {
                 },
             ],
             allow_freeform: true,
+            multiple: false,
         },
     };
     harness.overview(Overview {
@@ -307,6 +309,7 @@ fn question_freeform_answer_is_sent_verbatim() {
                 description: None,
             }],
             allow_freeform: true,
+            multiple: false,
         },
     };
     harness.overview(Overview {
@@ -2374,4 +2377,183 @@ async fn remove_image_command_clears_the_chip_and_frees_the_slot() {
     attach_image_path_and_wait(&mut harness, &path2).await;
     std::fs::remove_file(&path2).ok();
     assert!(harness.screen().join("\n").contains("[image:"));
+}
+
+fn multiple_question(chat: &ChatId, labels: &[&str]) -> AttentionItem {
+    let options = labels
+        .iter()
+        .map(|label| QuestionOption {
+            label: (*label).into(),
+            description: Some(format!("about {label}")),
+        })
+        .collect();
+    let mut item = question_item(chat, "Which ones?", options, true);
+    if let AttentionBody::Question { multiple, .. } = &mut item.body {
+        *multiple = true;
+    }
+    item
+}
+
+fn answers(harness: &mut Harness) -> Vec<String> {
+    decide_requests(harness.requests())
+        .into_iter()
+        .map(|(_, decision)| match decision {
+            Decision::Answer { text } => text,
+            other => panic!("unexpected decision: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_multiple_question_answers_with_every_ticked_option() {
+    let chat = ChatId::from("c-multi");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.overview(Overview {
+        attention: vec![multiple_question(&chat, &["one", "two", "three"])],
+        ..Default::default()
+    });
+    harness.key("TAB j TAB TAB j TAB");
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("[x] one  about one"), "got: {screen}");
+    assert!(screen.contains("[ ] two"), "got: {screen}");
+    assert!(screen.contains("> [x] three"), "got: {screen}");
+    harness.key("RET");
+    assert_eq!(answers(&mut harness), ["one\nthree"]);
+}
+
+#[test]
+fn a_multiple_question_sends_ticked_options_together_with_free_text() {
+    let chat = ChatId::from("c-multi-free");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.overview(Overview {
+        attention: vec![multiple_question(&chat, &["one", "two"])],
+        ..Default::default()
+    });
+    harness.key("TAB / o k RET");
+    assert_eq!(answers(&mut harness), ["one\nok"]);
+}
+
+#[test]
+fn a_multiple_question_with_nothing_ticked_answers_with_the_highlighted_option() {
+    let chat = ChatId::from("c-multi-none");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    harness.overview(Overview {
+        attention: vec![multiple_question(&chat, &["one", "two"])],
+        ..Default::default()
+    });
+    harness.key("j RET");
+    assert_eq!(answers(&mut harness), ["two"]);
+}
+
+#[test]
+fn ticks_do_not_carry_over_to_the_next_question() {
+    let chat = ChatId::from("c-multi-next");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let first = multiple_question(&chat, &["one", "two"]);
+    let mut second = multiple_question(&chat, &["three", "four"]);
+    second.at = 2;
+    harness.overview(Overview {
+        attention: vec![first, second.clone()],
+        ..Default::default()
+    });
+    assert!(harness.screen().join("\n").contains("(1 of 2 pending)"));
+    harness.key("TAB RET");
+    harness.overview(Overview {
+        attention: vec![second],
+        ..Default::default()
+    });
+    harness.key("j RET");
+    assert_eq!(answers(&mut harness), ["one", "four"]);
+}
+
+#[test]
+fn a_question_with_many_options_shows_them_all_or_scrolls_to_the_highlighted_one() {
+    let labels: Vec<String> = (0..12).map(|i| format!("choice-{i}")).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let chat = ChatId::from("c-multi-many");
+    for (rows, all_fit) in [(30, true), (12, false)] {
+        let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, rows);
+        harness.overview(Overview {
+            attention: vec![multiple_question(&chat, &labels)],
+            ..Default::default()
+        });
+        let screen = harness.screen().join("\n");
+        assert_eq!(screen.contains("choice-11"), all_fit, "got: {screen}");
+        for _ in 0..11 {
+            harness.key("j");
+        }
+        let screen = harness.screen().join("\n");
+        assert!(screen.contains("> [ ] choice-11"), "got: {screen}");
+    }
+}
+
+#[test]
+fn toggle_allow_all_applies_at_once_when_jailed_and_asks_first_when_unjailed() {
+    for jailed in [true, false] {
+        let chat = ChatId::from("c-allow-all");
+        let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+        let summary = chat_summary("c-allow-all", ChatState::Idle);
+        let project = summary.project.clone();
+        harness.push(Push::Chat {
+            chat,
+            item: ChatPush::Reset {
+                snapshot: empty_snapshot(summary),
+            },
+        });
+        harness.overview(Overview {
+            projects: vec![gakode_contracts::ProjectSummary {
+                id: project.clone(),
+                jailed,
+                ..gakode_contracts::testing::project_summary(
+                    project.as_str(),
+                    gakode_contracts::ProjectState::Ready,
+                )
+            }],
+            ..Default::default()
+        });
+        harness.command("chat.toggle-allow-all");
+        let mut actions = harness.actions();
+        if !jailed {
+            let Some(Action::Confirm { yes, .. }) = actions.pop() else {
+                panic!("expected a confirmation");
+            };
+            actions = yes;
+        }
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Request {
+                req: ClientRequest::ChatUpdate {
+                    change: ChatChange::AllowAll { on: true },
+                    ..
+                },
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn allow_all_is_shown_in_the_header_and_toggles_off_without_asking() {
+    let chat = ChatId::from("c-allow-all-on");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut summary = chat_summary("c-allow-all-on", ChatState::Idle);
+    summary.allow_all = true;
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset {
+            snapshot: empty_snapshot(summary),
+        },
+    });
+    assert!(harness.screen()[0].contains("ALLOW ALL"));
+    harness.command("chat.toggle-allow-all");
+    assert!(matches!(
+        harness.actions().as_slice(),
+        [Action::Request {
+            req: ClientRequest::ChatUpdate {
+                change: ChatChange::AllowAll { on: false },
+                ..
+            },
+            ..
+        }]
+    ));
 }

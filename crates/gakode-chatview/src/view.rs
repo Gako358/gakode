@@ -893,14 +893,26 @@ impl ChatView {
             return;
         };
         let on = !summary.auto_edit;
-        let jailed = cx
-            .overview()
+        let jailed = self.jailed(cx);
+        cx.act(auto_edit_action(self.chat.clone(), on, jailed));
+    }
+
+    fn toggle_allow_all(&mut self, cx: &mut Cx) {
+        let Some(summary) = &self.summary else {
+            return;
+        };
+        let on = !summary.allow_all;
+        let jailed = self.jailed(cx);
+        cx.act(allow_all_action(self.chat.clone(), on, jailed));
+    }
+
+    fn jailed(&self, cx: &Cx) -> bool {
+        cx.overview()
             .projects
             .iter()
             .find(|p| Some(&p.id) == self.project.as_ref())
             .map(|p| p.jailed)
-            .unwrap_or(true);
-        cx.act(auto_edit_action(self.chat.clone(), on, jailed));
+            .unwrap_or(true)
     }
 
     fn add_file(&mut self, cx: &mut Cx) {
@@ -1339,8 +1351,9 @@ impl ChatView {
             AttentionBody::Question {
                 options,
                 allow_freeform,
+                multiple,
                 ..
-            } => self.handle_question_key(&item.id, options, *allow_freeform, key, cx),
+            } => self.handle_question_key(&item.id, options, *allow_freeform, *multiple, key, cx),
             _ => None,
         }
     }
@@ -1350,6 +1363,7 @@ impl ChatView {
         id: &AttentionId,
         options: &[QuestionOption],
         allow_freeform: bool,
+        multiple: bool,
         key: &Key,
         cx: &mut Cx,
     ) -> Option<Handled> {
@@ -1364,11 +1378,16 @@ impl ChatView {
                     Some(Handled::Yes)
                 }
                 KeyCode::Esc => {
-                    self.attention_state.reset();
+                    self.attention_state.question = QuestionState::Options { selected: 0 };
                     Some(Handled::Yes)
                 }
                 KeyCode::Enter => {
-                    let answer = text.clone();
+                    let text = std::mem::take(text);
+                    let mut parts = self.attention_state.checked_labels(options);
+                    if !text.is_empty() || parts.is_empty() {
+                        parts.push(text);
+                    }
+                    let answer = parts.join("\n");
                     self.attention_state.reset();
                     self.decide(cx, id, Decision::Answer { text: answer });
                     Some(Handled::Yes)
@@ -1384,6 +1403,13 @@ impl ChatView {
                     *selected = selected.saturating_sub(1);
                     Some(Handled::Yes)
                 }
+                KeyCode::Tab if multiple && !options.is_empty() => {
+                    let checked = &mut self.attention_state.checked;
+                    if !checked.remove(selected) {
+                        checked.insert(*selected);
+                    }
+                    Some(Handled::Yes)
+                }
                 KeyCode::Char('/') | KeyCode::Char('i') if allow_freeform => {
                     self.attention_state.question = QuestionState::Freeform {
                         text: String::new(),
@@ -1391,10 +1417,16 @@ impl ChatView {
                     Some(Handled::Yes)
                 }
                 KeyCode::Enter if !options.is_empty() => {
-                    let answer = options
-                        .get(*selected)
-                        .map(|o| o.label.clone())
-                        .unwrap_or_default();
+                    let selected = *selected;
+                    let checked = self.attention_state.checked_labels(options);
+                    let answer = if checked.is_empty() {
+                        options
+                            .get(selected)
+                            .map(|o| o.label.clone())
+                            .unwrap_or_default()
+                    } else {
+                        checked.join("\n")
+                    };
                     self.attention_state.reset();
                     self.decide(cx, id, Decision::Answer { text: answer });
                     Some(Handled::Yes)
@@ -1446,6 +1478,10 @@ impl ChatView {
             if summary.auto_edit {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled("EDITS", Style::default().fg(theme.cyan)));
+            }
+            if summary.allow_all {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled("ALLOW ALL", Style::default().fg(theme.red)));
             }
             if summary.queued > 0 {
                 spans.push(Span::styled(
@@ -1638,15 +1674,15 @@ impl ChatView {
         );
     }
 
-    fn render_attention(
+    /// The panel's lines, and the index of the one that must stay visible.
+    fn attention_lines(
         &self,
         item: &AttentionItem,
-        area: Rect,
-        buf: &mut Buffer,
         theme: &Theme,
         pending_count: usize,
-    ) {
+    ) -> (Vec<Line<'static>>, usize) {
         let mut lines = Vec::new();
+        let mut focus = 0;
         if pending_count > 1 {
             lines.push(Line::styled(
                 format!("(1 of {pending_count} pending)"),
@@ -1702,6 +1738,7 @@ impl ChatView {
                 question,
                 options,
                 allow_freeform,
+                multiple,
             } => {
                 lines.push(Line::styled(
                     format!("question: {}", gakode_core::sanitize(question)),
@@ -1711,24 +1748,60 @@ impl ChatView {
                     QuestionState::Options { selected } => {
                         for (i, option) in options.iter().enumerate() {
                             let marker = if i == *selected { "> " } else { "  " };
+                            let checkbox =
+                                match (multiple, self.attention_state.checked.contains(&i)) {
+                                    (false, _) => "",
+                                    (true, true) => "[x] ",
+                                    (true, false) => "[ ] ",
+                                };
+                            if i == *selected {
+                                focus = lines.len();
+                            }
                             let color = if i == *selected {
                                 theme.light_blue
                             } else {
                                 theme.fg
                             };
-                            lines.push(Line::styled(
-                                format!("{marker}{}", gakode_core::sanitize(&option.label)),
+                            let mut spans = vec![Span::styled(
+                                format!(
+                                    "{marker}{checkbox}{}",
+                                    gakode_core::sanitize(&option.label)
+                                ),
                                 Style::default().fg(color),
-                            ));
+                            )];
+                            if let Some(description) = &option.description {
+                                spans.push(Span::styled(
+                                    format!("  {}", gakode_core::sanitize(description)),
+                                    Style::default().fg(theme.muted),
+                                ));
+                            }
+                            lines.push(Line::from(spans));
+                        }
+                        let mut hints = Vec::new();
+                        if !options.is_empty() {
+                            hints.push("[j/k] move");
+                            if *multiple {
+                                hints.push("[TAB] select several");
+                            }
+                            hints.push("[RET] answer");
                         }
                         if *allow_freeform {
+                            hints.push("[/] free text");
+                        }
+                        lines.push(Line::styled(
+                            hints.join("  "),
+                            Style::default().fg(theme.muted),
+                        ));
+                    }
+                    QuestionState::Freeform { text } => {
+                        let checked = self.attention_state.checked_labels(options);
+                        if !checked.is_empty() {
                             lines.push(Line::styled(
-                                "[/] free text",
+                                format!("with: {}", gakode_core::sanitize(&checked.join(", "))),
                                 Style::default().fg(theme.muted),
                             ));
                         }
-                    }
-                    QuestionState::Freeform { text } => {
+                        focus = lines.len();
                         lines.push(Line::styled(
                             format!("> {text}"),
                             Style::default().fg(theme.fg),
@@ -1737,7 +1810,7 @@ impl ChatView {
                 }
             }
         }
-        Widget::render(Paragraph::new(lines).wrap(Wrap { trim: false }), area, buf);
+        (lines, focus)
     }
 
     /// Title text by prompt state; a pending image is folded in here instead of taking its
@@ -1831,16 +1904,12 @@ struct ChatLayout {
     prompt: u16,
 }
 
-fn chat_layout(rows: u16, attention_present: bool) -> ChatLayout {
+fn chat_layout(rows: u16, attention_rows: u16) -> ChatLayout {
     let header = rows.min(1);
     let remaining = rows.saturating_sub(header);
     let prompt = remaining.min(4);
     let remaining = remaining.saturating_sub(prompt);
-    let attention = if attention_present {
-        remaining.min(6)
-    } else {
-        0
-    };
+    let attention = remaining.min(attention_rows);
     let transcript = remaining.saturating_sub(attention);
     ChatLayout {
         header,
@@ -1850,11 +1919,31 @@ fn chat_layout(rows: u16, attention_present: bool) -> ChatLayout {
     }
 }
 
+const ATTENTION_ROWS: u16 = 6;
+/// How far down the focused line of a question is looked for when scrolling to it.
+const FOCUS_SCAN_ROWS: u16 = 200;
+
+/// Rows `lines` take once wrapped to `width`, counted up to `max`. Measured by drawing them,
+/// because ratatui's own line count is not a stable API.
+fn wrapped_rows(lines: &[Line], width: u16, max: u16) -> u16 {
+    let area = Rect::new(0, 0, width, max);
+    let mut buf = Buffer::empty(area);
+    Widget::render(
+        Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false }),
+        area,
+        &mut buf,
+    );
+    (0..max)
+        .rev()
+        .find(|y| (0..width).any(|x| buf[(x, *y)].symbol() != " "))
+        .map_or(0, |y| y + 1)
+}
+
 /// Heights `message()`'s area update reserves for the transcript and the prompt's inner text
 /// rows (the vim page size), minus the (unknown at that point) attention panel; a pending
 /// approval still gets its own space once the next `render()` actually draws it.
 fn layout_heights_without_attention(rows: u16) -> (u16, u16) {
-    let layout = chat_layout(rows, false);
+    let layout = chat_layout(rows, 0);
     (layout.transcript, layout.prompt.saturating_sub(1))
 }
 
@@ -2054,6 +2143,24 @@ fn auto_edit_action(chat: ChatId, on: bool, jailed: bool) -> Action {
     }
 }
 
+fn allow_all_action(chat: ChatId, on: bool, jailed: bool) -> Action {
+    let action = Action::Request {
+        req: ClientRequest::ChatUpdate {
+            chat,
+            change: ChatChange::AllowAll { on },
+        },
+        then: Then::Nothing,
+    };
+    if needs_unjailed_confirmation(on, jailed) {
+        Action::Confirm {
+            text: "Allow every action without asking? This project is unjailed, so its agents can run any command as you.".into(),
+            yes: vec![action],
+        }
+    } else {
+        action
+    }
+}
+
 /// Built from a ChatUpdate response's `ServiceError::EngineChange` (IF-07): offers a new chat
 /// using the profile that would have changed the engine, instead of applying it in place.
 fn engine_change_actions(project: Option<ProjectId>, profile: String) -> Vec<Action> {
@@ -2155,6 +2262,7 @@ impl View for ChatView {
             "chat.agent" => self.pick_agent(cx),
             "chat.next-agent" => self.next_agent(cx),
             "chat.toggle-auto-edit" => self.toggle_auto_edit(cx),
+            "chat.toggle-allow-all" => self.toggle_allow_all(cx),
             "chat.add-file" => self.add_file(cx),
             "chat.approve-all" => self.approve_all(cx),
             "chat.approve-and-remember" => self.decide_first(cx, Decision::AllowAndRemember),
@@ -2386,7 +2494,18 @@ impl View for ChatView {
         if let Some(item) = &attention_item {
             self.sync_attention_state(item);
         }
-        let layout = chat_layout(area.height, attention_item.is_some());
+        let (attention_lines, focus) = match &attention_item {
+            Some(item) => self.attention_lines(item, cx.theme, self.pending_count(cx)),
+            None => (Vec::new(), 0),
+        };
+        let attention_rows = match attention_item.as_ref().map(|item| &item.body) {
+            Some(AttentionBody::Question { .. }) => {
+                wrapped_rows(&attention_lines, area.width, area.height).max(ATTENTION_ROWS)
+            }
+            Some(AttentionBody::Approval { .. }) => ATTENTION_ROWS,
+            None => 0,
+        };
+        let layout = chat_layout(area.height, attention_rows);
         let header_area = Rect::new(area.x, area.y, area.width, layout.header);
         let transcript_area = Rect::new(
             area.x,
@@ -2412,9 +2531,16 @@ impl View for ChatView {
         self.ensure_visible_images_decoding();
         self.render_header(header_area, buf, cx.theme);
         self.render_transcript(transcript_area, buf, cx.theme);
-        if let Some(item) = &attention_item {
-            let pending_count = self.pending_count(cx);
-            self.render_attention(item, attention_area, buf, cx.theme, pending_count);
+        if attention_item.is_some() {
+            let focus_end = wrapped_rows(&attention_lines[..=focus], area.width, FOCUS_SCAN_ROWS);
+            let scroll = focus_end.saturating_sub(attention_area.height);
+            Widget::render(
+                Paragraph::new(attention_lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((scroll, 0)),
+                attention_area,
+                buf,
+            );
         }
         let question_free_text = matches!(
             &attention_item,
@@ -3206,7 +3332,7 @@ mod tests {
         let cx_with_attention = render_cx(&theme, &overview_with_attention, true);
         for rows in 1..=14u16 {
             for attention_present in [false, true] {
-                let layout = chat_layout(rows, attention_present);
+                let layout = chat_layout(rows, if attention_present { ATTENTION_ROWS } else { 0 });
                 assert_eq!(
                     layout.header + layout.transcript + layout.attention + layout.prompt,
                     rows

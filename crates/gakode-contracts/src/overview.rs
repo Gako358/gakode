@@ -73,8 +73,13 @@ pub struct ChatSummary {
     pub cost_usd: Option<f64>,
     pub cost_estimated: bool,
     pub auto_edit: bool,
+    pub allow_all: bool,
     pub queued: u32,
     pub turn_started: Option<u64>,
+    /// Working time of all finished prompts.
+    pub worked_ms: u64,
+    /// Final working time of the latest prompt; `None` while it runs or before the first one.
+    pub last_worked_ms: Option<u64>,
     pub updated: u64,
 }
 

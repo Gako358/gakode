@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use gakode_contracts::{ClientRequest, NoticeLevel, OpenMode, Overview, TermKind, TermOpen};
+use gakode_contracts::{
+    ChatState, ClientRequest, NoticeLevel, OpenMode, Overview, TermKind, TermOpen,
+};
 use gakode_core::{ProjectId, sanitize};
 use gakode_tui::{Action, Binding, Cx, PickItem, Place, Registry, Then, ViewSpec};
 
@@ -22,6 +24,11 @@ pub fn register(r: &mut Registry) {
         keys: "e S",
         label: "status",
         command: "project.status",
+    });
+    r.bind(Binding {
+        keys: "e s",
+        label: "shut down project",
+        command: "project.shutdown",
     });
     r.bind(Binding {
         keys: "o",
@@ -146,6 +153,7 @@ pub fn register(r: &mut Registry) {
     r.global("project.open-unjailed", open_unjailed);
     r.global("project.restart", restart);
     r.global("project.status", open_status);
+    r.global("project.shutdown", shutdown_project);
     r.global("term.toggle", term_toggle_fallback);
     r.global("term.new", term_new);
     r.global("term.other-window", term_other_window);
@@ -382,6 +390,91 @@ fn open_status(cx: &mut Cx) {
             arg,
         },
         place: Place::Float,
+    });
+}
+
+pub(crate) fn running_chats(overview: &Overview, project: &ProjectId) -> usize {
+    overview
+        .chats
+        .iter()
+        .filter(|c| {
+            &c.project == project
+                && (!matches!(
+                    c.state,
+                    ChatState::Idle | ChatState::Failed { .. } | ChatState::Interrupted
+                ) || c.queued > 0)
+        })
+        .count()
+}
+
+pub(crate) fn live_terminals(overview: &Overview, project: &ProjectId) -> usize {
+    overview
+        .terminals
+        .iter()
+        .filter(|t| t.project.as_ref() == Some(project) && t.exited.is_none())
+        .count()
+}
+
+fn shutdown_project(cx: &mut Cx) {
+    let Some(project) = cx.project().cloned() else {
+        no_project(cx);
+        return;
+    };
+    let overview = cx.overview();
+    let Some(p) = overview.projects.iter().find(|p| p.id == project) else {
+        return;
+    };
+    let name = sanitize(&p.name).into_owned().replace(['\n', '\t'], " ");
+    let chats = running_chats(overview, &project);
+    let terminals = live_terminals(overview, &project);
+
+    let actions = vec![
+        Action::Command {
+            id: "window.close-others-in-project".to_string(),
+        },
+        Action::Open {
+            spec: ViewSpec::overview(),
+            place: Place::Current,
+        },
+        Action::Request {
+            req: ClientRequest::ProjectClose {
+                project: project.clone(),
+            },
+            then: Then::Nothing,
+        },
+        Action::Notice {
+            level: NoticeLevel::Info,
+            text: format!("Shutting down {name}"),
+        },
+    ];
+
+    if chats == 0 && terminals == 0 {
+        for action in actions {
+            cx.act(action);
+        }
+        return;
+    }
+
+    let mut lines = vec![
+        format!("Shut down {name}?"),
+        format!(
+            "Stops {chats} running {} and {terminals} {}.",
+            if chats == 1 { "chat" } else { "chats" },
+            if terminals == 1 {
+                "terminal"
+            } else {
+                "terminals"
+            }
+        ),
+    ];
+    if terminals > 0 {
+        lines.push("Unsaved Neovim edits are lost.".to_string());
+    }
+    lines.push("y: shut down  n: cancel".to_string());
+
+    cx.act(Action::Confirm {
+        text: lines.join("\n"),
+        yes: actions,
     });
 }
 

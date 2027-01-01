@@ -35,6 +35,11 @@ pub(crate) async fn drive(
             if next.as_ref().is_none_or(|q| q.done.is_none()) {
                 drop(slot.take());
             }
+            // A follow-up turn belongs to the prompt that caused it: only close the clock
+            // here when the next turn is not its continuation.
+            if !next.as_ref().is_some_and(|q| q.follow_up) {
+                data.finish_prompt_clock(now_ms());
+            }
             if let Some(q) = next {
                 let token = q
                     .parent_cancel
@@ -81,7 +86,10 @@ impl ChatService {
         let (model_choice, engine_kind, is_primary) = {
             let mut data = cell.data.lock().unwrap();
             data.state = ChatState::Starting;
-            data.turn_started = Some(now_ms());
+            if !follow_up {
+                data.turn_started = Some(now_ms());
+                data.last_worked_ms = None;
+            }
             data.running_calls.clear();
             (
                 ModelChoice {
@@ -92,6 +100,7 @@ impl ChatService {
                 data.id == data.root_chat,
             )
         };
+        self.refresh_summaries();
 
         if engine_kind == EngineKind::Native {
             let should_compact = cell

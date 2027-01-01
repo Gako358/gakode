@@ -501,6 +501,9 @@ impl Projects for ProjectService {
         // claimed after the readiness wait but before the claim.
         let (call_id, generation, expected_marker, mut rx) = loop {
             self.await_closing_done(&shared, &cancel).await?;
+            if cancel.is_cancelled() {
+                return Err(WorkerError::Cancelled);
+            }
 
             if is_end_chat
                 && matches!(

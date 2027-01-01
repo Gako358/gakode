@@ -10,7 +10,7 @@ use crate::{
     OpenMode, Overview, Part, Row, ServiceError, TermFrame, TermOpen, ToolResult,
 };
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

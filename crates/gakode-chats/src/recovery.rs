@@ -61,8 +61,16 @@ fn rebuild(
     let mut data: Option<ChatData> = None;
     let mut open_turn: Option<TurnId> = None;
     let mut pending_calls: Vec<ToolCall> = Vec::new();
+    let mut turn_start: Option<u64> = None;
+    let mut last_real_activity: u64 = 0;
 
     for r in &records {
+        let synthetic_interrupted_message = matches!(&r.body, LogBody::Message { message, .. }
+        if !message.parts.is_empty()
+            && message.parts.iter().all(|p| matches!(
+                p,
+                Part::ToolOutput { result, .. } if result.status == ToolStatus::Interrupted
+            )));
         match &r.body {
             LogBody::ChatCreated {
                 project,
@@ -113,6 +121,7 @@ fn rebuild(
                                 .unwrap()
                                 .insert(d.root_chat.clone(), *on);
                         }
+                        ChatChange::AllowAll { on } => svc.set_allow_all(&d.root_chat, *on),
                     }
                 }
             }
@@ -131,9 +140,11 @@ fn rebuild(
                 ..
             } => {
                 open_turn = Some(turn.clone());
+                turn_start = Some(r.at);
                 pending_calls.clear();
                 if let Some(d) = &mut data {
                     apply_turn_model_or_default_or_empty(d, model, variant.as_deref());
+                    d.last_worked_ms = None;
                 }
             }
             LogBody::Message { message, .. } => {
@@ -207,6 +218,18 @@ fn rebuild(
             LogBody::TurnFinished { outcome, error, .. } => {
                 open_turn = None;
                 pending_calls.clear();
+                if let Some(start) = turn_start.take() {
+                    let end = if matches!(outcome, FinishKind::Interrupted) {
+                        last_real_activity
+                    } else {
+                        r.at
+                    };
+                    if let Some(d) = &mut data {
+                        let worked = end.saturating_sub(start);
+                        d.worked_ms += worked;
+                        d.last_worked_ms = Some(worked);
+                    }
+                }
                 // Failed/Interrupted are kept until the next message starts a new turn; a
                 // later record in the log (a new TurnStarted/TurnFinished) naturally overrides
                 // this as the replay continues.
@@ -220,6 +243,9 @@ fn rebuild(
                     };
                 }
             }
+        }
+        if !synthetic_interrupted_message {
+            last_real_activity = r.at;
         }
         if let Some(d) = &mut data {
             d.updated = r.at;
@@ -236,6 +262,11 @@ fn rebuild(
     }
 
     if let Some(turn) = open_turn.take() {
+        if let Some(start) = turn_start.take() {
+            let worked = last_real_activity.saturating_sub(start);
+            data.worked_ms += worked;
+            data.last_worked_ms = Some(worked);
+        }
         for call in pending_calls.drain(..) {
             let out = Message {
                 role: Role::User,
