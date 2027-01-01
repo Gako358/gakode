@@ -7,7 +7,7 @@
 - **Linux** (`x86_64-linux` or `aarch64-linux`) with `XDG_RUNTIME_DIR` set and a systemd user session (optional; without `gakode.service`, `gakode` spawns a detached daemon).
 - **Nix with flakes** to install the package or Home Manager module, and a `flake.nix` in each project you want to run inside the bubblewrap jail.
 - **Unprivileged user namespaces** (`bubblewrap`) for jailed projects.
-- **Optional tools** depending on what you use: `nvim` for editor panes, `claude` (`claude-code`) for the `private` profile, `gh` / `git` credentials on the host for `ghMcp`/`gitMcp`, and `dtach` + a `mugge-chat` systemd user unit for Mugge.
+- **Optional tools** depending on what you use: `nvim` for editor panes, `claude` (`claude-code`, or set `programs.gakode.claude.package = pkgs.claude-code;` to bundle it) for the `private` profile, `gh` / `git` credentials on the host for `ghMcp`/`gitMcp`, and `dtach` + a `mugge-chat` systemd user unit for Mugge.
 - **Terminal**: any modern UTF-8 terminal (`C-RET` to send a prompt requires kitty keyboard protocol; `RET` in Normal mode always works).
 
 ## Quick start
@@ -107,7 +107,7 @@ Set `GAKODE_LOG` (tracing filter syntax, e.g. `info`) for daemon/client diagnost
 Profiles restrict which models a chat and its sub-agents may use; requesting a model outside the active profile fails before any request is sent. Built-in Home Manager profiles:
 
 - **`github`** (default): `github-copilot` models.
-- **`private`**: `claude` (`claude-code` CLI). Note: **`private` is not offline** — it sends prompts to Anthropic via your local `claude` CLI account rather than GitHub Copilot.
+- **`private`**: `claude` (`claude-code` CLI). Note: **`private` is not offline** — it sends prompts to Anthropic via your local `claude` CLI account rather than GitHub Copilot; `programs.gakode.claude.package` bundles `claude` and takes precedence over `PATH` when set.
 - **`private-api`**: direct `anthropic` API (`https://api.anthropic.com`).
 
 You can add OpenAI-compatible and Azure OpenAI providers in `providers` in `config.json`, paired with a matching profile in `profiles` so the provider's models are selectable (via `SPC e m` or `defaultProfile`). Keep secrets out of the Nix store by pointing `apiKeyFile` at a runtime secret file (e.g. from sops-nix or agenix) instead of embedding keys in Nix:

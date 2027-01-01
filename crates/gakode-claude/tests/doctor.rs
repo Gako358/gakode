@@ -26,7 +26,14 @@ async fn check_reports_fail_for_a_missing_program() {
     )
     .await;
     assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].name, "claude-version");
     assert_eq!(checks[0].status, CheckStatus::Fail);
+    assert!(
+        checks[0]
+            .detail
+            .contains("`/nonexistent/gakode-claude-test-program`")
+    );
+    assert!(checks[0].detail.contains("programs.gakode.claude.package"));
 }
 
 #[tokio::test]
@@ -56,4 +63,26 @@ async fn login_runs_auth_login_against_the_program() {
         .await
         .expect("the fixture program must start");
     assert!(status.success());
+}
+
+#[tokio::test]
+async fn login_names_a_missing_absolute_program() {
+    let err = gakode_claude::login("/nonexistent/gakode-claude-test-program")
+        .await
+        .expect_err("missing absolute program should fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    let detail = err.to_string();
+    assert!(detail.contains("`/nonexistent/gakode-claude-test-program`"));
+    assert!(detail.contains("programs.gakode.claude.package"));
+}
+
+#[tokio::test]
+async fn login_names_a_missing_program_on_path() {
+    let err = gakode_claude::login("gakode-claude-test-missing-program")
+        .await
+        .expect_err("missing PATH program should fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    let detail = err.to_string();
+    assert!(detail.contains("`gakode-claude-test-missing-program` not found on PATH;"));
+    assert!(detail.contains("programs.gakode.claude.package"));
 }

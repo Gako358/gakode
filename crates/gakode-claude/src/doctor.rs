@@ -28,6 +28,26 @@ const PROBE_FLAGS: &[&str] = &[
     "--effort",
 ];
 
+fn not_found_message(program: &str) -> String {
+    if program.contains('/') {
+        format!(
+            "`{program}` not found; install claude-code or set the home-manager option programs.gakode.claude.package"
+        )
+    } else {
+        format!(
+            "`{program}` not found on PATH; install claude-code or set the home-manager option programs.gakode.claude.package"
+        )
+    }
+}
+
+fn spawn_error(program: &str, e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::NotFound {
+        io::Error::new(io::ErrorKind::NotFound, not_found_message(program))
+    } else {
+        e
+    }
+}
+
 /// Runs `claude auth login` in this terminal. gakode never reads or stores the
 /// resulting credentials (D-08).
 pub async fn login(program: &str) -> io::Result<ExitStatus> {
@@ -36,6 +56,7 @@ pub async fn login(program: &str) -> io::Result<ExitStatus> {
         .arg("login")
         .status()
         .await
+        .map_err(|e| spawn_error(program, e))
 }
 
 pub async fn check(program: &str, paths: &Paths, self_exe: &Path, probe: bool) -> Vec<Check> {
@@ -57,7 +78,7 @@ pub async fn check(program: &str, paths: &Paths, self_exe: &Path, probe: bool) -
             checks.push(Check {
                 name: "claude-version".to_string(),
                 status: CheckStatus::Fail,
-                detail: e.to_string(),
+                detail: spawn_error(program, e).to_string(),
             });
             return checks;
         }
@@ -122,4 +143,21 @@ pub async fn check(program: &str, paths: &Paths, self_exe: &Path, probe: bool) -
     }
 
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_found_message;
+
+    #[test]
+    fn not_found_message_describes_path_and_path_lookup_cases() {
+        assert_eq!(
+            not_found_message("claude"),
+            "`claude` not found on PATH; install claude-code or set the home-manager option programs.gakode.claude.package"
+        );
+        assert_eq!(
+            not_found_message("/nix/store/claude"),
+            "`/nix/store/claude` not found; install claude-code or set the home-manager option programs.gakode.claude.package"
+        );
+    }
 }

@@ -31,6 +31,7 @@ let
   gitMcpStub = mkBinStub "git-mcp-stub" [ "git-mcp" ] "git-mcp";
   agentBusStub = mkBinStub "agent-bus-stub" [ "agent-bus" ] "agent-bus";
   dockerMcpStub = mkBinStub "docker-mcp-stub" [ "docker-mcp" ] "docker-mcp";
+  claudeStub = mkBinStub "claude-stub" [ "claude" ] "claude";
 
   # `builtins.fromJSON` refuses strings that carry store-path context, and
   # the config.json text always embeds the worker/hooks/jail store paths.
@@ -116,6 +117,7 @@ let
       gitMcp.package = gitMcpStub;
     }
   );
+  claudeEval = mkEval (lib.recursiveUpdate baseManaged { claude.package = claudeStub; });
   offEval = mkEval (lib.recursiveUpdate baseManaged { jail.enable = false; });
   dockerOnEval = mkEval (
     lib.recursiveUpdate baseManaged {
@@ -276,8 +278,22 @@ let
 in
 assert lib.all (a: a.assertion) offEval.config.assertions;
 assert lib.all (a: a.assertion) onEval.config.assertions;
+assert lib.all (a: a.assertion) claudeEval.config.assertions;
 assert lib.all (a: a.assertion) dockerOnEval.config.assertions;
 assert lib.all (a: a.assertion) defaultsEval.config.assertions;
+
+assert lib.elem claudeStub claudeEval.config.home.packages;
+assert
+  (lib.head claudeEval.config.home.packages).GAKODE_BUNDLED_CLAUDE == "${claudeStub}/bin/claude";
+assert
+  claudeEval.config.systemd.user.services.gakode.Service.ExecStart
+  == "${lib.head claudeEval.config.home.packages}/bin/gakode daemon";
+assert
+  claudeEval.config.systemd.user.services.gakode.Service.ExecStart
+  != onEval.config.systemd.user.services.gakode.Service.ExecStart;
+
+assert onEval.config.home.packages == [ gakodeStub ];
+assert !(gakodeStub ? GAKODE_BUNDLED_CLAUDE);
 assert !(lib.all (a: a.assertion) dockerJailOffEval.config.assertions);
 assert lib.any (
   a: !a.assertion && lib.hasInfix "dockerMcp.enable" a.message

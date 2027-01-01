@@ -292,6 +292,14 @@ let
     mcp = mcpUnjailed;
   };
 
+  finalPackage =
+    if cfg.claude.package == null then
+      cfg.package
+    else
+      cfg.package.overrideAttrs (_: {
+        GAKODE_BUNDLED_CLAUDE = lib.getExe' cfg.claude.package "claude";
+      });
+
   wrappedWorker =
     pkgs.runCommand "gakode-worker-wrapped"
       {
@@ -299,7 +307,7 @@ let
       }
       ''
         mkdir -p $out/bin
-        makeWrapper ${cfg.package}/bin/gakode-worker $out/bin/gakode-worker \
+        makeWrapper ${finalPackage}/bin/gakode-worker $out/bin/gakode-worker \
           --suffix PATH : ${
             lib.makeBinPath [
               pkgs.bash
@@ -453,7 +461,22 @@ in
       type = lib.types.package;
       default = self.packages.${system}.gakode;
       defaultText = lib.literalExpression "self.packages.<system>.gakode";
-      description = "The gakode package, providing the `gakode` CLI/daemon and `gakode-worker` binaries.";
+      description = "The gakode package, providing the `gakode` CLI/daemon and `gakode-worker` binaries. It is rebuilt with Claude Code bundled when `claude.package` is set.";
+    };
+
+    claude.package = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = null;
+      description = ''
+        Claude package whose `bin/claude` is compiled in as the program for
+        the `claude` provider, `gakode login claude` and `gakode doctor`.
+        The package is also added to `home.packages`; for example
+        `pkgs.claude-code` (unfree). This is applied to `package` via
+        `overrideAttrs` setting `GAKODE_BUNDLED_CLAUDE`, so an explicitly set
+        `package` is rebuilt the same way and must honour that variable at
+        build time like the flake's `gakode`. `null` leaves `package`
+        unchanged and `claude` is looked up on `PATH`.
+      '';
     };
 
     settings = lib.mkOption {
@@ -797,7 +820,7 @@ in
       }
     ];
 
-    home.packages = [ cfg.package ];
+    home.packages = [ finalPackage ] ++ lib.optional (cfg.claude.package != null) cfg.claude.package;
 
     systemd.user.slices.gakode-nix-mcp = lib.mkIf (nixMcpManaged && cfg.nixMcp.slice != null) {
       Unit.Description = "Nix MCP commands run by gakode agents";
@@ -820,7 +843,7 @@ in
       };
       Install.WantedBy = [ "default.target" ];
       Service = {
-        ExecStart = "${cfg.package}/bin/gakode daemon";
+        ExecStart = "${finalPackage}/bin/gakode daemon";
         Restart = "on-failure";
         KillMode = "mixed";
         TimeoutStopSec = 90;
