@@ -96,6 +96,8 @@ pub enum Action {
         place: Place,
     },
     CloseWindow,
+    /// Returns the focused pane to the view it replaced, or to the overview when there is none.
+    Back,
     Notice {
         level: gakode_contracts::NoticeLevel,
         text: String,

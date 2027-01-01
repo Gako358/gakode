@@ -227,6 +227,55 @@ mod tests {
         );
     }
 
+    fn press_git_q_from_chat(chat_survives: bool) -> App {
+        let project = ready_project("p-1", false);
+        let mut chat = running_chat(&project.id, "c-1");
+        chat.title = "my chat title".into();
+        let mut overview = Overview {
+            projects: vec![project],
+            chats: vec![chat.clone()],
+            ..Overview::default()
+        };
+        let mut app = App::new(
+            super::registry(),
+            ViewSpec::chat(&chat.id),
+            100,
+            30,
+            leader(),
+        )
+        .expect("view registered");
+        app.overview(overview.clone());
+        // Opening git status twice must not make `q` return to git status itself.
+        press(&mut app, "SPC g g");
+        press(&mut app, "SPC g g");
+        assert!(app.screen(100, 30).join("\n").contains("q back"));
+        if !chat_survives {
+            overview.chats.clear();
+            app.overview(overview);
+        }
+        app.take_outbox();
+        press(&mut app, "q");
+        app
+    }
+
+    #[test]
+    fn q_in_git_status_returns_to_the_chat_it_replaced() {
+        let mut app = press_git_q_from_chat(true);
+        assert!(
+            app.take_outbox().iter().any(
+                |(_, req)| matches!(req, ClientRequest::ChatWatch { chat } if chat.as_str() == "c-1")
+            ),
+            "the chat must be opened again"
+        );
+        assert!(!app.screen(100, 30).join("\n").contains("q back"));
+    }
+
+    #[test]
+    fn q_in_git_status_returns_to_the_overview_when_the_chat_is_gone() {
+        let mut app = press_git_q_from_chat(false);
+        assert!(app.screen(100, 30).join("\n").contains("Overview"));
+    }
+
     fn running_chat(project: &ProjectId, id: &str) -> ChatSummary {
         let mut chat = gakode_contracts::testing::chat_summary(id, ChatState::Tool);
         chat.project = project.clone();

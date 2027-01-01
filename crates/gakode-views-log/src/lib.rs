@@ -571,7 +571,7 @@ impl View for GitLogView {
             return Handled::No;
         }
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc | KeyCode::Char('q') => {
                 cx.act(Action::CloseWindow);
                 Handled::Yes
             }

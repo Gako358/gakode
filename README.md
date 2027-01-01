@@ -223,8 +223,8 @@ Known limits: the first build may be slow depending on what is already in `targe
 
 | Keys | Action |
 | --- | --- |
-| `SPC /`, `SPC g g` | Git status (`s` stage, `u` unstage, `x` discard, `c` commit, `v` visual, `TAB`/`RET` unfold) |
-| `SPC g l`, `g b`, `g f`, `g p`, `g w` | Log; branches (`c` create); fetch; push; worktrees (`a` add, `d` remove) |
+| `SPC /`, `SPC g g` | Git status (`s` stage, `u` unstage, `x` discard, `c` commit, `v` visual, `TAB`/`RET` unfold, `q` back to the previous view) |
+| `SPC g l`, `g b`, `g f`, `g p`, `g w` | Log; branches (`c` create); fetch; push; worktrees (`a` add, `d` remove); `q`/`Esc` closes |
 | `SPC g i`, `SPC g r` | PR inbox; open PR by number or URL |
 | PR review: `c`, `C`, `a`, `r`, `]h`, `[h` | Draft inline comment; drafts; approve; request changes; next/prev hunk |
 | `SPC n n`, `n t`, `n p`, `n P`, `n w` | Notes: capture; `tasks.org`; today; tomorrow; this week |

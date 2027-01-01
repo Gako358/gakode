@@ -10,6 +10,8 @@ pub(crate) type PaneId = u32;
 
 pub(crate) struct Pane {
     pub view: Box<dyn View>,
+    /// What `view` replaced in this pane.
+    pub previous: Option<ViewSpec>,
 }
 
 enum Node {
@@ -46,7 +48,13 @@ impl Windows {
     pub fn new(view: Box<dyn View>) -> Self {
         let id = 1;
         let mut panes = BTreeMap::new();
-        panes.insert(id, Pane { view });
+        panes.insert(
+            id,
+            Pane {
+                view,
+                previous: None,
+            },
+        );
         Windows {
             panes,
             root: Node::Leaf(id),
@@ -96,7 +104,13 @@ impl Windows {
     pub fn open_split(&mut self, dir: Direction, view: Box<dyn View>) -> PaneId {
         let new_id = self.next_id;
         self.next_id += 1;
-        self.panes.insert(new_id, Pane { view });
+        self.panes.insert(
+            new_id,
+            Pane {
+                view,
+                previous: None,
+            },
+        );
         let root = std::mem::replace(&mut self.root, Node::Leaf(0));
         self.root = Self::insert(root, self.focused, dir, new_id);
         self.focused = new_id;
@@ -422,6 +436,22 @@ fn flip_direction(dir: Direction) -> Direction {
     match dir {
         Direction::Horizontal => Direction::Vertical,
         Direction::Vertical => Direction::Horizontal,
+    }
+}
+
+/// False for a chat or terminal that has since been deleted or closed.
+pub(crate) fn still_exists(spec: &ViewSpec, overview: &Overview) -> bool {
+    let id = |key: &str| spec.arg.get(key).and_then(|v| v.as_str());
+    match spec.kind.as_str() {
+        "chat" => overview
+            .chats
+            .iter()
+            .any(|c| Some(c.id.as_str()) == id("chat")),
+        "term" => overview
+            .terminals
+            .iter()
+            .any(|t| Some(t.id.as_str()) == id("term")),
+        _ => true,
     }
 }
 

@@ -785,6 +785,10 @@ impl View for GitStatusView {
                         self.move_cursor(-1);
                         Handled::Yes
                     }
+                    KeyCode::Char('q') => {
+                        cx.act(Action::Back);
+                        Handled::Yes
+                    }
                     KeyCode::Tab | KeyCode::Enter => {
                         self.toggle_unfold(cx);
                         Handled::Yes
@@ -1022,7 +1026,7 @@ impl View for GitStatusView {
 
         lines.push(Line::raw(""));
         lines.push(Line::styled(
-            "s stage  u unstage  x discard  c commit  TAB/RET unfold  v visual",
+            "s stage  u unstage  x discard  c commit  TAB/RET unfold  v visual  q back",
             Style::default().fg(cx.theme.muted),
         ));
 

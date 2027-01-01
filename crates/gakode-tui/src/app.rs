@@ -22,7 +22,7 @@ use crate::floats::{ConfirmView, PickerView, PromptView};
 use crate::screen::buffer_to_lines;
 use crate::theme::Theme;
 use crate::view::{Action, Cx, Handled, Match, Place, Registry, RenderCx, View, ViewSpec};
-use crate::windows::{FocusDir, PaneId, Windows, pane_project};
+use crate::windows::{FocusDir, PaneId, Windows, pane_project, still_exists};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -842,6 +842,7 @@ impl App {
         match action {
             Action::Open { spec, place } => self.open_action(source, spec, place),
             Action::CloseWindow => self.close_window_action(),
+            Action::Back => self.back_action(source),
             Action::Notice { level, text } => self.show_notice(level, text),
             Action::Pick { title, items } => {
                 self.push_float(Box::new(PickerView::new(title, items)))
@@ -876,6 +877,11 @@ impl App {
                 ActionSource::Pane(pid) => {
                     if let Some(pane) = self.windows.pane_mut(pid) {
                         let old = std::mem::replace(&mut pane.view, view);
+                        // Reopening the same view keeps the way back to what came before it.
+                        let old_spec = old.spec();
+                        if old_spec != pane.view.spec() {
+                            pane.previous = Some(old_spec);
+                        }
                         self.close_views(vec![old]);
                     }
                     self.windows.set_focus(pid);
@@ -909,6 +915,17 @@ impl App {
             Place::Float => self.push_float(view),
         }
         self.sync_sizes();
+    }
+
+    fn back_action(&mut self, source: ActionSource) {
+        let spec = self
+            .windows
+            .focused_pane_mut()
+            .previous
+            .take()
+            .filter(|spec| still_exists(spec, &self.overview))
+            .unwrap_or_else(ViewSpec::overview);
+        self.open_action(source, spec, Place::Current);
     }
 
     fn close_window_action(&mut self) {
