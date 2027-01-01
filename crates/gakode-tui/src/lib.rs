@@ -23,6 +23,9 @@ pub use view::{
 #[cfg(any(test, feature = "testing"))]
 pub use harness::Harness;
 
+/// How often the UI draws by itself while a chat in one of its panes is working.
+pub const TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
 static REDRAW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Wakes the running UI loop to draw immediately, without a polling timer; the next

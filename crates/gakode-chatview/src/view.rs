@@ -1611,8 +1611,32 @@ impl ChatView {
         Widget::render(Paragraph::new(Line::from(spans)), area, buf);
     }
 
+    fn is_running_line(&self, index: usize) -> bool {
+        index >= self.committed_line_count
+            && matches!(
+                self.tlines.get(index).and_then(|line| line.fold.as_ref()),
+                Some(FoldId::Call(call)) if self.running.contains_key(call)
+            )
+    }
+
+    /// What the model is doing right now, while it is doing something.
+    fn progress_line(&self, cx: &RenderCx) -> Option<Line<'static>> {
+        let state = &self.summary.as_ref()?.state;
+        is_working(state).then(|| {
+            Line::from(vec![
+                Span::styled(state_label(state), Style::default().fg(cx.theme.muted)),
+                Span::styled(spinner_dots(cx.now), Style::default().fg(cx.theme.cyan)),
+            ])
+        })
+    }
+
     /// Draws the visible part of the transcript and returns the cell its cursor is in.
-    fn render_transcript(&self, area: Rect, buf: &mut Buffer, theme: &Theme) -> Option<(u16, u16)> {
+    fn render_transcript(&self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)> {
+        let theme = cx.theme;
+        // Other calls can still be running while one waits for approval.
+        let tools_busy = self.summary.as_ref().is_some_and(|summary| {
+            is_working(&summary.state) || summary.state == ChatState::WaitingApproval
+        });
         let color_ok = color_capable();
         let width = area.width as usize;
         let top = self.top_row();
@@ -1681,6 +1705,12 @@ impl ChatView {
                 if line.kind == LineKind::ToolFold && cut && width > 0 {
                     let style = Style::default().fg(theme.muted);
                     buf.set_string(area.right() - 1, y, "…", style);
+                }
+                if tools_busy && self.is_running_line(index) {
+                    let dots = spinner_dots(cx.now);
+                    let at = x.min(width.saturating_sub(dots.len()));
+                    let style = Style::default().fg(theme.cyan);
+                    buf.set_stringn(area.x + at as u16, y, dots, width - at, style);
                 }
                 y += 1;
             }
@@ -2219,6 +2249,25 @@ fn state_label(state: &ChatState) -> String {
     }
 }
 
+/// Whether the model or its tools are busy, as opposed to done or waiting for the user.
+fn is_working(state: &ChatState) -> bool {
+    matches!(
+        state,
+        ChatState::Starting
+            | ChatState::Thinking
+            | ChatState::Responding
+            | ChatState::Tool
+            | ChatState::WaitingAgents
+            | ChatState::Compacting
+    )
+}
+
+/// Padded to a fixed width so each frame paints over the previous one.
+fn spinner_dots(now: u64) -> &'static str {
+    let step = u128::from(now) / gakode_tui::TICK.as_millis();
+    [".  ", ".. ", "..."][(step % 3) as usize]
+}
+
 fn state_color(state: &ChatState, theme: &Theme) -> Color {
     match state {
         ChatState::Failed { .. } | ChatState::RateLimited { .. } => theme.red,
@@ -2659,13 +2708,14 @@ impl View for ChatView {
         }
         let wrapped_prompt = self.wrapped_prompt(area.width);
         let layout = chat_layout(area.height, attention_rows, wrapped_prompt.0.len());
+        let progress = self.progress_line(cx).filter(|_| layout.transcript > 1);
+        let transcript_rows = layout.transcript - u16::from(progress.is_some());
         let header_area = Rect::new(area.x, area.y, area.width, layout.header);
-        let transcript_area = Rect::new(
-            area.x,
-            area.y + layout.header,
-            area.width,
-            layout.transcript,
-        );
+        let transcript_area =
+            Rect::new(area.x, area.y + layout.header, area.width, transcript_rows);
+        if let Some(progress) = &progress {
+            buf.set_line(area.x, transcript_area.bottom(), progress, area.width);
+        }
         let attention_area = Rect::new(
             area.x,
             area.y + layout.header + layout.transcript,
@@ -2678,12 +2728,12 @@ impl View for ChatView {
             area.width,
             layout.prompt,
         );
-        self.transcript_rows = layout.transcript;
+        self.transcript_rows = transcript_rows;
         self.prompt_rows = layout.prompt.saturating_sub(1);
         self.sync_transcript_view();
         self.ensure_visible_images_decoding();
         self.render_header(header_area, buf, cx.theme);
-        let transcript_cursor = self.render_transcript(transcript_area, buf, cx.theme);
+        let transcript_cursor = self.render_transcript(transcript_area, buf, cx);
         if cx.focused
             && !self.editing
             && let Some(cell) = transcript_cursor.and_then(|at| buf.cell_mut(at))
@@ -3555,7 +3605,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         // On the buggy index-by-counter code, the blank first line is skipped by the
         // overlap test and every later line is coloured as the line before it: the
@@ -3578,7 +3628,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         let keyword_row = find_row(&buf, area, "fn main");
         assert_eq!(cell_at(&buf, area, keyword_row, "fn").fg, theme.keyword);
@@ -3595,7 +3645,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
         let row_one = find_row(&buf, area, "fn one");
         assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.keyword);
         let row_two = find_row(&buf, area, "fn two");
@@ -3609,7 +3659,7 @@ mod tests {
         // be recomputed once the worker resumes, but the first line can never be rewound
         // and so must still show its colour without waiting for the worker again).
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
         let row_one = find_row(&buf, area, "fn one");
         assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.keyword);
     }
@@ -3625,7 +3675,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
         let row = find_row(&buf, area, "fn one");
         assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.keyword);
 
@@ -3645,7 +3695,7 @@ mod tests {
         // No `settle()`: committing the exact same text must hit the cache synchronously
         // and reuse the already-parsed document (see `rebuild_transcript`'s keep-alive).
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
         let row = find_row(&buf, area, "fn one");
         assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.keyword);
     }
@@ -3688,7 +3738,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         let assistant_row = find_row(&buf, area, "see code here");
         assert_eq!(cell_at(&buf, area, assistant_row, "code").fg, theme.cyan);
@@ -3756,7 +3806,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 14);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         let labelled_row = find_row(&buf, area, "fn main");
         assert_eq!(cell_at(&buf, area, labelled_row, "fn").fg, theme.keyword);
@@ -3814,7 +3864,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 20, 4);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         assert!(buf_text_row(&buf, area, 0).contains("short"));
         assert!(buf_text_row(&buf, area, 1).contains("hi"));
@@ -3844,7 +3894,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 80, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         let row = find_row(&buf, area, "hello");
         let quoted = cell_at(&buf, area, row, "hello").fg;
@@ -3917,7 +3967,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
         let rendered_y = (area.y..area.y + area.height)
             .find(|&y| buf_text_row(&buf, area, y).contains("+not a diff"))
             .expect("expected the non-diff output line to render");
@@ -3985,7 +4035,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         let added_row = find_row(&buf, area, "+fn main");
         assert_eq!(cell_at(&buf, area, added_row, "+").fg, theme.green);
@@ -4056,7 +4106,7 @@ mod tests {
         let theme = Theme::default();
         let area = Rect::new(0, 0, 10, 20);
         let mut buf = Buffer::empty(area);
-        view.render_transcript(area, &mut buf, &theme);
+        draw_transcript(&view, area, &mut buf, &theme);
 
         // "  +" (3) + 40 'x's = 43 cells, wrapped at width 10 into several rows; walk every
         // row that still carries the added line's content and check each is tinted to the
@@ -4144,6 +4194,89 @@ mod tests {
             overview,
             now: 0,
         }
+    }
+
+    fn draw_transcript(view: &ChatView, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        view.render_transcript(area, buf, &render_cx(theme, &Overview::default(), true));
+    }
+
+    fn rows_at(view: &mut ChatView, width: u16, now: u64) -> Vec<String> {
+        let (theme, overview) = (Theme::default(), Overview::default());
+        let cx = RenderCx {
+            now,
+            ..render_cx(&theme, &overview, true)
+        };
+        let area = Rect::new(0, 0, width, 12);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+        (0..area.height)
+            .map(|y| row_text(&buf, area, y).trim_end().to_string())
+            .collect()
+    }
+
+    fn view_running_a_tool(detail: &str) -> ChatView {
+        let mut view = ChatView::new(ChatId::from("c-spin"));
+        view.summary = Some(chat_summary("c-spin", ChatState::Tool));
+        view.apply_live_push(&LiveEvent::ToolRunning {
+            call: CallId::new(),
+            name: "shell_command".into(),
+            detail: detail.into(),
+        });
+        view
+    }
+
+    #[test]
+    fn moving_dots_follow_the_running_tool_and_the_status_line() {
+        let mut view = view_running_a_tool("npm test");
+        let text = view.transcript.text();
+        for (now, dots) in [(0, "."), (500, ".."), (1000, "..."), (1500, ".")] {
+            let rows = rows_at(&mut view, 60, now);
+            assert!(rows.contains(&format!("⏵ shell_command npm test{dots}")));
+            assert_eq!(rows[7], format!("running a tool{dots}"));
+        }
+        assert_eq!(view.transcript.text(), text, "dots must not be copyable");
+    }
+
+    #[test]
+    fn dots_stay_visible_on_a_tool_line_cut_at_the_edge() {
+        let mut view = view_running_a_tool(&"x".repeat(80));
+        let rows = rows_at(&mut view, 30, 1000);
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with('⏵') && row.ends_with("x..."))
+        );
+    }
+
+    #[test]
+    fn no_status_line_while_the_user_is_waited_for_or_nothing_runs() {
+        for state in [
+            ChatState::Idle,
+            ChatState::Interrupted,
+            ChatState::WaitingApproval,
+            ChatState::WaitingQuestion,
+        ] {
+            let mut view = ChatView::new(ChatId::from("c-spin"));
+            view.summary = Some(chat_summary("c-spin", state));
+            assert_eq!(rows_at(&mut view, 60, 1000)[7], "");
+        }
+    }
+
+    #[test]
+    fn the_last_transcript_line_stays_visible_above_the_status_line() {
+        let chat = ChatId::from("c-spin");
+        let text = (0..30).map(|i| format!("line {i}\n\n")).collect::<String>();
+        let message = text_message(Role::Assistant, &text);
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(&chat, vec![message_record(1, 1, message)]));
+        view.summary = Some(chat_summary("c-spin", ChatState::Idle));
+        view.rebuild_transcript();
+        view.move_to_bottom();
+        assert_eq!(rows_at(&mut view, 60, 0)[7], "line 29");
+
+        view.summary = Some(chat_summary("c-spin", ChatState::Thinking));
+        let rows = rows_at(&mut view, 60, 0);
+        assert_eq!(rows[6], "line 29");
+        assert_eq!(rows[7], "thinking.");
     }
 
     #[test]

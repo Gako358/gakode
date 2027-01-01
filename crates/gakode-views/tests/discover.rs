@@ -1,10 +1,20 @@
 use gakode_contracts::{
     ClientRequest, ClientResponse, ClientResult, NoticeLevel, OpenMode, ServiceError,
 };
-use gakode_tui::{Action, Harness};
+use gakode_tui::{Action, Harness, PickItem, Place, Then};
+
+fn close_then_pick(actions: Vec<Action>) -> Vec<PickItem> {
+    let mut actions = actions.into_iter();
+    assert!(matches!(actions.next(), Some(Action::CloseWindow)));
+    let Some(Action::Pick { items, .. }) = actions.next() else {
+        panic!("expected a Pick action after CloseWindow");
+    };
+    assert!(actions.next().is_none());
+    items
+}
 
 #[test]
-fn sends_project_discover_lists_paths_and_opens_the_selected_one() {
+fn sends_project_discover_and_offers_the_paths_in_a_picker() {
     let mut h = Harness::new(
         gakode_views::discover::create(&serde_json::Value::Null),
         60,
@@ -27,42 +37,28 @@ fn sends_project_discover_lists_paths_and_opens_the_selected_one() {
             },
         },
     );
-    let screen = h.screen().join("\n");
-    assert!(screen.contains("/home/me/proj-a"));
-    assert!(screen.contains("/home/me/proj-b"));
-
-    h.key("j");
-    h.key("RET");
-    let actions = h.actions();
-    assert!(actions.iter().any(|a| matches!(a, Action::CloseWindow)));
-    let opened = actions.iter().find_map(|a| match a {
+    let items = close_then_pick(h.actions());
+    let shown: Vec<_> = items
+        .iter()
+        .map(|i| (i.label.as_str(), i.detail.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [("proj-a", "/home/me/proj-a"), ("proj-b", "/home/me/proj-b")]
+    );
+    let [
         Action::Request {
             req: ClientRequest::ProjectOpen { root, mode },
-            ..
-        } => Some((root, mode)),
-        _ => None,
-    });
-    let (root, mode) = opened.expect("expected a ProjectOpen action");
+            then: Then::Open {
+                place: Place::Current,
+            },
+        },
+    ] = items[1].actions.as_slice()
+    else {
+        panic!("expected one ProjectOpen request");
+    };
     assert_eq!(root, &std::path::PathBuf::from("/home/me/proj-b"));
     assert!(matches!(mode, OpenMode::Default));
-}
-
-#[test]
-fn no_new_projects_is_shown_plainly() {
-    let mut h = Harness::new(
-        gakode_views::discover::create(&serde_json::Value::Null),
-        60,
-        20,
-    );
-    let tag = h.requests()[0].0;
-    h.respond(
-        tag,
-        ClientResult::Ok {
-            value: ClientResponse::Paths { paths: vec![] },
-        },
-    );
-    let screen = h.screen().join("\n");
-    assert!(screen.contains("no new projects found"));
 }
 
 fn close_then_notice(actions: &[Action]) -> (NoticeLevel, String) {
@@ -164,34 +160,7 @@ fn closes_and_notices_on_other_discovery_errors() {
 }
 
 #[test]
-fn selection_stays_visible_in_a_list_longer_than_the_popup() {
-    let mut h = Harness::new(
-        gakode_views::discover::create(&serde_json::Value::Null),
-        40,
-        4,
-    );
-    let tag = h.requests()[0].0;
-    let paths: Vec<std::path::PathBuf> = (0..10)
-        .map(|i| std::path::PathBuf::from(format!("/home/me/proj-{i}")))
-        .collect();
-    h.respond(
-        tag,
-        ClientResult::Ok {
-            value: ClientResponse::Paths { paths },
-        },
-    );
-    for _ in 0..9 {
-        h.key("j");
-    }
-    let screen = h.screen().join("\n");
-    assert!(
-        screen.contains("/home/me/proj-9"),
-        "selected entry must stay visible, got: {screen}"
-    );
-}
-
-#[test]
-fn render_strips_control_characters_but_enter_opens_the_exact_path() {
+fn picker_items_strip_control_characters_but_open_the_exact_path() {
     let mut h = Harness::new(
         gakode_views::discover::create(&serde_json::Value::Null),
         60,
@@ -208,18 +177,10 @@ fn render_strips_control_characters_but_enter_opens_the_exact_path() {
         },
     );
 
-    let screen = h.screen();
-    for row in &screen {
-        assert!(!row.contains('\u{1b}'), "row has an ESC byte: {row:?}");
-        assert!(!row.contains('\n'), "row has an embedded newline: {row:?}");
-        assert!(!row.contains('\t'), "row has an embedded tab: {row:?}");
-    }
-    let joined = screen.join("\n");
-    assert!(joined.contains("/home/me/evil[31mname with tab"));
-
-    h.key("RET");
-    let actions = h.actions();
-    let opened = actions.iter().find_map(|a| match a {
+    let items = close_then_pick(h.actions());
+    assert_eq!(items[0].label, "evil[31mname with tab");
+    assert_eq!(items[0].detail, "/home/me/evil[31mname with tab");
+    let opened = items[0].actions.iter().find_map(|a| match a {
         Action::Request {
             req: ClientRequest::ProjectOpen { root, .. },
             ..

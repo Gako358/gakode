@@ -771,6 +771,20 @@ mod tests {
     }
 
     #[test]
+    fn picker_keeps_the_selection_visible_in_a_list_longer_than_the_popup() {
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let labels: Vec<String> = (0..10).map(|i| format!("proj-{i}")).collect();
+        let items: Vec<(&str, &str)> = labels.iter().map(|l| (l.as_str(), "")).collect();
+        let mut view = PickerView::new("Discover projects".to_string(), pick_items(&items));
+        view.selected = 9;
+        let area = Rect::new(0, 0, 30, 5);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &render_cx(&theme, &overview));
+        assert_eq!(text_at(&buf, 1, 3, 6), "proj-9");
+    }
+
+    #[test]
     fn scroll_to_cursor_keeps_the_end_of_text_too_wide_to_fit() {
         let (visible, cursor) = scroll_to_cursor("abcdefghij", 4);
         assert_eq!(visible, "ghij");

@@ -225,7 +225,7 @@ Known limits: the first build may be slow depending on what is already in `targe
 | --- | --- |
 | `SPC o` | Overview (`j`/`k` move, `RET` open, `a` approve, `d` deny, `A` answer; on a row without a pending approval `d` marks or unmarks it for deletion and `x` deletes everything marked). Deleting a project removes its chats, terminals and worker from gakode, never its files on disk; it asks for confirmation only when something is running |
 | `SPC q` | Detach client (daemon stays running) |
-| `SPC p p`, `p r`, `p d`, `p c` | Switch project (type to fuzzy find); add directory (`TAB` completes the path); discover projects; clean missing |
+| `SPC p p`, `p r`, `p d`, `p c` | Switch project (type to fuzzy find); add directory (`TAB` completes the path); discover projects (type to fuzzy find); clean missing |
 | `SPC p b`, `SPC TAB` | Chats and terminals of current project |
 | `SPC p f`, `p w`, `SPC SPC`, `SPC f f`, `f g` | Find file in Neovim (current / split); search text |
 | `SPC e E`, `e R`, `e S` | Open project unjailed; restart project worker; global status (`p` filter current project, `i` diagnostics, `RET` open target in split, `q`/`Esc` close) |
@@ -250,7 +250,7 @@ Known limits: the first build may be slow depending on what is already in `targe
 | Chat scrolling: mouse wheel, `j`/`k`, `Down`/`Up`, `C-d`/`C-u`, `PageDown`/`PageUp`, `gg`/`G` | Scroll by screen rows; the wheel and page keys also work while writing. At the bottom the chat follows new text |
 | Chat copy: mouse drag, or `v`/`V` and `y` | Copy to the system clipboard (the terminal must support OSC 52) |
 | Chat paste: your terminal's paste key | Paste into the prompt, which opens if needed and grows with its text up to half the pane |
-| Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Open or close a tool call or thought; next/prev message; open file; enlarge image (`q`/`Esc` restores). Your prompts are tinted under a `You` header; each action is one line (`✕` if it did not succeed) until opened |
+| Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Open or close a tool call or thought; next/prev message; open file; enlarge image (`q`/`Esc` restores). Your prompts are tinted under a `You` header; each action is one line (`✕` if it did not succeed) until opened. While the model works, moving dots follow each running tool and the status line above the prompt |
 | `SPC t t`, `t n`, `t o`, `t p`, `t v` | Terminal: toggle, new, split, floating, Neovim |
 | `SPC t l`, `t f`, `t b`, `t r`, `t k` | Terminal: list, next, previous, rename, send interrupt (`C-c`) |
 

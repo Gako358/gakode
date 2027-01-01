@@ -877,6 +877,13 @@ async fn screen_discover_with_roots_lists_projects_and_escape_closes() {
     })
     .await;
 
+    support::type_chars(&service, &term, "pjb").await;
+    wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
+        let text = frame_text(frame);
+        !text.contains("projA") && text.contains("projB")
+    })
+    .await;
+
     support::send_keys(&service, &term, &["ESC"]).await;
     wait_for_frame(&service, &term, Duration::from_secs(5), |frame| {
         let text = frame_text(frame);

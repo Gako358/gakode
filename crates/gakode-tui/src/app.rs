@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use gakode_contracts::{
@@ -294,17 +294,13 @@ impl App {
         !self.floats.is_empty()
     }
 
-    /// True while `run_loop`'s one-second branch must stay armed: the focused pane's bar
-    /// clock is running, or a notice is shown and must be able to expire.
+    /// True while `run_loop`'s `TICK` branch must stay armed: a pane shows a running clock or
+    /// spinner, or a notice is shown and must be able to expire.
     pub fn needs_tick(&self) -> bool {
-        if self.notice.is_some() {
-            return true;
-        }
-        self.windows
-            .pane(self.windows.focused_id())
-            .map(|pane| pane.view.spec())
-            .and_then(|spec| bars::bar_chat(&spec, &self.overview).map(bars::clock_running))
-            .unwrap_or(false)
+        self.notice.is_some()
+            || self.windows.panes().any(|(_, pane)| {
+                bars::bar_chat(&pane.view.spec(), &self.overview).is_some_and(bars::clock_running)
+            })
     }
 
     pub fn take_outbox(&mut self) -> Vec<(u64, ClientRequest)> {
@@ -1836,9 +1832,9 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
             // `request_redraw` wakes this branch so the loop draws once more without
             // any new input, push or response, and without polling on a timer.
             _ = crate::REDRAW.notified() => {}
-            // Ticks the bars' clock and lets a notice expire; disabled whenever neither
+            // Ticks clocks and spinners and lets a notice expire; disabled whenever none
             // applies, so an idle loop still does not poll.
-            _ = tokio::time::sleep(Duration::from_secs(1)), if app.needs_tick() => {}
+            _ = tokio::time::sleep(crate::TICK), if app.needs_tick() => {}
         }
 
         if app.exit.is_none() {
@@ -2771,6 +2767,17 @@ mod tests {
         assert!(
             app.needs_tick(),
             "a running chat in the terminal's project must keep the tick armed"
+        );
+
+        app.windows.open_split(
+            super::Direction::Vertical,
+            Box::new(InertView {
+                spec: ViewSpec::overview(),
+            }),
+        );
+        assert!(
+            app.needs_tick(),
+            "a running chat in an unfocused pane must keep the tick armed"
         );
     }
 
