@@ -977,24 +977,29 @@ pub async fn open_project_unjailed(service: &TermService, term: &TermId, root: &
     })
     .await;
     type_line(service, term, &root_text).await;
-    let startup_screen = wait_for_screen(service, term, Duration::from_secs(10), |s| {
-        project_ready_mode(s, &root_text).is_some() && !s.contains("unjailed?")
+    wait_for_screen(service, term, Duration::from_secs(10), |s| {
+        project_ready_mode(s, &root_text).is_some()
     })
     .await;
-    let startup_mode = project_ready_mode(&startup_screen, &root_text)
-        .expect("startup project ready mode visible");
+
+    // The confirmed open shows the project's pane again in whichever pane has focus when its
+    // response arrives. Confirming from another view makes that visible, so a late response
+    // cannot replace a view the caller opens next.
+    send_keys(service, term, &["SPC", "/"]).await;
+    wait_for_screen(service, term, Duration::from_secs(5), |s| {
+        s.contains("Git status")
+    })
+    .await;
 
     send_keys(service, term, &["SPC", "e", "E"]).await;
-    let prompt_screen = wait_for_screen(service, term, Duration::from_secs(5), |s| {
-        s.contains("unjailed?") && project_ready_mode(s, &root_text) == Some(startup_mode)
+    wait_for_screen(service, term, Duration::from_secs(5), |s| {
+        s.contains("unjailed?")
     })
     .await;
 
     send_keys(service, term, &["y"]).await;
     wait_for_screen(service, term, Duration::from_secs(5), |s| {
-        project_ready_mode(s, &root_text) == Some(ProjectMode::Unjailed)
-            && !s.contains("unjailed?")
-            && s != prompt_screen
+        project_ready_mode(s, &root_text) == Some(ProjectMode::Unjailed) && !s.contains("unjailed?")
     })
     .await;
 }

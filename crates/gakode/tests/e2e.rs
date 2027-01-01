@@ -1080,13 +1080,13 @@ async fn screen_terminal_navigation_detach_and_reattach() {
     support::send_keys(&service, &term, &["RET"]).await;
     // "ready" alone is ambiguous here: the overview's own project row also renders that word
     // (e.g. "project [ready] unjailed"), so it can already be on screen behind the picker
-    // before the switch actually lands on the project's own pane. The project's root path
-    // only appears in `ProjectView`'s own header.
+    // before the switch actually lands on the project's own pane. The picker lists the
+    // project's root path too, so it must be gone before that path means `ProjectView`'s header.
     let project_root_text = project_root.display().to_string();
-    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
-        s.contains(&project_root_text) && s.contains("ready")
-    })
-    .await;
+    let on_project_pane = |s: &str| {
+        s.contains(&project_root_text) && s.contains("ready") && !s.contains("Switch project")
+    };
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), on_project_pane).await;
 
     // "SPC SPC" (or "SPC f f") finds a file: type part of the seeded file's name and see it
     // listed. The float itself draws no title or border (only a pane's own border carries a
@@ -1102,15 +1102,20 @@ async fn screen_terminal_navigation_detach_and_reattach() {
         s.contains("findme-marker.txt") && !s.contains("flake.nix")
     })
     .await;
+    // The project's pane stays visible behind the float, so wait for the float to go: a key sent
+    // before the program has read the ESC would reach it as an Alt chord.
     support::send_keys(&service, &term, &["ESC"]).await;
     support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
-        s.contains("ready")
+        on_project_pane(s) && !s.contains("findme")
     })
     .await;
 
     // "SPC t n" opens a real shell in this (full-width) pane: its output is visible, and its
-    // pty really gets resized to the pane's own area.
+    // pty really gets resized to the pane's own area. The pane opens asynchronously, and keys
+    // typed before the shell's prompt shows would go to the project's pane instead.
+    let shell_prompt = |s: &str| s.contains('$');
     support::send_keys(&service, &term, &["SPC", "t", "n"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), shell_prompt).await;
     support::type_line(&service, &term, "echo SCREEN_TERM_MARKER_1").await;
     support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
         s.contains("SCREEN_TERM_MARKER_1")
@@ -1146,12 +1151,10 @@ async fn screen_terminal_navigation_detach_and_reattach() {
     })
     .await;
     support::send_keys(&service, &term, &["RET"]).await;
-    support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
-        s.contains(&project_root_text) && s.contains("ready")
-    })
-    .await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(5), on_project_pane).await;
     support::send_keys(&service, &term, &["C-w", "v"]).await;
     support::send_keys(&service, &term, &["SPC", "t", "n"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), shell_prompt).await;
     support::type_line(&service, &term, "echo SCREEN_TERM_MARKER_2").await;
     support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
         s.contains("SCREEN_TERM_MARKER_2")
@@ -1220,7 +1223,7 @@ async fn screen_terminal_navigation_detach_and_reattach() {
     .await;
     support::send_keys(&service, &term2, &["RET"]).await;
     let reattached = support::wait_for_screen(&service, &term2, Duration::from_secs(10), |s| {
-        s.contains("ready") && s.contains("terminal")
+        on_project_pane(s) && s.contains("terminal")
     })
     .await;
     assert!(
