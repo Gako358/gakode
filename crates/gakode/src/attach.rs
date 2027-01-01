@@ -67,7 +67,7 @@ async fn connect_after_start(
                 if Instant::now() >= deadline {
                     anyhow::bail!("timed out waiting for the daemon to start");
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Err(err) => return Err(err.into()),
         }

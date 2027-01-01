@@ -103,6 +103,10 @@ fn line_too_long_error() -> ModelError {
 
 struct SseDecoder {
     buf: Vec<u8>,
+    /// Bytes before this offset are fully processed and dropped at the end of `feed`.
+    consumed: usize,
+    /// Offset up to which `buf[consumed..]` is already known to hold no terminator.
+    scanned: usize,
     event: Option<String>,
     data_lines: Vec<String>,
 }
@@ -111,6 +115,8 @@ impl SseDecoder {
     fn new() -> Self {
         Self {
             buf: Vec::new(),
+            consumed: 0,
+            scanned: 0,
             event: None,
             data_lines: Vec::new(),
         }
@@ -118,23 +124,32 @@ impl SseDecoder {
 
     fn feed(&mut self, bytes: &[u8], out: &mut VecDeque<SseEvent>) -> Result<(), ModelError> {
         self.buf.extend_from_slice(bytes);
-        while let Some(line) = self.take_line() {
+        while let Some(rel) = self.buf[self.scanned..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        {
+            let idx = self.scanned + rel;
+            let line = self.buf[self.consumed..idx].to_vec();
+            let mut next = idx + 1;
+            if self.buf[idx] == b'\r' && self.buf.get(next) == Some(&b'\n') {
+                next += 1;
+            }
             self.process_line(&line, out);
+            self.consumed = next;
+            self.scanned = next;
         }
+        self.scanned = self.buf.len();
+
+        if self.consumed > 0 {
+            self.buf.drain(..self.consumed);
+            self.scanned -= self.consumed;
+            self.consumed = 0;
+        }
+
         if self.buf.len() > MAX_LINE_BYTES {
             return Err(line_too_long_error());
         }
         Ok(())
-    }
-
-    fn take_line(&mut self) -> Option<Vec<u8>> {
-        let idx = self.buf.iter().position(|&b| b == b'\n' || b == b'\r')?;
-        let line: Vec<u8> = self.buf.drain(..idx).collect();
-        let terminator = self.buf.remove(0);
-        if terminator == b'\r' && self.buf.first() == Some(&b'\n') {
-            self.buf.remove(0);
-        }
-        Some(line)
     }
 
     fn process_line(&mut self, line: &[u8], out: &mut VecDeque<SseEvent>) {
@@ -258,5 +273,114 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 data: "ok".to_string()
             }]
         );
+    }
+
+    /// Verbatim copy of the decoder as it was before the scan-cursor rewrite,
+    /// kept only to prove the rewrite changes no observable event, including
+    /// the known split `\r\n` quirk.
+    struct OldSseDecoder {
+        buf: Vec<u8>,
+        event: Option<String>,
+        data_lines: Vec<String>,
+    }
+
+    impl OldSseDecoder {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                event: None,
+                data_lines: Vec::new(),
+            }
+        }
+
+        fn feed(&mut self, bytes: &[u8], out: &mut VecDeque<SseEvent>) -> Result<(), ModelError> {
+            self.buf.extend_from_slice(bytes);
+            while let Some(line) = self.take_line() {
+                self.process_line(&line, out);
+            }
+            if self.buf.len() > MAX_LINE_BYTES {
+                return Err(line_too_long_error());
+            }
+            Ok(())
+        }
+
+        fn take_line(&mut self) -> Option<Vec<u8>> {
+            let idx = self.buf.iter().position(|&b| b == b'\n' || b == b'\r')?;
+            let line: Vec<u8> = self.buf.drain(..idx).collect();
+            let terminator = self.buf.remove(0);
+            if terminator == b'\r' && self.buf.first() == Some(&b'\n') {
+                self.buf.remove(0);
+            }
+            Some(line)
+        }
+
+        fn process_line(&mut self, line: &[u8], out: &mut VecDeque<SseEvent>) {
+            if line.is_empty() {
+                self.dispatch(out);
+                return;
+            }
+            let line = String::from_utf8_lossy(line);
+            if line.starts_with(':') {
+                return;
+            }
+            let (field, value) = match line.find(':') {
+                Some(idx) => {
+                    let field = &line[..idx];
+                    let rest = &line[idx + 1..];
+                    (field, rest.strip_prefix(' ').unwrap_or(rest))
+                }
+                None => (line.as_ref(), ""),
+            };
+            match field {
+                "event" => self.event = Some(value.to_string()),
+                "data" => self.data_lines.push(value.to_string()),
+                _ => {}
+            }
+        }
+
+        fn dispatch(&mut self, out: &mut VecDeque<SseEvent>) {
+            if self.event.is_none() && self.data_lines.is_empty() {
+                return;
+            }
+            out.push_back(SseEvent {
+                event: self.event.take(),
+                data: self.data_lines.join("\n"),
+            });
+            self.data_lines.clear();
+        }
+    }
+
+    fn decode_new_split(payload: &[u8], split: usize) -> Vec<SseEvent> {
+        let mut decoder = SseDecoder::new();
+        let mut out = VecDeque::new();
+        decoder.feed(&payload[..split], &mut out).unwrap();
+        decoder.feed(&payload[split..], &mut out).unwrap();
+        out.into_iter().collect()
+    }
+
+    fn decode_old_split(payload: &[u8], split: usize) -> Vec<SseEvent> {
+        let mut decoder = OldSseDecoder::new();
+        let mut out = VecDeque::new();
+        decoder.feed(&payload[..split], &mut out).unwrap();
+        decoder.feed(&payload[split..], &mut out).unwrap();
+        out.into_iter().collect()
+    }
+
+    #[test]
+    fn new_decoder_matches_old_decoder_for_every_split_and_line_ending() {
+        let payloads: [&[u8]; 3] = [
+            b"event: message_start\ndata: {\"a\":1}\n\nevent: message_stop\ndata: {\"b\":2}\n\n",
+            b"event: message_start\rdata: {\"a\":1}\r\revent: message_stop\rdata: {\"b\":2}\r\r",
+            b"event: message_start\r\ndata: {\"a\":1}\r\n\r\nevent: message_stop\r\ndata: {\"b\":2}\r\n\r\n",
+        ];
+        for payload in payloads {
+            for split in 0..=payload.len() {
+                assert_eq!(
+                    decode_new_split(payload, split),
+                    decode_old_split(payload, split),
+                    "mismatch for payload {payload:?} at split {split}"
+                );
+            }
+        }
     }
 }

@@ -60,10 +60,26 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = build_runtime(&cli.command)?;
     runtime.block_on(run(cli))
+}
+
+fn build_runtime(command: &Option<Command>) -> std::io::Result<tokio::runtime::Runtime> {
+    match command {
+        Some(Command::Daemon) => tokio::runtime::Builder::new_multi_thread().enable_all().build(),
+        None | Some(Command::Login { .. }) | Some(Command::Doctor { .. }) => {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+        }
+        Some(Command::Reload)
+        | Some(Command::Stop { .. })
+        | Some(Command::Status)
+        | Some(Command::McpBridge { .. }) => {
+            tokio::runtime::Builder::new_current_thread().enable_all().build()
+        }
+    }
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {

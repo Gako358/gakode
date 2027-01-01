@@ -37,6 +37,7 @@ _: {
               "gakode-worker"
             ];
             doCheck = false;
+            stripAllList = [ "bin" ];
             GAKODE_IMAGE_HELPER = imageHelperPath;
             GAKODE_WL_PASTE = wlPastePath;
             meta = {
@@ -63,7 +64,10 @@ _: {
         fi
         exit 0
       '';
-      managedGakode = mkGakode managedClaudeStub;
+      managedGakode = (mkGakode managedClaudeStub).overrideAttrs (_: {
+        CARGO_PROFILE_RELEASE_LTO = "off";
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
+      });
     in
     {
       packages = {

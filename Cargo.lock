@@ -862,9 +862,11 @@ name = "gakode-chatview"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "gakode-contracts",
  "gakode-core",
  "gakode-highlight",
+ "gakode-kernels",
  "gakode-tui",
  "gakode-vim",
  "pulldown-cmark",
@@ -915,6 +917,7 @@ name = "gakode-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "gakode-kernels",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1009,6 +1012,10 @@ dependencies = [
  "syntect",
  "two-face",
 ]
+
+[[package]]
+name = "gakode-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "gakode-notes"
@@ -1232,6 +1239,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "gakode-core",
+ "gakode-kernels",
  "serde",
  "serde_json",
  "thiserror",

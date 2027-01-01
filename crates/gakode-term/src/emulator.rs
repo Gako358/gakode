@@ -2,6 +2,7 @@
 //! grid into the contract's `Row`/`Style`/`Cursor` types.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as AlacEvent, EventListener};
@@ -49,6 +50,10 @@ pub struct Emulator {
     events: Arc<Mutex<VecDeque<AlacEvent>>>,
     cols: u16,
     rows: u16,
+    /// Counts calls to `snapshot()`, never to `history_rows()`. Exposed for
+    /// tests, to prove that an unwatched terminal builds no screen
+    /// snapshot.
+    snapshot_builds: AtomicU64,
 }
 
 impl Emulator {
@@ -74,6 +79,7 @@ impl Emulator {
             events,
             cols,
             rows,
+            snapshot_builds: AtomicU64::new(0),
         }
     }
 
@@ -137,9 +143,14 @@ impl Emulator {
     }
 
     pub fn snapshot(&self) -> Vec<Row> {
+        self.snapshot_builds.fetch_add(1, Ordering::Relaxed);
         (0..self.rows)
             .map(|y| self.build_row(Line(y as i32), y as u32))
             .collect()
+    }
+
+    pub fn snapshot_builds(&self) -> u64 {
+        self.snapshot_builds.load(Ordering::Relaxed)
     }
 
     /// `from` counts upward from the screen: `from == 0` is the newest
@@ -185,31 +196,24 @@ impl Emulator {
                 1
             };
             let style = cell_style(cell);
-            let mut chars = String::new();
-            chars.push(cell.c);
+            if current_style.as_ref() != Some(&style) {
+                if let Some(s) = current_style.take() {
+                    runs.push(Run {
+                        text: std::mem::take(&mut text),
+                        cells,
+                        style: s,
+                    });
+                }
+                current_style = Some(style);
+                cells = 0;
+            }
+            text.push(cell.c);
             if let Some(extra) = cell.zerowidth() {
                 for c in extra {
-                    chars.push(*c);
+                    text.push(*c);
                 }
             }
-            match &current_style {
-                Some(s) if *s == style => {
-                    text.push_str(&chars);
-                    cells += width;
-                }
-                _ => {
-                    if let Some(s) = current_style.take() {
-                        runs.push(Run {
-                            text: std::mem::take(&mut text),
-                            cells,
-                            style: s,
-                        });
-                    }
-                    current_style = Some(style);
-                    text = chars;
-                    cells = width;
-                }
-            }
+            cells += width;
         }
         if let Some(s) = current_style.take() {
             runs.push(Run {

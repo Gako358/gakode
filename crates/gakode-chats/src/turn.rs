@@ -10,7 +10,9 @@ use gakode_core::{ChatId, TurnId};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::{ChatCell, Queued, TurnDone, clone_outcome, prepare_history};
+use crate::chat::{
+    ChatCell, History, PromptSlot, Queued, TurnDone, clone_outcome, prepare_history,
+};
 use crate::service::ChatService;
 use crate::time::now_ms;
 
@@ -118,6 +120,7 @@ impl ChatService {
             biased;
             _ = token.cancelled() => None,
             result = async {
+                self.ensure_history(&cell).await.map_err(|e| e.to_string())?;
                 self.ensure_prompt(&cell).await.map_err(|e| e.to_string())?;
                 self.deps.models.info(&model_choice.model).await.map_err(|e| e.message)
             } => Some(result),
@@ -140,7 +143,7 @@ impl ChatService {
 
         let (settings, system, tools, engine_state_in) = {
             let data = cell.data.lock().unwrap();
-            let prompt = data.prompt.as_ref().expect("ensure_prompt ran");
+            let prompt = data.prompt.expect_ready();
             (
                 data.settings.clone(),
                 prompt.system.clone(),
@@ -180,7 +183,10 @@ impl ChatService {
             // at creation) or follow-ups.
             let derive_title = {
                 let data = cell.data.lock().unwrap();
-                !follow_up && is_primary && data.history.is_empty() && data.title.is_empty()
+                !follow_up
+                    && is_primary
+                    && data.history.expect_loaded().is_empty()
+                    && data.title.is_empty()
             };
             if derive_title && let Some(title) = derive_title_from_parts(&parts) {
                 cell.data.lock().unwrap().title = title.clone();
@@ -196,7 +202,11 @@ impl ChatService {
                 role: Role::User,
                 parts,
             };
-            cell.data.lock().unwrap().history.push(message.clone());
+            cell.data
+                .lock()
+                .unwrap()
+                .history
+                .push_if_loaded(message.clone());
             if self
                 .append_or_fail(
                     &cell,
@@ -248,7 +258,7 @@ impl ChatService {
         };
         let history = {
             let data = cell.data.lock().unwrap();
-            prepare_history(&data.history, &settings)
+            prepare_history(data.history.expect_loaded(), &settings)
         };
         let input = TurnInput {
             ctx,
@@ -403,7 +413,11 @@ impl ChatService {
                 role: Role::User,
                 parts,
             };
-            cell.data.lock().unwrap().history.push(message.clone());
+            cell.data
+                .lock()
+                .unwrap()
+                .history
+                .push_if_loaded(message.clone());
             let _ = self.append(
                 id,
                 LogBody::Message {
@@ -448,6 +462,13 @@ impl ChatService {
         chat: &ChatId,
         cancel: CancellationToken,
     ) -> Result<(), ServiceError> {
+        // Never between this and the `expect_ready()` below: ensure_history must finish before
+        // ensure_prompt starts, with nothing else awaited in between.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ServiceError::Failed { message: "cancelled".into() }),
+            r = self.ensure_history(cell) => r,
+        }?;
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ServiceError::Failed { message: "cancelled".into() }),
@@ -455,7 +476,7 @@ impl ChatService {
         }?;
         let (ctx, system, tools, history, model_choice, engine, settings) = {
             let data = cell.data.lock().unwrap();
-            let prompt = data.prompt.as_ref().expect("ensure_prompt ran");
+            let prompt = data.prompt.expect_ready();
             let kind = if data.id == data.root_chat {
                 ChatKind::Primary
             } else {
@@ -481,7 +502,7 @@ impl ChatService {
                 ctx,
                 prompt.system.clone(),
                 prompt.tools.clone(),
-                data.history.clone(),
+                data.history.expect_loaded().to_vec(),
                 ModelChoice {
                     model: data.model.clone(),
                     variant: data.variant.clone(),
@@ -604,7 +625,7 @@ impl ChatService {
             TurnEvent::Committed { message } => {
                 {
                     let mut d = cell.data.lock().unwrap();
-                    d.history.push(message.clone());
+                    d.history.push_if_loaded(message.clone());
                     d.live_text.clear();
                     d.live_reasoning.clear();
                     d.updated = now_ms();
@@ -718,13 +739,13 @@ impl ChatService {
             TurnEvent::Compacted { summary } => {
                 {
                     let mut d = cell.data.lock().unwrap();
-                    d.history = vec![Message {
+                    d.history = History::Loaded(vec![Message {
                         role: Role::User,
                         parts: vec![Part::Text {
                             text: summary.clone(),
                         }],
-                    }];
-                    d.prompt = None;
+                    }]);
+                    d.prompt = PromptSlot::Missing;
                     d.engine_state = None;
                 }
                 let _ = self.append(chat, LogBody::Compaction { summary });

@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use gakode_contracts::{
-    Catalog, ClientRequest, ClientResponse, ClientResult, NoticeLevel, Overview, Push,
+    Catalog, ChatPush, ClientRequest, ClientResponse, ClientResult, LiveEvent, NoticeLevel,
+    Overview, Push,
 };
 use gakode_core::{ChatId, InputEvent, Key, Mods, MouseButton, MouseKind, ProjectId};
 use ratatui::buffer::Buffer;
@@ -1621,6 +1622,122 @@ fn draw<B: ratatui::backend::Backend>(
     Ok(())
 }
 
+const MAX_PUSH_BATCH: usize = 256;
+
+/// Merges `next` into `last` when both are `Push::Chat` with the same chat id and both
+/// carry a `ChatPush::Live` `TextDelta`, or both a `ReasoningDelta`; returns `next`
+/// unmerged otherwise. `Push::Term` is never matched here, so its frames are never
+/// merged or dropped.
+fn merge_push(last: &mut Push, next: Push) -> Option<Push> {
+    let same_delta_target = match (&*last, &next) {
+        (
+            Push::Chat {
+                chat: c1,
+                item: ChatPush::Live {
+                    event: LiveEvent::TextDelta { .. },
+                },
+            },
+            Push::Chat {
+                chat: c2,
+                item: ChatPush::Live {
+                    event: LiveEvent::TextDelta { .. },
+                },
+            },
+        ) => c1 == c2,
+        (
+            Push::Chat {
+                chat: c1,
+                item: ChatPush::Live {
+                    event: LiveEvent::ReasoningDelta { .. },
+                },
+            },
+            Push::Chat {
+                chat: c2,
+                item: ChatPush::Live {
+                    event: LiveEvent::ReasoningDelta { .. },
+                },
+            },
+        ) => c1 == c2,
+        _ => false,
+    };
+    if !same_delta_target {
+        return Some(next);
+    }
+    match (last, next) {
+        (
+            Push::Chat {
+                item: ChatPush::Live {
+                    event: LiveEvent::TextDelta { text: last_text },
+                },
+                ..
+            },
+            Push::Chat {
+                item: ChatPush::Live {
+                    event: LiveEvent::TextDelta { text: next_text },
+                },
+                ..
+            },
+        )
+        | (
+            Push::Chat {
+                item: ChatPush::Live {
+                    event: LiveEvent::ReasoningDelta { text: last_text },
+                },
+                ..
+            },
+            Push::Chat {
+                item: ChatPush::Live {
+                    event: LiveEvent::ReasoningDelta { text: next_text },
+                },
+                ..
+            },
+        ) => {
+            last_text.push_str(&next_text);
+            None
+        }
+        (_, next) => Some(next),
+    }
+}
+
+/// Drains pushes already queued behind `first` with `try_recv`, up to `MAX_PUSH_BATCH`,
+/// merging neighbouring same-chat deltas (`merge_push`), then applies the result to
+/// `app` in order so the caller draws once for the whole batch (AC4). Calls `on_reload`
+/// once per `Push::Notice` whose text contains "reload", as `run_loop` did per push
+/// before batching. Stops applying, without draining further, as soon as `app.exit` is
+/// set.
+fn apply_pushes(
+    app: &mut App,
+    first: Push,
+    pushes: &mut mpsc::Receiver<Push>,
+    mut on_reload: impl FnMut(),
+) {
+    let mut batch = Vec::new();
+    let mut last = first;
+    let mut taken = 1;
+    while taken < MAX_PUSH_BATCH {
+        let Ok(next) = pushes.try_recv() else {
+            break;
+        };
+        taken += 1;
+        if let Some(next) = merge_push(&mut last, next) {
+            batch.push(std::mem::replace(&mut last, next));
+        }
+    }
+    batch.push(last);
+
+    for p in batch {
+        if let Push::Notice { text, .. } = &p
+            && text.to_lowercase().contains("reload")
+        {
+            on_reload();
+        }
+        app.push(p);
+        if app.exit.is_some() {
+            break;
+        }
+    }
+}
+
 /// The event loop itself, independent of the real terminal and of crossterm's own event
 /// source, so it can be driven against a real daemon socket without a real terminal
 /// (round 5, items A and D).
@@ -1675,12 +1792,9 @@ pub async fn run_loop<B: ratatui::backend::Backend>(
                         // The daemon only has a way to tell the client about a reload
                         // when it fails (IF-13); re-fetch the catalog anyway, since a
                         // failed reload still keeps the old (still valid) settings.
-                        if let Push::Notice { text, .. } = &p
-                            && text.to_lowercase().contains("reload")
-                        {
+                        apply_pushes(&mut app, p, &mut pushes, || {
                             send_catalog_request(&client, &resp_tx);
-                        }
-                        app.push(p);
+                        });
                     }
                     None => break Exit::Disconnected,
                 }
@@ -1756,10 +1870,10 @@ mod tests {
     };
     use gakode_contracts::testing::{chat_summary, project_summary};
     use gakode_contracts::{
-        ChatState, ClientRequest, ClientResponse, ClientResult, NoticeLevel, Overview,
-        ProjectState, TermKind, TermSummary,
+        ChatPush, ChatState, ClientRequest, ClientResponse, ClientResult, LiveEvent, LogBody,
+        LogRecord, NoticeLevel, Overview, ProjectState, Push, TermFrame, TermKind, TermSummary,
     };
-    use gakode_core::{InputEvent, Key, KeyCode, TermId};
+    use gakode_core::{ChatId, InputEvent, Key, KeyCode, TermId};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use serde_json::Value;
@@ -3311,5 +3425,342 @@ mod tests {
         press(&mut app, &["y", "RET"]);
         assert_eq!(take_log(), ["message b \"y\""]);
         assert_eq!(app.floats.len(), 2, "only the prompt should close");
+    }
+
+    thread_local! {
+        /// Every `Push` the recording view of the current test saw `push()`ed to it, in
+        /// order; thread-local for the same reason as `SCRIPT_LOG`.
+        static RECORDED_PUSHES: RefCell<Vec<Push>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_push(push: Push) {
+        RECORDED_PUSHES.with_borrow_mut(|pushes| pushes.push(push));
+    }
+
+    fn take_recorded_pushes() -> Vec<Push> {
+        RECORDED_PUSHES.take()
+    }
+
+    struct RecordingView;
+
+    impl View for RecordingView {
+        fn spec(&self) -> ViewSpec {
+            ViewSpec {
+                kind: "recording".to_string(),
+                arg: Value::Null,
+            }
+        }
+        fn title(&self) -> String {
+            "recording".to_string()
+        }
+        fn capture(&self) -> Capture {
+            Capture::Normal
+        }
+        fn open(&mut self, _cx: &mut Cx) {}
+        fn close(&mut self, _cx: &mut Cx) {}
+        fn input(&mut self, _ev: &InputEvent, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+            Handled::No
+        }
+        fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+        fn push(&mut self, push: &Push, cx: &mut Cx) {
+            record_push(push.clone());
+            if let Push::Notice { text, .. } = push
+                && text == "exit-now"
+            {
+                cx.act(Action::Detach);
+            }
+        }
+        fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+        fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+            None
+        }
+    }
+
+    /// An app with one pane that only records every `push()` it sees, for `apply_pushes`
+    /// tests below; it asks to detach as soon as it sees a `Push::Notice` saying
+    /// "exit-now".
+    fn recording_app() -> App {
+        take_recorded_pushes();
+        let mut registry = Registry::new();
+        registry.view("recording", |_| Box::new(RecordingView));
+        App::new(
+            registry,
+            ViewSpec {
+                kind: "recording".to_string(),
+                arg: Value::Null,
+            },
+            40,
+            10,
+            Key::from_str("C-SPC").unwrap(),
+        )
+        .expect("recording view registered")
+    }
+
+    #[test]
+    fn apply_pushes_merges_adjacent_same_chat_deltas() {
+        let mut app = recording_app();
+        let chat = ChatId::from("c1");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Push>(8);
+        tx.try_send(Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "b".into() },
+            },
+        })
+        .unwrap();
+        tx.try_send(Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "c".into() },
+            },
+        })
+        .unwrap();
+        let first = Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "a".into() },
+            },
+        };
+
+        super::apply_pushes(&mut app, first, &mut rx, || {});
+
+        assert_eq!(
+            take_recorded_pushes(),
+            vec![Push::Chat {
+                chat: chat.clone(),
+                item: ChatPush::Live {
+                    event: LiveEvent::TextDelta { text: "abc".into() },
+                },
+            }],
+            "three adjacent TextDeltas for the same chat should draw as one merged push"
+        );
+
+        tx.try_send(Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::ReasoningDelta { text: "y".into() },
+            },
+        })
+        .unwrap();
+        let first = Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::ReasoningDelta { text: "x".into() },
+            },
+        };
+
+        super::apply_pushes(&mut app, first, &mut rx, || {});
+
+        assert_eq!(
+            take_recorded_pushes(),
+            vec![Push::Chat {
+                chat,
+                item: ChatPush::Live {
+                    event: LiveEvent::ReasoningDelta { text: "xy".into() },
+                },
+            }],
+            "adjacent ReasoningDeltas for the same chat should also merge"
+        );
+    }
+
+    #[test]
+    fn apply_pushes_does_not_merge_across_chats_kinds_or_term_frames() {
+        let mut app = recording_app();
+        let c1 = ChatId::from("c1");
+        let c2 = ChatId::from("c2");
+        let term = TermId::from("t1");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Push>(8);
+        let diff_chat = Push::Chat {
+            chat: c2.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "b".into() },
+            },
+        };
+        let diff_kind = Push::Chat {
+            chat: c2,
+            item: ChatPush::Live {
+                event: LiveEvent::ReasoningDelta { text: "c".into() },
+            },
+        };
+        let term_frame = |rev| Push::Term {
+            term: term.clone(),
+            frame: TermFrame {
+                rev,
+                full: true,
+                cols: 1,
+                rows: 1,
+                changed: Vec::new(),
+                cursor: None,
+                mouse: false,
+                title: String::new(),
+                scrollback: 0,
+            },
+        };
+        let term1 = term_frame(1);
+        let term2 = term_frame(2);
+        tx.try_send(diff_chat.clone()).unwrap();
+        tx.try_send(diff_kind.clone()).unwrap();
+        tx.try_send(term1.clone()).unwrap();
+        tx.try_send(term2.clone()).unwrap();
+        let first = Push::Chat {
+            chat: c1,
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "a".into() },
+            },
+        };
+
+        super::apply_pushes(&mut app, first.clone(), &mut rx, || {});
+
+        assert_eq!(
+            take_recorded_pushes(),
+            vec![first, diff_chat, diff_kind, term1, term2],
+            "different chats, different delta kinds, and every Term frame must stay separate"
+        );
+    }
+
+    #[test]
+    fn apply_pushes_does_not_merge_deltas_across_a_record() {
+        let mut app = recording_app();
+        let chat = ChatId::from("c1");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Push>(8);
+        let text_b = Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "b".into() },
+            },
+        };
+        let record = Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Record {
+                record: LogRecord {
+                    v: 1,
+                    seq: 0,
+                    at: 0,
+                    body: LogBody::Notice {
+                        text: "note".to_string(),
+                    },
+                },
+            },
+        };
+        let text_c = Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "c".into() },
+            },
+        };
+        tx.try_send(text_b).unwrap();
+        tx.try_send(record.clone()).unwrap();
+        tx.try_send(text_c.clone()).unwrap();
+        let first = Push::Chat {
+            chat: chat.clone(),
+            item: ChatPush::Live {
+                event: LiveEvent::TextDelta { text: "a".into() },
+            },
+        };
+
+        super::apply_pushes(&mut app, first, &mut rx, || {});
+
+        assert_eq!(
+            take_recorded_pushes(),
+            vec![
+                Push::Chat {
+                    chat,
+                    item: ChatPush::Live {
+                        event: LiveEvent::TextDelta { text: "ab".into() },
+                    },
+                },
+                record,
+                text_c,
+            ],
+            "a Record between two TextDeltas for the same chat must stop them merging"
+        );
+    }
+
+    #[test]
+    fn apply_pushes_stops_draining_at_the_batch_limit() {
+        let mut app = recording_app();
+        let total = super::MAX_PUSH_BATCH + 10;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Push>(total);
+        for i in 1..total {
+            tx.try_send(Push::Bell {
+                term: TermId::from(format!("t{i}")),
+            })
+            .unwrap();
+        }
+        let first = Push::Bell {
+            term: TermId::from("t0"),
+        };
+
+        super::apply_pushes(&mut app, first, &mut rx, || {});
+
+        assert_eq!(
+            take_recorded_pushes().len(),
+            super::MAX_PUSH_BATCH,
+            "one apply_pushes call must take at most MAX_PUSH_BATCH already-queued pushes"
+        );
+        assert!(
+            rx.try_recv().is_ok(),
+            "pushes beyond the batch limit must stay queued for the next call"
+        );
+    }
+
+    #[test]
+    fn apply_pushes_stops_applying_once_exit_is_set() {
+        let mut app = recording_app();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Push>(8);
+        let exit_push = Push::Notice {
+            level: NoticeLevel::Info,
+            text: "exit-now".to_string(),
+        };
+        let after = Push::Notice {
+            level: NoticeLevel::Info,
+            text: "after-exit".to_string(),
+        };
+        tx.try_send(exit_push.clone()).unwrap();
+        tx.try_send(after).unwrap();
+        let first = Push::Notice {
+            level: NoticeLevel::Info,
+            text: "before".to_string(),
+        };
+
+        super::apply_pushes(&mut app, first.clone(), &mut rx, || {});
+
+        assert_eq!(
+            take_recorded_pushes(),
+            vec![first, exit_push],
+            "a push applied after exit is set must not be applied too"
+        );
+        assert_eq!(app.exit(), Some(&super::Exit::Detached));
+    }
+
+    #[test]
+    fn apply_pushes_calls_on_reload_once_per_reload_notice() {
+        let mut app = recording_app();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Push>(8);
+        tx.try_send(Push::Notice {
+            level: NoticeLevel::Info,
+            text: "unrelated".to_string(),
+        })
+        .unwrap();
+        tx.try_send(Push::Notice {
+            level: NoticeLevel::Warn,
+            text: "Another RELOAD happened".to_string(),
+        })
+        .unwrap();
+        let first = Push::Notice {
+            level: NoticeLevel::Info,
+            text: "Reloading config".to_string(),
+        };
+
+        let mut reload_count = 0;
+        super::apply_pushes(&mut app, first, &mut rx, || reload_count += 1);
+
+        assert_eq!(
+            reload_count, 2,
+            "on_reload must fire once per notice whose text contains \"reload\""
+        );
     }
 }

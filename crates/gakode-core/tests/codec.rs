@@ -1,11 +1,41 @@
 use std::io::Cursor;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use gakode_core::{FrameError, MAX_FRAME, read_frame, write_frame};
 use serde::{Deserialize, Serialize};
+use tokio::io::{self, AsyncWrite};
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 struct Sample {
     value: u32,
+}
+
+#[derive(Default)]
+struct CountingWriter {
+    written: Vec<u8>,
+    write_calls: usize,
+}
+
+impl AsyncWrite for CountingWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.write_calls += 1;
+        this.written.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 #[tokio::test]
@@ -51,4 +81,31 @@ async fn cut_frame_is_truncated() {
     let mut cursor = Cursor::new(buf);
     let err = read_frame::<Sample, _>(&mut cursor).await.unwrap_err();
     assert!(matches!(err, FrameError::Truncated));
+}
+
+#[tokio::test]
+async fn write_frame_writes_once() {
+    let mut writer = CountingWriter::default();
+    write_frame(&mut writer, &Sample { value: 7 }).await.unwrap();
+    assert_eq!(writer.write_calls, 1);
+
+    let mut cursor = Cursor::new(writer.written);
+    let value: Sample = read_frame(&mut cursor).await.unwrap().unwrap();
+    assert_eq!(value, Sample { value: 7 });
+}
+
+#[tokio::test]
+async fn oversized_body_writes_nothing() {
+    #[derive(Serialize)]
+    struct Big {
+        value: String,
+    }
+    let big = Big {
+        value: "x".repeat(MAX_FRAME + 1),
+    };
+    let mut writer = CountingWriter::default();
+    let err = write_frame(&mut writer, &big).await.unwrap_err();
+    assert!(matches!(err, FrameError::TooLarge(n) if n > MAX_FRAME));
+    assert_eq!(writer.write_calls, 0);
+    assert!(writer.written.is_empty());
 }

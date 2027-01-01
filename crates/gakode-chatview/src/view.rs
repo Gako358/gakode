@@ -125,6 +125,9 @@ pub struct ChatView {
     committed_line_count: usize,
     joined_text: String,
     committed_text_boundary: usize,
+    /// Buffer (not `TLine`) lines of the committed text as of the last `rebuild_transcript`,
+    /// since a reasoning, notice or compaction-summary `TLine` can hold several of them.
+    committed_buffer_lines: usize,
     transcript_top: usize,
     /// Wrapped rows of line `transcript_top` hidden above the viewport.
     transcript_top_row: usize,
@@ -183,6 +186,7 @@ impl ChatView {
             committed_line_count: 0,
             joined_text: String::new(),
             committed_text_boundary: 0,
+            committed_buffer_lines: 0,
             transcript_top: 0,
             transcript_top_row: 0,
             transcript_goal: None,
@@ -598,6 +602,11 @@ impl ChatView {
         self.committed_line_count = built.lines.len();
         self.joined_text = built.text;
         self.committed_text_boundary = self.joined_text.len();
+        self.committed_buffer_lines = if self.joined_text.is_empty() {
+            0
+        } else {
+            self.joined_text.matches('\n').count() + 1
+        };
         // Held until the live suffix below has been rebuilt on top of the new committed
         // lines: dropping the old `CodeLine` handles first would make `code()` miss its
         // live-growth cache for text it is still highlighting, so it would restart plain.
@@ -606,7 +615,7 @@ impl ChatView {
         {
             self.committed_rebuilds += 1;
         }
-        self.finish_transcript_refresh(was_at_bottom, old_cursor);
+        self.finish_transcript_refresh(was_at_bottom, old_cursor, false);
         drop(stale);
     }
 
@@ -617,11 +626,14 @@ impl ChatView {
         // `finish_transcript_refresh` has rebuilt it, or its code handles are lost.
         let stale = self.tlines.split_off(self.committed_line_count);
         self.joined_text.truncate(self.committed_text_boundary);
-        self.finish_transcript_refresh(was_at_bottom, old_cursor);
+        self.finish_transcript_refresh(was_at_bottom, old_cursor, true);
         drop(stale);
     }
 
-    fn finish_transcript_refresh(&mut self, was_at_bottom: bool, old_cursor: Pos) {
+    /// `use_tail` is set only by `refresh_live_suffix`, whose committed prefix is by
+    /// construction unchanged since the last `rebuild_transcript`; `rebuild_transcript`
+    /// itself always rebuilds the whole buffer, since the committed text just changed.
+    fn finish_transcript_refresh(&mut self, was_at_bottom: bool, old_cursor: Pos, use_tail: bool) {
         transcript::append_live_lines(
             &mut self.tlines,
             &mut self.joined_text,
@@ -647,7 +659,13 @@ impl ChatView {
             );
         }
 
-        self.transcript.refresh_text(&self.joined_text);
+        if use_tail && self.committed_text_boundary != 0 {
+            let tail = self.joined_text.get(self.committed_text_boundary + 1..);
+            self.transcript
+                .refresh_tail(self.committed_buffer_lines, tail);
+        } else {
+            self.transcript.refresh_text(&self.joined_text);
+        }
         if was_at_bottom {
             self.move_to_bottom();
         } else {
@@ -3303,6 +3321,92 @@ mod tests {
         view.rebuild_transcript();
         reference = ReferenceReplay::new(snapshot(&chat, reset_records));
         reference.assert_matches(&view);
+    }
+
+    #[test]
+    fn streaming_after_multi_line_reasoning_matches_full_reference() {
+        let chat = ChatId::new();
+        let turn = gakode_core::TurnId::new();
+        let mut view = ChatView::new(chat.clone());
+        let seed = snapshot(
+            &chat,
+            vec![record(
+                1,
+                LogBody::Message {
+                    turn: turn.clone(),
+                    message: text_message(Role::User, "seed"),
+                },
+            )],
+        );
+        let mut reference = ReferenceReplay::new(seed.clone());
+        view.snapshot = Some(seed);
+        view.rebuild_transcript();
+        reference.assert_matches(&view);
+
+        // A multi-line reasoning delta is held as one `TLine` with embedded newlines while
+        // live (see `push_live_lines`), so this is the case where `refresh_tail`'s tail
+        // spans several buffer lines from a single transcript line.
+        let reasoning = LiveEvent::ReasoningDelta {
+            text: "first line\nsecond line\nthird line".into(),
+        };
+        view.apply_live_push(&reasoning);
+        reference.apply_live(&reasoning);
+        reference.assert_matches(&view);
+
+        for delta in ["more ", "thinking ", "still going"] {
+            let event = LiveEvent::ReasoningDelta { text: delta.into() };
+            view.apply_live_push(&event);
+            reference.apply_live(&event);
+            reference.assert_matches(&view);
+        }
+
+        let text_delta = LiveEvent::TextDelta {
+            text: "answer".into(),
+        };
+        view.apply_live_push(&text_delta);
+        reference.apply_live(&text_delta);
+        reference.assert_matches(&view);
+    }
+
+    #[test]
+    fn streaming_after_a_notice_with_a_line_break_matches_full_reference() {
+        let chat = ChatId::new();
+        let turn = gakode_core::TurnId::new();
+        let mut view = ChatView::new(chat.clone());
+        let seed = snapshot(
+            &chat,
+            vec![record(
+                1,
+                LogBody::Message {
+                    turn: turn.clone(),
+                    message: text_message(Role::User, "seed"),
+                },
+            )],
+        );
+        let mut reference = ReferenceReplay::new(seed.clone());
+        view.snapshot = Some(seed);
+        view.rebuild_transcript();
+        reference.assert_matches(&view);
+
+        // `push_plain` does not split a notice's text on `\n`, so this commits one `TLine`
+        // that spans two buffer lines, exercising `committed_buffer_lines` counted from
+        // `joined_text` rather than from the `TLine` count.
+        let notice = record(
+            2,
+            LogBody::Notice {
+                text: "line one\nline two".into(),
+            },
+        );
+        view.apply_record_push(&notice);
+        reference.apply_record(notice);
+        reference.assert_matches(&view);
+
+        for delta in ["first", " second", " third"] {
+            let event = LiveEvent::TextDelta { text: delta.into() };
+            view.apply_live_push(&event);
+            reference.apply_live(&event);
+            reference.assert_matches(&view);
+        }
     }
 
     fn streaming_turn(turn: &gakode_core::TurnId, seq: u64) -> [LogRecord; 3] {

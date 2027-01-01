@@ -36,6 +36,7 @@ gakode-projects = { path = "crates/gakode-projects" }
 gakode-daemon = { path = "crates/gakode-daemon" }
 gakode-tui = { path = "crates/gakode-tui" }
 gakode-highlight = { path = "crates/gakode-highlight" }
+gakode-kernels = { path = "crates/gakode-kernels" }
 gakode-views = { path = "crates/gakode-views" }
 gakode-chatview = { path = "crates/gakode-chatview" }
 gakode-git = { path = "crates/gakode-git" }
@@ -92,3 +93,7 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.miniz_oxide]
 opt-level = 2
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

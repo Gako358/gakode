@@ -1,5 +1,12 @@
+use gakode_kernels::printable_ascii_len;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// A combining mark can join the last ASCII character into one grapheme, so this checks the
+/// whole line, never just a prefix.
+fn is_printable_ascii(line: &str) -> bool {
+    printable_ascii_len(line.as_bytes()) == line.len()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Class {
@@ -22,14 +29,23 @@ pub fn graphemes(line: &str) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) fn len(line: &str) -> usize {
+    if is_printable_ascii(line) {
+        return line.len();
+    }
     line.graphemes(true).count()
 }
 
 pub(crate) fn grapheme_at(line: &str, col: usize) -> Option<&str> {
+    if is_printable_ascii(line) {
+        return line.get(col..col + 1);
+    }
     line.graphemes(true).nth(col)
 }
 
 pub(crate) fn byte_at(line: &str, col: usize) -> usize {
+    if is_printable_ascii(line) {
+        return col.min(line.len());
+    }
     for (n, (i, _)) in line.grapheme_indices(true).enumerate() {
         if n == col {
             return i;

@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use gakode_contracts::{
     ChatChange, ChatState, FinishKind, LogBody, LogRecord, Message, Part, Role, ServiceError,
-    ToolCall, ToolResult, ToolSpec, ToolStatus,
+    ToolCall, ToolResult, ToolStatus,
 };
 use gakode_core::{ChatId, TurnId};
 
-use crate::chat::{ChatCell, ChatData, PromptCache, new_cell};
+use crate::chat::{ChatCell, ChatData, History, PromptSlot, new_cell};
 use crate::service::ChatService;
 
 pub(crate) fn load(svc: &Arc<ChatService>) -> Result<(), ServiceError> {
@@ -83,7 +83,7 @@ fn rebuild(
             } => {
                 let settings = svc.deps.settings.current();
                 let jailed = svc.project_info(project).map(|(_, j)| j).unwrap_or(false);
-                data = Some(ChatData::new(
+                let mut d = ChatData::new(
                     id.clone(),
                     project.clone(),
                     root.clone(),
@@ -99,7 +99,10 @@ fn rebuild(
                     settings,
                     crate::chat::empty_model_ref(),
                     None,
-                ));
+                );
+                // AC5: a recovered chat holds neither history nor prompt until first needed.
+                d.history = History::OnDisk;
+                data = Some(d);
             }
             LogBody::Changed { change } => {
                 if let Some(d) = &mut data {
@@ -107,12 +110,12 @@ fn rebuild(
                         ChatChange::Title { title } => d.title = title.clone(),
                         ChatChange::Agent { agent } => {
                             d.agent = agent.clone();
-                            d.prompt = None;
+                            d.prompt = PromptSlot::Missing;
                             apply_default_model_or_empty(d);
                         }
                         ChatChange::Profile { profile } => {
                             d.profile = profile.clone();
-                            d.prompt = None;
+                            d.prompt = PromptSlot::Missing;
                             apply_default_model_or_empty(d);
                         }
                         ChatChange::AutoEdit { on } => {
@@ -130,7 +133,10 @@ fn rebuild(
                 tools_blob,
             } => {
                 if let Some(d) = &mut data {
-                    d.prompt = load_prompt(svc, id, system_blob, tools_blob);
+                    d.prompt = PromptSlot::Stored {
+                        system_blob: system_blob.clone(),
+                        tools_blob: tools_blob.clone(),
+                    };
                 }
             }
             LogBody::TurnStarted {
@@ -148,7 +154,7 @@ fn rebuild(
                 }
             }
             LogBody::Message { message, .. } => {
-                if let Some(d) = &mut data {
+                if data.is_some() {
                     for p in &message.parts {
                         match p {
                             Part::ToolCall { call } => pending_calls.push(call.clone()),
@@ -158,7 +164,7 @@ fn rebuild(
                             _ => {}
                         }
                     }
-                    d.history.push(message.clone());
+                    // AC5: history stays `OnDisk`; `ensure_history` replays the log lazily.
                 }
             }
             LogBody::AttentionResolved { .. } => {}
@@ -202,15 +208,10 @@ fn rebuild(
                     d.engine_state = Some(state.clone());
                 }
             }
-            LogBody::Compaction { summary } => {
+            LogBody::Compaction { .. } => {
                 if let Some(d) = &mut data {
-                    d.history = vec![Message {
-                        role: Role::User,
-                        parts: vec![Part::Text {
-                            text: summary.clone(),
-                        }],
-                    }];
-                    d.prompt = None;
+                    // AC5: history stays `OnDisk`; `replay_history` reproduces this reset.
+                    d.prompt = PromptSlot::Missing;
                     d.engine_state = None;
                 }
             }
@@ -267,6 +268,8 @@ fn rebuild(
             data.worked_ms += worked;
             data.last_worked_ms = Some(worked);
         }
+        let mut append_failed = false;
+        let mut synthesized: Vec<Message> = Vec::new();
         for call in pending_calls.drain(..) {
             let out = Message {
                 role: Role::User,
@@ -280,18 +283,19 @@ fn rebuild(
                     },
                 }],
             };
-            data.history.push(out.clone());
-            if let Ok(record) = svc.deps.store.append(
+            match svc.deps.store.append(
                 id,
                 LogBody::Message {
                     turn: turn.clone(),
-                    message: out,
+                    message: out.clone(),
                 },
             ) {
-                data.cached_seq = record.seq;
+                Ok(record) => data.cached_seq = record.seq,
+                Err(_) => append_failed = true,
             }
+            synthesized.push(out);
         }
-        if let Ok(record) = svc.deps.store.append(
+        match svc.deps.store.append(
             id,
             LogBody::TurnFinished {
                 turn,
@@ -299,9 +303,18 @@ fn rebuild(
                 error: None,
             },
         ) {
-            data.cached_seq = record.seq;
+            Ok(record) => data.cached_seq = record.seq,
+            Err(_) => append_failed = true,
         }
         data.state = ChatState::Interrupted;
+        // Exception: when the synthesized outputs (or the TurnFinished they belong to) could
+        // not be appended, the log alone no longer matches reality; keep this chat `Loaded`
+        // instead of `OnDisk` so it is never mistaken for a chat whose log already has them.
+        if append_failed {
+            let mut full = replay_history(records);
+            full.extend(synthesized);
+            data.history = History::Loaded(full);
+        }
     }
 
     svc.auto_edit
@@ -311,6 +324,60 @@ fn rebuild(
         .or_insert(false);
 
     Ok(Some(new_cell(data)))
+}
+
+/// Replays a chat's log into its message history: `ChatCreated` clears it, `Message` adds to
+/// it, `Compaction` resets it to one user message, and everything else is ignored.
+pub(crate) fn replay_history(records: Vec<LogRecord>) -> Vec<Message> {
+    let mut history: Vec<Message> = Vec::new();
+    for r in records {
+        match r.body {
+            LogBody::ChatCreated { .. } => history.clear(),
+            LogBody::Message { message, .. } => history.push(message),
+            LogBody::Compaction { summary } => {
+                history = vec![Message {
+                    role: Role::User,
+                    parts: vec![Part::Text { text: summary }],
+                }];
+            }
+            _ => {}
+        }
+    }
+    history
+}
+
+impl ChatService {
+    /// Loads a chat's history from the log when it is still `OnDisk` (AC5: nothing is loaded
+    /// until it is first needed). The blocking read and replay run on `read_blocking`, and the
+    /// result is only installed while the slot is still `OnDisk`, so a load that raced with a
+    /// compaction or an already-loaded chat can never clobber newer data.
+    pub(crate) async fn ensure_history(&self, cell: &Arc<ChatCell>) -> Result<(), ServiceError> {
+        let (chat_id, cached_seq) = {
+            let data = cell.data.lock().unwrap();
+            match data.history {
+                History::Loaded(_) => return Ok(()),
+                History::OnDisk => (data.id.clone(), data.cached_seq),
+            }
+        };
+        let history = self
+            .read_blocking(&chat_id, move |records| {
+                // A missing or truncated log file can read back as an empty (or short) list;
+                // without this check that would look exactly like a genuinely empty chat.
+                let last_seq = records.last().map(|r| r.seq).unwrap_or(0);
+                if last_seq < cached_seq {
+                    return Err(ServiceError::Failed {
+                        message: "chat log is missing records already recorded".into(),
+                    });
+                }
+                Ok(replay_history(records))
+            })
+            .await?;
+        let mut data = cell.data.lock().unwrap();
+        if matches!(data.history, History::OnDisk) {
+            data.history = History::Loaded(history);
+        }
+        Ok(())
+    }
 }
 
 fn apply_default_model_or_empty(data: &mut ChatData) {
@@ -352,18 +419,4 @@ fn apply_turn_model_or_default_or_empty(
     }
 }
 
-fn load_prompt(
-    svc: &Arc<ChatService>,
-    id: &ChatId,
-    system_blob: &str,
-    tools_blob: &str,
-) -> Option<PromptCache> {
-    let system = svc.deps.store.get_blob(id, system_blob).ok()?;
-    let tools_json = svc.deps.store.get_blob(id, tools_blob).ok()?;
-    let system = String::from_utf8(system).ok()?;
-    let tools: Vec<ToolSpec> = serde_json::from_slice(&tools_json).ok()?;
-    Some(PromptCache {
-        system: Arc::from(system.as_str()),
-        tools: Arc::from(tools),
-    })
-}
+

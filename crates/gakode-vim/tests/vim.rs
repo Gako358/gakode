@@ -1117,6 +1117,74 @@ fn refreshing_the_text_keeps_the_selection_inside_the_new_text() {
 }
 
 #[test]
+fn refresh_tail_matches_refresh_text_for_the_same_result() {
+    let mut a = TextBuffer::new(Access::ReadOnly);
+    a.set_text("one\ntwo\nthree");
+    let mut b = TextBuffer::new(Access::ReadOnly);
+    b.set_text("one\ntwo\nthree");
+
+    a.refresh_text("one\ntwo\nfour\nfive");
+    b.refresh_tail(2, Some("four\nfive"));
+
+    assert_eq!(a.lines(), b.lines());
+    assert_eq!(a.cursor(), b.cursor());
+}
+
+#[test]
+fn refresh_tail_with_no_tail_just_truncates_like_refresh_text() {
+    let mut a = TextBuffer::new(Access::ReadOnly);
+    a.set_text("one\ntwo\nthree");
+    let mut b = TextBuffer::new(Access::ReadOnly);
+    b.set_text("one\ntwo\nthree");
+
+    a.refresh_text("one\ntwo");
+    b.refresh_tail(2, None);
+
+    assert_eq!(a.lines(), b.lines());
+}
+
+#[test]
+fn refresh_tail_to_nothing_becomes_one_empty_line_like_refresh_text() {
+    let mut a = TextBuffer::new(Access::ReadOnly);
+    a.set_text("one\ntwo\nthree");
+    let mut b = TextBuffer::new(Access::ReadOnly);
+    b.set_text("one\ntwo\nthree");
+
+    a.refresh_text("");
+    b.refresh_tail(0, None);
+
+    assert_eq!(a.lines(), b.lines());
+    assert_eq!(b.lines(), [String::new()]);
+}
+
+#[test]
+fn refresh_tail_keeps_the_selection_inside_the_new_text_like_refresh_text() {
+    let mut a = TextBuffer::new(Access::ReadOnly);
+    a.set_text("one\ntwo\nthree");
+    a.select(
+        gakode_vim::VimMode::Visual,
+        Pos { line: 2, col: 4 },
+        Pos { line: 0, col: 1 },
+    );
+    let mut b = TextBuffer::new(Access::ReadOnly);
+    b.set_text("one\ntwo\nthree");
+    b.select(
+        gakode_vim::VimMode::Visual,
+        Pos { line: 2, col: 4 },
+        Pos { line: 0, col: 1 },
+    );
+
+    a.refresh_text("one\ntwo");
+    b.refresh_tail(2, None);
+
+    assert_eq!(a.selection(), b.selection());
+    assert_eq!(
+        b.selection(),
+        Some((Pos { line: 0, col: 1 }, Pos { line: 1, col: 2 }))
+    );
+}
+
+#[test]
 fn replace_before_cursor_handles_multi_byte_graphemes() {
     let mut buf = TextBuffer::new(Access::Editable);
     buf.set_text("");

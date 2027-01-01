@@ -16,7 +16,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::chat::{ChatCell, ChatData, Queued, TurnDone, new_cell};
+use crate::chat::{ChatCell, ChatData, History, PromptSlot, Queued, TurnDone, new_cell};
 use crate::recovery;
 
 /// The longest contiguous newest suffix of a watch/history page must fit this many bytes as
@@ -168,7 +168,7 @@ impl ChatService {
 
     /// Runs the store's blocking file read, and `page` on what it returned, on a blocking-pool
     /// thread, so neither a long log nor measuring large records ever stalls the async runtime.
-    async fn read_blocking<T: Send + 'static>(
+    pub(crate) async fn read_blocking<T: Send + 'static>(
         &self,
         chat: &ChatId,
         page: impl FnOnce(Vec<LogRecord>) -> Result<T, ServiceError> + Send + 'static,
@@ -287,11 +287,11 @@ impl ChatService {
             },
         )?;
         let mut data = cell.data.lock().unwrap();
-        data.history = vec![Message {
+        data.history = History::Loaded(vec![Message {
             role: Role::User,
             parts: vec![Part::Text { text: summary }],
-        }];
-        data.prompt = None;
+        }]);
+        data.prompt = PromptSlot::Missing;
         data.engine_state = None;
         Ok(())
     }
@@ -439,7 +439,7 @@ impl Chats for ChatService {
                     data.profile = profile.clone();
                     data.model = choice.model;
                     data.variant = choice.variant;
-                    data.prompt = None;
+                    data.prompt = PromptSlot::Missing;
                 }
                 self.append(chat, LogBody::Changed { change })?;
             }
@@ -473,7 +473,7 @@ impl Chats for ChatService {
                     data.agent = agent.clone();
                     data.model = choice.model;
                     data.variant = choice.variant;
-                    data.prompt = None;
+                    data.prompt = PromptSlot::Missing;
                 }
                 self.append(chat, LogBody::Changed { change })?;
             }
@@ -784,7 +784,7 @@ impl Chats for ChatService {
             data.settings = settings.clone();
             data.model = choice.model.clone();
             data.variant = choice.variant.clone();
-            data.prompt = None;
+            data.prompt = PromptSlot::Missing;
             data.running = true;
             data.queue.push_back(first);
         } else {

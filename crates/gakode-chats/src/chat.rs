@@ -19,6 +19,53 @@ pub(crate) struct PromptCache {
     pub(crate) tools: Arc<[ToolSpec]>,
 }
 
+/// A chat's message history. Recovered chats start `OnDisk` (AC5: the full log is not held in
+/// memory until something actually needs it) and only become `Loaded` through `ensure_history`,
+/// a push from a running turn, or a compaction result.
+pub(crate) enum History {
+    OnDisk,
+    Loaded(Vec<Message>),
+}
+
+impl History {
+    /// Pushes onto an already loaded history; does nothing when `OnDisk`, since the log
+    /// already has the message (see the per-call-site table in the T10 packet).
+    pub(crate) fn push_if_loaded(&mut self, message: Message) {
+        if let History::Loaded(h) = self {
+            h.push(message);
+        }
+    }
+
+    /// Panics when the history was not loaded first: every call site that needs it runs
+    /// `ensure_history` beforehand, so reaching `OnDisk` here is a bug, not a recoverable case.
+    pub(crate) fn expect_loaded(&self) -> &[Message] {
+        match self {
+            History::Loaded(h) => h,
+            History::OnDisk => panic!("ensure_history ran"),
+        }
+    }
+}
+
+/// A chat's prompt cache, recovered lazily like `History`: `Stored` keeps only the blob names
+/// from the log's last `Prompt` record until `ensure_prompt` loads them.
+pub(crate) enum PromptSlot {
+    Missing,
+    Stored {
+        system_blob: String,
+        tools_blob: String,
+    },
+    Ready(PromptCache),
+}
+
+impl PromptSlot {
+    pub(crate) fn expect_ready(&self) -> &PromptCache {
+        match self {
+            PromptSlot::Ready(p) => p,
+            _ => panic!("ensure_prompt ran"),
+        }
+    }
+}
+
 pub(crate) struct TurnDone {
     pub(crate) turn: TurnId,
     pub(crate) outcome: TurnOutcome,
@@ -47,8 +94,8 @@ pub(crate) struct ChatData {
     pub(crate) settings: Arc<Settings>,
     pub(crate) model: ModelRef,
     pub(crate) variant: Option<String>,
-    pub(crate) history: Vec<Message>,
-    pub(crate) prompt: Option<PromptCache>,
+    pub(crate) history: History,
+    pub(crate) prompt: PromptSlot,
     pub(crate) queue: VecDeque<Queued>,
     pub(crate) running: bool,
     pub(crate) cancel: Option<CancellationToken>,
@@ -122,8 +169,8 @@ impl ChatData {
             settings,
             model,
             variant,
-            history: Vec::new(),
-            prompt: None,
+            history: History::Loaded(Vec::new()),
+            prompt: PromptSlot::Missing,
             queue: VecDeque::new(),
             running: false,
             cancel: None,

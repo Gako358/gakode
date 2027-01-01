@@ -57,14 +57,15 @@ where
     T: Serialize,
     W: AsyncWrite + Unpin,
 {
-    let body = serde_json::to_vec(v)?;
-    if body.len() > MAX_FRAME {
-        return Err(FrameError::TooLarge(body.len()));
+    let mut buf = vec![0u8; 4];
+    serde_json::to_writer(&mut buf, v)?;
+    let body_len = buf.len() - 4;
+    if body_len > MAX_FRAME {
+        return Err(FrameError::TooLarge(body_len));
     }
+    buf[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
 
-    let len = body.len() as u32;
-    w.write_all(&len.to_be_bytes()).await?;
-    w.write_all(&body).await?;
+    w.write_all(&buf).await?;
     w.flush().await?;
     Ok(())
 }

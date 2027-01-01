@@ -1,7 +1,7 @@
 //! Behavioural tests for `TermService` driven through real PTYs running
 //! small programs (`printf`, `cat`, `bash`, `sh`, `seq`), never Neovim.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1001,4 +1001,144 @@ async fn resize_after_the_program_exited_does_not_break_the_service() {
         .unwrap();
     service.frame(&other, None).unwrap();
     service.close(&other).await.unwrap();
+}
+
+/// Replays one frame onto a watcher's own reconstructed screen, the way a
+/// real client would: a full frame replaces everything it knows, a partial
+/// frame only the rows it names.
+fn apply_frame(screen: &mut HashMap<u32, gakode_contracts::Row>, frame: &TermFrame) {
+    if frame.full {
+        screen.clear();
+    }
+    for row in &frame.changed {
+        screen.insert(row.y, row.clone());
+    }
+}
+
+#[tokio::test]
+async fn two_watchers_at_different_speeds_rebuild_the_exact_screen() {
+    let service = TermService::new();
+    let script = "printf line1; sleep 0.1; printf '\\r\\nline2'; sleep 0.1; \
+                  printf '\\r\\nline3'; sleep 0.1; printf '\\r\\nline4'; sleep 0.3";
+    // Rows are sized to exactly the four printed lines: every row ends up
+    // touched, so a plain blank-row start never masquerades as "the same
+    // everywhere" and this genuinely exercises the incremental diff.
+    let open = TermOpen {
+        project: None,
+        cwd: std::env::temp_dir(),
+        kind: TermKind::Command {
+            argv: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+        },
+        title: None,
+        cols: 20,
+        rows: 4,
+    };
+    let id = service.open(open, BTreeMap::new()).await.unwrap();
+
+    // The slow watcher only ever calls `frame()` once, at the very end,
+    // starting from the revision it saw right after open.
+    let slow_since = service.frame(&id, None).unwrap().rev;
+
+    // The fast watcher polls after every line appears, each time starting
+    // from the revision its own previous poll returned.
+    let mut fast_screen: HashMap<u32, gakode_contracts::Row> = HashMap::new();
+    let mut fast_since: Option<u64> = None;
+    for line in ["line1", "line2", "line3", "line4"] {
+        wait_until(|| frame_contains(&service, &id, line), "line to appear").await;
+        let frame = service.frame(&id, fast_since).unwrap();
+        apply_frame(&mut fast_screen, &frame);
+        fast_since = Some(frame.rev);
+    }
+
+    let slow_frame = service.frame(&id, Some(slow_since)).unwrap();
+    let mut slow_screen: HashMap<u32, gakode_contracts::Row> = HashMap::new();
+    apply_frame(&mut slow_screen, &slow_frame);
+
+    let truth = service.frame(&id, None).unwrap();
+    for row in &truth.changed {
+        assert_eq!(
+            fast_screen.get(&row.y),
+            Some(row),
+            "fast watcher's row {} does not match",
+            row.y
+        );
+        assert_eq!(
+            slow_screen.get(&row.y),
+            Some(row),
+            "slow watcher's row {} does not match",
+            row.y
+        );
+    }
+    service.close(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_double_alternate_screen_switch_gives_a_full_frame() {
+    let service = TermService::new();
+    let script = "sleep 0.1; printf '\\033[?1049h'; sleep 0.1; printf '\\033[?1049l'; sleep 0.3";
+    let id = service
+        .open(command(&["sh", "-c", script]), BTreeMap::new())
+        .await
+        .unwrap();
+    let since = service.frame(&id, None).unwrap().rev;
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let frame = service.frame(&id, Some(since)).unwrap();
+    assert!(
+        frame.full,
+        "switching to the alternate screen and back must still force a full frame"
+    );
+    service.close(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn title_only_change_bumps_revision_without_changing_rows() {
+    let service = TermService::new();
+    let script = "sleep 0.2; printf '\\033]0;New Title\\007'; sleep 0.3";
+    let id = service
+        .open(command(&["sh", "-c", script]), BTreeMap::new())
+        .await
+        .unwrap();
+    let since = service.frame(&id, None).unwrap().rev;
+
+    wait_until(
+        || service.frame(&id, None).unwrap().title == "New Title",
+        "the title to update",
+    )
+    .await;
+
+    let frame = service.frame(&id, Some(since)).unwrap();
+    assert!(
+        frame.rev > since,
+        "a title change must still bump the revision"
+    );
+    assert!(
+        frame.changed.is_empty(),
+        "a title-only change must not report any changed rows"
+    );
+    service.close(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unwatched_flooding_terminal_builds_no_snapshots() {
+    let service = TermService::new();
+    let flood = service
+        .open(command(&["yes"]), BTreeMap::new())
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        service.snapshot_builds(&flood).unwrap(),
+        0,
+        "nobody watched this terminal, so no screen snapshot should have been built"
+    );
+
+    let _ = service.frame(&flood, None).unwrap();
+    assert!(
+        service.snapshot_builds(&flood).unwrap() >= 1,
+        "the first watcher must see a freshly built snapshot"
+    );
+
+    service.close(&flood).await.unwrap();
 }

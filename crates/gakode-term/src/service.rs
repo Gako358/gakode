@@ -2,12 +2,11 @@
 //! its emulator state and the per-row revision bookkeeping.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 use gakode_contracts::{
-    ServiceError, TermEffect, TermFrame, TermKind, TermOpen, TermSummary, Terminals,
+    Row, ServiceError, TermEffect, TermFrame, TermKind, TermOpen, TermSummary, Terminals,
 };
 use gakode_core::{InputEvent, ProjectId, TermId};
 use pty_process::Size;
@@ -17,7 +16,6 @@ use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc, watch};
 use crate::emulator::Emulator;
 use crate::{keys, mouse, paste, pty};
 use alacritty_terminal::vte::ansi::Rgb;
-use gakode_contracts::{Cursor, Row};
 
 /// Commands for the dedicated writer task that owns the PTY's write half.
 /// Resizing needs to reach the real PTY (so the kernel updates its window
@@ -31,29 +29,40 @@ enum WriterCmd {
     Resize { cols: u16, rows: u16 },
 }
 
+/// The emulator and every piece of state that must stay consistent with it.
+/// Locked as a whole so a reader and a watcher never see a torn mix of
+/// revision, flags and snapshot. The row snapshot and `row_rev` are built
+/// lazily, by `frame()` alone, so a terminal nobody watches never pays for
+/// one.
+struct Screen {
+    emulator: Emulator,
+    /// Bumped on every read from the PTY, whether or not the screen's
+    /// content actually changed.
+    rev: u64,
+    /// The revision `snapshot` and `row_rev` were last built for; equal to
+    /// `rev` once `frame()` has caught up.
+    rendered_rev: u64,
+    /// The revision at or after which a client must treat `frame()` as a
+    /// full frame even if it passed a `since`, because a resize or an
+    /// alternate-screen switch replaced the whole picture.
+    full_since: u64,
+    alt_screen: bool,
+    cols: u16,
+    rows: u16,
+    snapshot: Vec<Row>,
+    row_rev: Vec<u64>,
+}
+
 struct TermHandle {
     id: TermId,
     project: Option<ProjectId>,
     kind: TermKind,
     title: StdMutex<String>,
     default_title: String,
-    emulator: StdMutex<Emulator>,
+    screen: StdMutex<Screen>,
     writer: mpsc::UnboundedSender<WriterCmd>,
     child: TokioMutex<tokio::process::Child>,
     rev_tx: watch::Sender<u64>,
-    current_rev: AtomicU64,
-    /// The revision at or after which a client must treat `frame()` as a
-    /// full frame even if it passed a `since`, because a resize or an
-    /// alternate-screen switch replaced the whole picture.
-    full_since: AtomicU64,
-    previous: StdMutex<Vec<Row>>,
-    last_changed: StdMutex<HashMap<u32, u64>>,
-    cursor: StdMutex<Option<Cursor>>,
-    mouse: AtomicBool,
-    alt_screen: AtomicBool,
-    cols: AtomicU16,
-    rows: AtomicU16,
-    scrollback_lines: AtomicU32,
     exited: StdMutex<Option<i32>>,
     effects: broadcast::Sender<TermEffect>,
 }
@@ -109,49 +118,13 @@ impl TermService {
             .collect();
         let _ = self.list_tx.send(summaries);
     }
-}
 
-/// Recomputes the handle's cached state from the emulator and publishes a
-/// new revision. `force_full` (also set automatically when the primary/
-/// alternate screen flips) clears the per-row change tracking so every
-/// currently visible row counts as changed, and records this as the point
-/// after which a `since` passed to `frame()` must be treated as too old for
-/// an incremental diff, forcing `full = true` there too.
-fn bump_revision(handle: &TermHandle, mut force_full: bool) {
-    let (snapshot, cursor, mouse_enabled, scrollback, alt_screen) = {
-        let em = handle.emulator.lock().unwrap();
-        (
-            em.snapshot(),
-            em.cursor(),
-            em.mouse_enabled(),
-            em.scrollback_len(),
-            em.alt_screen(),
-        )
-    };
-    if handle.alt_screen.swap(alt_screen, Ordering::Relaxed) != alt_screen {
-        force_full = true;
+    /// Exposed for tests: proves that a terminal nobody calls `frame()` on
+    /// never builds a screen snapshot.
+    pub fn snapshot_builds(&self, id: &TermId) -> Result<u64, ServiceError> {
+        let handle = self.handle(id)?;
+        Ok(handle.screen.lock().unwrap().emulator.snapshot_builds())
     }
-    let next = handle.current_rev.fetch_add(1, Ordering::SeqCst) + 1;
-    {
-        let mut previous = handle.previous.lock().unwrap();
-        let mut last_changed = handle.last_changed.lock().unwrap();
-        if force_full {
-            last_changed.clear();
-        }
-        for (y, row) in snapshot.iter().enumerate() {
-            if force_full || previous.get(y) != Some(row) {
-                last_changed.insert(y as u32, next);
-            }
-        }
-        *previous = snapshot;
-    }
-    if force_full {
-        handle.full_since.store(next, Ordering::Relaxed);
-    }
-    *handle.cursor.lock().unwrap() = cursor;
-    handle.mouse.store(mouse_enabled, Ordering::Relaxed);
-    handle.scrollback_lines.store(scrollback, Ordering::Relaxed);
-    let _ = handle.rev_tx.send(next);
 }
 
 fn handle_event(handle: &TermHandle, event: alacritty_terminal::event::Event) {
@@ -176,9 +149,13 @@ fn handle_event(handle: &TermHandle, event: alacritty_terminal::event::Event) {
             write_bytes(handle, response.as_bytes());
         }
         Event::TextAreaSizeRequest(format) => {
+            let (cols, rows) = {
+                let screen = handle.screen.lock().unwrap();
+                (screen.cols, screen.rows)
+            };
             let size = alacritty_terminal::event::WindowSize {
-                num_lines: handle.rows.load(Ordering::Relaxed),
-                num_cols: handle.cols.load(Ordering::Relaxed),
+                num_lines: rows,
+                num_cols: cols,
                 cell_width: 0,
                 cell_height: 0,
             };
@@ -257,24 +234,37 @@ fn spawn_reader(
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    // One critical section: advance, take events, apply
+                    // title changes, bump the revision and, when the
+                    // alternate screen flag changed, mark this as the point
+                    // from which `since` is too old for an incremental
+                    // diff. No row snapshot is built here; `frame()` builds
+                    // it lazily, only when someone actually asks.
                     let events = {
-                        let mut em = handle.emulator.lock().unwrap();
-                        em.advance(&buf[..n]);
-                        em.take_events()
-                    };
-                    // Applied before the bump so a title-only change is
-                    // visible at the revision clients get told about.
-                    for event in &events {
-                        use alacritty_terminal::event::Event;
-                        match event {
-                            Event::Title(title) => *handle.title.lock().unwrap() = title.clone(),
-                            Event::ResetTitle => {
-                                *handle.title.lock().unwrap() = handle.default_title.clone();
+                        let mut screen = handle.screen.lock().unwrap();
+                        screen.emulator.advance(&buf[..n]);
+                        let events = screen.emulator.take_events();
+                        for event in &events {
+                            use alacritty_terminal::event::Event;
+                            match event {
+                                Event::Title(title) => {
+                                    *handle.title.lock().unwrap() = title.clone();
+                                }
+                                Event::ResetTitle => {
+                                    *handle.title.lock().unwrap() = handle.default_title.clone();
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
-                    }
-                    bump_revision(&handle, false);
+                        screen.rev += 1;
+                        let alt_screen = screen.emulator.alt_screen();
+                        if screen.alt_screen != alt_screen {
+                            screen.alt_screen = alt_screen;
+                            screen.full_since = screen.rev;
+                        }
+                        let _ = handle.rev_tx.send(screen.rev);
+                        events
+                    };
                     for event in events {
                         handle_event(&handle, event);
                     }
@@ -311,7 +301,10 @@ impl Terminals for TermService {
         let (read_half, write_half) = spawned.pty.into_split();
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         spawn_writer(write_half, writer_rx);
-        let (rev_tx, _) = watch::channel(0u64);
+        // `open()` starts at revision 1 without ever building a snapshot:
+        // `rendered_rev` starts below it, so `frame()` builds one lazily the
+        // first time someone actually asks.
+        let (rev_tx, _) = watch::channel(1u64);
         let default_title = open.title.clone().unwrap_or_default();
         let handle = Arc::new(TermHandle {
             id: id.clone(),
@@ -319,20 +312,20 @@ impl Terminals for TermService {
             kind: open.kind.clone(),
             title: StdMutex::new(default_title.clone()),
             default_title,
-            emulator: StdMutex::new(emulator),
+            screen: StdMutex::new(Screen {
+                emulator,
+                rev: 1,
+                rendered_rev: 0,
+                full_since: 1,
+                alt_screen: false,
+                cols: open.cols,
+                rows: open.rows,
+                snapshot: Vec::new(),
+                row_rev: Vec::new(),
+            }),
             writer: writer_tx,
             child: TokioMutex::new(spawned.child),
             rev_tx,
-            current_rev: AtomicU64::new(0),
-            full_since: AtomicU64::new(0),
-            previous: StdMutex::new(Vec::new()),
-            last_changed: StdMutex::new(HashMap::new()),
-            cursor: StdMutex::new(None),
-            mouse: AtomicBool::new(false),
-            alt_screen: AtomicBool::new(false),
-            cols: AtomicU16::new(open.cols),
-            rows: AtomicU16::new(open.rows),
-            scrollback_lines: AtomicU32::new(0),
             exited: StdMutex::new(None),
             effects: self.effects_tx.clone(),
         });
@@ -340,7 +333,6 @@ impl Terminals for TermService {
             .lock()
             .unwrap()
             .insert(id.clone(), handle.clone());
-        bump_revision(&handle, true);
         self.update_list();
         spawn_reader(handle, read_half, self.upgrade());
         Ok(id)
@@ -352,46 +344,78 @@ impl Terminals for TermService {
 
     fn frame(&self, id: &TermId, since: Option<u64>) -> Result<TermFrame, ServiceError> {
         let handle = self.handle(id)?;
-        let rev = handle.current_rev.load(Ordering::SeqCst);
-        // A `since` from before the last resize or alternate-screen switch
-        // cannot be patched incrementally: the client's picture of that
-        // revision no longer matches what `changed` would contain, so force
-        // a full frame exactly as if `since` had been `None`.
-        let full = since.is_none_or(|s| s < handle.full_since.load(Ordering::Relaxed));
-        let previous = handle.previous.lock().unwrap();
-        let changed = if full {
-            previous.clone()
-        } else {
-            let since = since.expect("full is true whenever since is None");
-            let last_changed = handle.last_changed.lock().unwrap();
-            previous
-                .iter()
-                .filter(|row| last_changed.get(&row.y).is_some_and(|r| *r > since))
-                .cloned()
-                .collect()
+        let (rev, full, changed, cursor, mouse, cols, rows, scrollback) = {
+            let mut screen = handle.screen.lock().unwrap();
+            // Build the snapshot lazily, only when it is stale, and record
+            // for each row that differs from the previous snapshot the
+            // revision it changed at.
+            if screen.rendered_rev != screen.rev {
+                let rev = screen.rev;
+                let new_snapshot = screen.emulator.snapshot();
+                screen.row_rev.resize(new_snapshot.len(), 0);
+                for (y, row) in new_snapshot.iter().enumerate() {
+                    if screen.snapshot.get(y) != Some(row) {
+                        screen.row_rev[y] = rev;
+                    }
+                }
+                screen.snapshot = new_snapshot;
+                screen.rendered_rev = rev;
+            }
+            // A `since` from before the last resize or alternate-screen
+            // switch cannot be patched incrementally: the client's picture
+            // of that revision no longer matches what `changed` would
+            // contain, so force a full frame exactly as if `since` had been
+            // `None`.
+            let full = since.is_none_or(|s| s < screen.full_since);
+            let changed = if full {
+                screen.snapshot.clone()
+            } else {
+                let since = since.expect("full is true whenever since is None");
+                screen
+                    .snapshot
+                    .iter()
+                    .enumerate()
+                    .filter(|(y, _)| screen.row_rev.get(*y).is_some_and(|r| *r > since))
+                    .map(|(_, row)| row.clone())
+                    .collect()
+            };
+            (
+                screen.rev,
+                full,
+                changed,
+                screen.emulator.cursor(),
+                screen.emulator.mouse_enabled(),
+                screen.cols,
+                screen.rows,
+                screen.emulator.scrollback_len(),
+            )
         };
-        drop(previous);
         Ok(TermFrame {
             rev,
             full,
-            cols: handle.cols.load(Ordering::Relaxed),
-            rows: handle.rows.load(Ordering::Relaxed),
+            cols,
+            rows,
             changed,
-            cursor: handle.cursor.lock().unwrap().clone(),
-            mouse: handle.mouse.load(Ordering::Relaxed),
+            cursor,
+            mouse,
             title: handle.title.lock().unwrap().clone(),
-            scrollback: handle.scrollback_lines.load(Ordering::Relaxed),
+            scrollback,
         })
     }
 
     fn scrollback(&self, id: &TermId, from: u32, count: u16) -> Result<Vec<Row>, ServiceError> {
         let handle = self.handle(id)?;
-        Ok(handle.emulator.lock().unwrap().history_rows(from, count))
+        Ok(handle
+            .screen
+            .lock()
+            .unwrap()
+            .emulator
+            .history_rows(from, count))
     }
 
     async fn input(&self, id: &TermId, event: InputEvent) -> Result<(), ServiceError> {
         let handle = self.handle(id)?;
-        let mode = handle.emulator.lock().unwrap().mode();
+        let mode = handle.screen.lock().unwrap().emulator.mode();
         let bytes = match event {
             InputEvent::Key { key } => keys::encode(&key, mode),
             InputEvent::Paste { text } => paste::encode(&text, mode),
@@ -418,16 +442,27 @@ impl Terminals for TermService {
             return Ok(());
         }
         let handle = self.handle(id)?;
-        handle.emulator.lock().unwrap().resize(cols, rows);
-        handle.cols.store(cols, Ordering::Relaxed);
-        handle.rows.store(rows, Ordering::Relaxed);
-        bump_revision(&handle, true);
+        {
+            let mut screen = handle.screen.lock().unwrap();
+            screen.emulator.resize(cols, rows);
+            screen.cols = cols;
+            screen.rows = rows;
+            screen.rev += 1;
+            screen.full_since = screen.rev;
+            // The old snapshot no longer matches the new size; clearing it
+            // makes every row compare as changed the next time `frame()`
+            // rebuilds it, on top of `full_since` already forcing a full
+            // frame regardless.
+            screen.snapshot.clear();
+            screen.row_rev.clear();
+            let _ = handle.rev_tx.send(screen.rev);
+        }
         // Resizes the real PTY too, so the kernel updates what `TIOCGWINSZ`
         // (e.g. `stty size`) reports and sends SIGWINCH to the foreground
-        // process group. Fire-and-forget: if the writer task has already
-        // ended (the terminal was closed concurrently) or the program has
-        // already exited, this is simply dropped, never an error that
-        // reaches the caller or breaks the service.
+        // process group. Sent last, and fire-and-forget: if the writer task
+        // has already ended (the terminal was closed concurrently) or the
+        // program has already exited, this is simply dropped, never an
+        // error that reaches the caller or breaks the service.
         let _ = handle.writer.send(WriterCmd::Resize { cols, rows });
         Ok(())
     }

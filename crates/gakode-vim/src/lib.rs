@@ -217,6 +217,25 @@ impl TextBuffer {
         self.clamp_top_line();
     }
 
+    /// Keeps the first `keep` lines, then appends `tail` split on `\n` (an empty result
+    /// becomes one empty line), then does exactly what `refresh_text` does: clamp the
+    /// cursor, the selection anchor and the top line. Mode, pending keys, undo and the
+    /// wanted column stay as they are. The caller is responsible for `keep` matching the
+    /// lines already in the buffer; unlike `replace_lines`, this never resets the wanted
+    /// column and does clamp the selection.
+    pub fn refresh_tail(&mut self, keep: usize, tail: Option<&str>) {
+        self.lines.truncate(keep.min(self.lines.len()));
+        if let Some(tail) = tail {
+            self.lines.extend(split_lines(tail));
+        }
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.clamp_cursor();
+        self.visual_anchor = self.visual_anchor.map(|pos| self.clamp_for_mode(pos));
+        self.clamp_top_line();
+    }
+
     pub fn append_lines(&mut self, lines: &[String]) {
         let was_at_end = self.cursor.line + 1 >= self.lines.len();
         if self.lines.len() == 1 && self.lines[0].is_empty() {

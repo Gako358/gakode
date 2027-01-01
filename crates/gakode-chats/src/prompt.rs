@@ -1,15 +1,29 @@
 use std::sync::Arc;
 
-use gakode_contracts::{ChatKind, LogBody, ServiceError};
+use gakode_contracts::{ChatKind, LogBody, ServiceError, ToolSpec};
+use gakode_core::ChatId;
 use gakode_policy::{PromptInput, system_prompt};
 
-use crate::chat::{ChatCell, PromptCache};
+use crate::chat::{ChatCell, PromptCache, PromptSlot};
 use crate::service::ChatService;
 
 impl ChatService {
     pub(crate) async fn ensure_prompt(&self, cell: &Arc<ChatCell>) -> Result<(), ServiceError> {
-        let need = cell.data.lock().unwrap().prompt.is_none();
-        if !need {
+        let stored = {
+            let data = cell.data.lock().unwrap();
+            match &data.prompt {
+                PromptSlot::Ready(_) => return Ok(()),
+                PromptSlot::Stored {
+                    system_blob,
+                    tools_blob,
+                } => Some((data.id.clone(), system_blob.clone(), tools_blob.clone())),
+                PromptSlot::Missing => None,
+            }
+        };
+        if let Some((chat_id, system_blob, tools_blob)) = stored
+            && let Some(cache) = self.load_stored_prompt(&chat_id, &system_blob, &tools_blob)
+        {
+            cell.data.lock().unwrap().prompt = PromptSlot::Ready(cache);
             return Ok(());
         }
 
@@ -92,10 +106,28 @@ impl ChatService {
         )?;
 
         let mut data = cell.data.lock().unwrap();
-        data.prompt = Some(PromptCache {
+        data.prompt = PromptSlot::Ready(PromptCache {
             system: Arc::from(system.as_str()),
             tools,
         });
         Ok(())
+    }
+
+    /// Reads back a prompt the log already named (via its last `Prompt` record), without
+    /// rebuilding it. `None` on any failure so the caller falls back to rebuilding as today.
+    fn load_stored_prompt(
+        &self,
+        chat_id: &ChatId,
+        system_blob: &str,
+        tools_blob: &str,
+    ) -> Option<PromptCache> {
+        let system = self.deps.store.get_blob(chat_id, system_blob).ok()?;
+        let tools_json = self.deps.store.get_blob(chat_id, tools_blob).ok()?;
+        let system = String::from_utf8(system).ok()?;
+        let tools: Vec<ToolSpec> = serde_json::from_slice(&tools_json).ok()?;
+        Some(PromptCache {
+            system: Arc::from(system.as_str()),
+            tools: Arc::from(tools),
+        })
     }
 }
