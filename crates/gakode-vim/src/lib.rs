@@ -9,6 +9,8 @@ use std::ops::Range;
 
 use gakode_core::{Key, KeyCode, Mods};
 
+pub use text::graphemes;
+
 const SHIFTWIDTH: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -206,6 +208,15 @@ impl TextBuffer {
         self.clamp_cursor();
     }
 
+    /// Replaces the text of a buffer that is being read, keeping the mode, any half-typed
+    /// command and the selection, clamped to the new text.
+    pub fn refresh_text(&mut self, text: &str) {
+        self.lines = split_lines(text);
+        self.clamp_cursor();
+        self.visual_anchor = self.visual_anchor.map(|pos| self.clamp_for_mode(pos));
+        self.clamp_top_line();
+    }
+
     pub fn append_lines(&mut self, lines: &[String]) {
         let was_at_end = self.cursor.line + 1 >= self.lines.len();
         if self.lines.len() == 1 && self.lines[0].is_empty() {
@@ -262,6 +273,23 @@ impl TextBuffer {
     pub fn set_cursor(&mut self, pos: Pos) {
         self.cursor = self.clamp_for_mode(pos);
         self.desired_col = DesiredCol::Col(self.cursor.col);
+    }
+
+    pub fn visual_anchor(&self) -> Option<Pos> {
+        self.visual_anchor
+    }
+
+    /// Selects from `anchor` to `cursor`; `mode` is `Visual` or `VisualLine`.
+    pub fn select(&mut self, mode: VimMode, anchor: Pos, cursor: Pos) {
+        self.mode = mode;
+        self.visual_anchor = Some(self.clamp_for_mode(anchor));
+        self.set_cursor(cursor);
+    }
+
+    /// For a view that scrolls by itself, so `H`, `M` and `L` match what it shows.
+    pub fn set_top_line(&mut self, line: usize) {
+        self.top_line = line;
+        self.clamp_top_line();
     }
 
     pub fn mode(&self) -> VimMode {

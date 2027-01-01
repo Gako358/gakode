@@ -1914,6 +1914,20 @@ fn a_mouse_event_is_translated_to_the_coordinates_of_the_pane_under_it() {
         !screen.contains("mouse-b:mouse=5,50"),
         "coordinates must be pane-relative, not absolute:\n{screen}"
     );
+
+    // A drag that leaves mouse-b, and its release, still belong to mouse-b.
+    for kind in [gakode_core::MouseKind::Drag, gakode_core::MouseKind::Up] {
+        app.handle_input(InputEvent::Mouse {
+            kind,
+            button: gakode_core::MouseButton::Left,
+            row: 9,
+            col: 3,
+            mods: Mods::default(),
+        });
+        let screen = app.screen(60, 10).join("\n");
+        assert!(screen.contains("mouse-a:mouse=none"), "{kind:?}:\n{screen}");
+        assert!(screen.contains("mouse-b:mouse=5,0"), "{kind:?}:\n{screen}");
+    }
 }
 
 // -- item 5l: wide characters and tiny terminals do not panic --

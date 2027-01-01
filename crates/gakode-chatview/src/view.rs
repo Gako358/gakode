@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -21,7 +21,7 @@ use gakode_highlight::{UnifiedRow, code_spans, extend_tint, unified_line, unifie
 use gakode_tui::{
     Action, Capture, Cx, Handled, PickItem, Place, RenderCx, Theme, Then, View, ViewSpec,
 };
-use gakode_vim::{Access, Pos, TextBuffer, VimEvent, VimMode};
+use gakode_vim::{Access, Pos, TextBuffer, VimEvent, VimMode, graphemes};
 
 use crate::attachment::{PendingImageState, Prepared, Raster, Source, prepare};
 use crate::attention::{AttentionState, QuestionState};
@@ -29,6 +29,9 @@ use crate::keys::{ctrl_only, no_ctrl_alt_logo, no_mods};
 use crate::markdown::Paint;
 use crate::prompt::Prompt;
 use crate::transcript::{self, ImageKey, LineKind, TLine};
+use crate::wrap;
+
+mod scroll;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -119,6 +122,11 @@ pub struct ChatView {
     joined_text: String,
     committed_text_boundary: usize,
     transcript_top: usize,
+    /// Wrapped rows of line `transcript_top` hidden above the viewport.
+    transcript_top_row: usize,
+    /// Cell column that consecutive row motions try to stay in.
+    transcript_goal: Option<usize>,
+    mouse_drag: Option<scroll::MouseDrag>,
     pending: Option<Pending>,
     editing: bool,
     prompt: Prompt,
@@ -170,6 +178,9 @@ impl ChatView {
             joined_text: String::new(),
             committed_text_boundary: 0,
             transcript_top: 0,
+            transcript_top_row: 0,
+            transcript_goal: None,
+            mouse_drag: None,
             pending: None,
             editing: false,
             prompt: Prompt::new(),
@@ -244,12 +255,12 @@ impl ChatView {
     }
 
     fn apply_area(&mut self, cols: u16, rows: u16) {
-        self.cols = cols;
-        let (transcript_rows, prompt_rows) = layout_heights_without_attention(rows);
+        self.set_cols(cols);
+        let prompt_text_rows = self.wrapped_prompt(cols).0.len();
+        let (transcript_rows, prompt_rows) =
+            layout_heights_without_attention(rows, prompt_text_rows);
         self.transcript_rows = transcript_rows;
         self.prompt_rows = prompt_rows;
-        self.transcript.set_width(cols);
-        self.prompt.buffer.set_width(cols);
         self.sync_transcript_view();
     }
 
@@ -528,29 +539,47 @@ impl ChatView {
         }
     }
 
-    /// Mirrors gakode-vim's own `top_line` tracking (see `TextBuffer::handle`'s doc comment):
-    /// the buffer's copy is private, so the view keeps an identical one from `cursor()` and the
-    /// same `page` used for every `handle()` call, applying the same minimal-scroll rule.
-    /// Also caps the top so the viewport never scrolls past showing everything when it all
-    /// fits, and never further than needed to show the last line otherwise.
+    /// Pasted text goes to the free-text answer being typed, otherwise to the prompt, which it
+    /// opens when needed.
+    fn handle_paste(&mut self, text: &str, cx: &mut Cx) {
+        if self.enlarged.is_some() {
+            return;
+        }
+        // Most terminals send the line breaks of a bracketed paste as carriage returns.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = gakode_core::sanitize(&text);
+        if !self.editing {
+            if let Some(item) = self.current_attention(cx).cloned() {
+                self.sync_attention_state(&item);
+                if let QuestionState::Freeform { text: answer } = &mut self.attention_state.question
+                {
+                    answer.push_str(&text);
+                    return;
+                }
+            }
+            self.editing = true;
+            self.prompt.press(KeyCode::Char('a'));
+        }
+        self.handle_pasted_text(&text);
+    }
+
+    /// Scrolls by the least amount that shows the cursor's row, never past the last row.
     fn sync_transcript_view(&mut self) {
-        let page = self.transcript_rows.max(1) as usize;
-        let line = self.transcript.cursor().line;
-        if line != 0 {
+        if self.transcript.cursor().line != 0 {
             self.history_failed = false;
         }
-        if line < self.transcript_top {
-            self.transcript_top = line;
-        } else if line >= self.transcript_top + page {
-            self.transcript_top = line + 1 - page;
+        let cursor = self.cursor_row();
+        let mut top = self.top_row();
+        if cursor < top {
+            top = cursor;
+        } else if cursor > self.bottom_row() {
+            top = self.step_up(cursor, self.page() - 1);
         }
-        self.transcript_top = self
-            .transcript_top
-            .min(self.tlines.len().saturating_sub(page));
+        self.set_top_row(top.min(self.max_top_row()));
     }
 
     fn rebuild_transcript(&mut self) {
-        let was_at_bottom = self.transcript.cursor().line + 1 >= self.tlines.len().max(1);
+        let was_at_bottom = self.follows_bottom();
         let old_cursor = self.transcript.cursor();
         let records: &[LogRecord] = self
             .snapshot
@@ -575,7 +604,7 @@ impl ChatView {
 
     fn refresh_live_suffix(&mut self) {
         let old_cursor = self.transcript.cursor();
-        let was_at_bottom = old_cursor.line + 1 >= self.tlines.len().max(1);
+        let was_at_bottom = self.follows_bottom();
         // See `rebuild_transcript`: the truncated live suffix must stay alive until
         // `finish_transcript_refresh` has rebuilt it, or its code handles are lost.
         let stale = self.tlines.split_off(self.committed_line_count);
@@ -592,7 +621,8 @@ impl ChatView {
             &self.live_reasoning,
         );
         for (call, info) in &self.running {
-            let line = format!("⏵ {} {}", info.name, gakode_core::sanitize(&info.detail));
+            let detail = gakode_core::sanitize(&info.detail).replace('\n', " ");
+            let line = format!("⏵ {} {detail}", info.name);
             transcript::push_text_line(
                 &mut self.tlines,
                 &mut self.joined_text,
@@ -609,14 +639,12 @@ impl ChatView {
             );
         }
 
-        self.transcript.set_text(&self.joined_text);
-        let max_line = self.tlines.len().saturating_sub(1);
-        let line = if was_at_bottom {
-            max_line
+        self.transcript.refresh_text(&self.joined_text);
+        if was_at_bottom {
+            self.move_to_bottom();
         } else {
-            old_cursor.line.min(max_line)
-        };
-        self.transcript.set_cursor(Pos { line, col: 0 });
+            self.transcript.set_cursor(old_cursor);
+        }
         self.sync_transcript_view();
     }
 
@@ -647,18 +675,25 @@ impl ChatView {
         // Prepending shifts every existing line down by however many new lines the older
         // page added; re-anchor the cursor and viewport on the same content instead of
         // letting the generic bottom/top rule in `rebuild_transcript` snap to the new top.
-        let old_cursor_line = self.transcript.cursor().line;
+        let old_cursor = self.transcript.cursor();
+        let old_anchor = self.transcript.visual_anchor();
         let old_top = self.transcript_top;
         let old_line_count = self.tlines.len();
         self.rebuild_transcript();
         let delta = self.tlines.len().saturating_sub(old_line_count);
         if delta > 0 {
-            let max_line = self.tlines.len().saturating_sub(1);
-            let anchored = (old_cursor_line + delta).min(max_line);
-            self.transcript.set_cursor(Pos {
-                line: anchored,
-                col: 0,
-            });
+            let shifted = |pos: Pos| Pos {
+                line: pos.line + delta,
+                ..pos
+            };
+            match old_anchor {
+                Some(anchor) => self.transcript.select(
+                    self.transcript.mode(),
+                    shifted(anchor),
+                    shifted(old_cursor),
+                ),
+                None => self.transcript.set_cursor(shifted(old_cursor)),
+            }
             self.transcript_top = old_top + delta;
             self.sync_transcript_view();
         }
@@ -1176,7 +1211,7 @@ impl ChatView {
         // alone could never clear a failed fetch there; an explicit "k" or the "g" completing
         // "g g" also clears it, so one such key press always makes at most one new request.
         let asks_to_go_up = no_mods(&key.mods)
-            && (matches!(key.code, KeyCode::Char('k'))
+            && (matches!(key.code, KeyCode::Char('k') | KeyCode::Up | KeyCode::PageUp)
                 || (matches!(self.pending, Some(Pending::G))
                     && matches!(key.code, KeyCode::Char('g'))));
         let handled = self.dispatch_transcript_key(key, cx);
@@ -1193,9 +1228,22 @@ impl ChatView {
     // A bare "g" is replayed into the buffer only once we know it is not completing "gx", so
     // the buffer's own gg/gj/gk motions still work.
     fn dispatch_transcript_key(&mut self, key: Key, cx: &mut Cx) -> Handled {
+        let goal = self.transcript_goal.take();
+        if self.transcript_busy() && self.transcript.visual_anchor().is_none()
+            || !self.transcript.pending().is_empty()
+        {
+            self.pending = None;
+            return self.forward_to_buffer(key, cx);
+        }
+        if self.pending.is_none()
+            && let Some((down, rows)) = self.row_motion(&key)
+        {
+            self.move_rows(down, rows, goal);
+            return Handled::Yes;
+        }
         if !no_mods(&key.mods) {
             self.pending = None;
-            return self.forward_to_buffer(key);
+            return self.forward_to_buffer(key, cx);
         }
         if let Some(pending) = self.pending.take() {
             match pending {
@@ -1216,8 +1264,18 @@ impl ChatView {
                 }
             }
         }
+        let normal = self.transcript.mode() == VimMode::Normal;
         match &key.code {
-            KeyCode::Tab => {
+            KeyCode::Char('G') if normal => {
+                self.move_to_bottom();
+                Handled::Yes
+            }
+            KeyCode::Char('$') => {
+                let handled = self.forward_to_buffer(key, cx);
+                self.transcript_goal = Some(usize::MAX);
+                handled
+            }
+            KeyCode::Tab if normal => {
                 self.toggle_fold();
                 Handled::Yes
             }
@@ -1233,18 +1291,12 @@ impl ChatView {
                 self.pending = Some(Pending::G);
                 Handled::Yes
             }
-            KeyCode::Char('i') => {
+            KeyCode::Char('i') if normal => {
                 self.editing = true;
-                self.prompt.buffer.handle(
-                    Key {
-                        code: KeyCode::Char('i'),
-                        mods: Mods::default(),
-                    },
-                    self.prompt_rows,
-                );
+                self.prompt.press(KeyCode::Char('i'));
                 Handled::Yes
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if normal => {
                 // Image rows take precedence over folds, diffs, subagent-open and the
                 // buffer; every other row keeps its existing RET behavior unchanged.
                 if let Some((img_key, _)) = self
@@ -1257,10 +1309,10 @@ impl ChatView {
                 } else if self.open_sub_agent_chat_under_cursor(cx) {
                     Handled::Yes
                 } else {
-                    self.forward_to_buffer(key)
+                    self.forward_to_buffer(key, cx)
                 }
             }
-            _ => self.forward_to_buffer(key),
+            _ => self.forward_to_buffer(key, cx),
         }
     }
 
@@ -1273,12 +1325,18 @@ impl ChatView {
             code: KeyCode::Char('g'),
             mods: Mods::default(),
         };
-        let _ = self.transcript.handle(g, self.transcript_rows);
-        self.forward_to_buffer(key)
+        let _ = self.forward_to_buffer(g, cx);
+        self.forward_to_buffer(key, cx)
     }
 
-    fn forward_to_buffer(&mut self, key: Key) -> Handled {
-        match self.transcript.handle(key, self.transcript_rows) {
+    fn forward_to_buffer(&mut self, key: Key, cx: &mut Cx) -> Handled {
+        self.transcript.set_top_line(self.transcript_top);
+        let visible_lines = self.bottom_row().line + 1 - self.top_row().line;
+        match self.transcript.handle(key, visible_lines as u16) {
+            VimEvent::Yank { text } => {
+                cx.act(Action::Clipboard { text });
+                Handled::Yes
+            }
             VimEvent::Unhandled { .. } => Handled::No,
             _ => Handled::Yes,
         }
@@ -1323,6 +1381,10 @@ impl ChatView {
             && self.prompt.buffer.text().starts_with('/')
         {
             self.show_command_completions(cx);
+            return Handled::Yes;
+        }
+        if no_mods(&key.mods) && matches!(&key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.scroll_transcript(key.code == KeyCode::PageDown, self.page(), cx);
             return Handled::Yes;
         }
         match self.prompt.buffer.handle(key, self.prompt_rows) {
@@ -1469,7 +1531,10 @@ impl ChatView {
         if self.editing {
             return self.handle_prompt_key(key, cx);
         }
-        if let Some(item) = self.current_attention(cx).cloned() {
+        // While text is being selected, `y` must copy it, not approve a tool call.
+        if !self.transcript_busy()
+            && let Some(item) = self.current_attention(cx).cloned()
+        {
             self.sync_attention_state(&item);
             if let Some(handled) = self.handle_attention_key(&item, &key, cx) {
                 return handled;
@@ -1539,81 +1604,132 @@ impl ChatView {
         Widget::render(Paragraph::new(Line::from(spans)), area, buf);
     }
 
-    fn render_transcript(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+    fn styled_line(line: &TLine, theme: &Theme) -> Line<'static> {
+        let color = match line.kind {
+            LineKind::User => theme.white,
+            LineKind::Assistant => theme.fg,
+            LineKind::ToolFold | LineKind::ToolBody => theme.muted,
+            LineKind::Notice => theme.yellow,
+            LineKind::Divider => theme.blue,
+        };
+        let base = Style::default().fg(color);
+        match &line.paint {
+            Paint::Plain => Line::from(Span::styled(line.text.clone(), base)),
+            Paint::Code { start, line: code } => match line.text.get(*start..) {
+                Some(rest) => {
+                    let mut spans = Vec::new();
+                    if *start > 0 {
+                        spans.push(Span::styled(line.text[..*start].to_string(), base));
+                    }
+                    spans.extend(code_spans(rest, Some(code), base, theme));
+                    Line::from(spans)
+                }
+                None => Line::from(Span::styled(line.text.clone(), base)),
+            },
+            Paint::Inline(ranges) => {
+                let accent = Style::default().fg(theme.cyan);
+                let mut spans = Vec::new();
+                let mut pos = 0usize;
+                let mut valid = true;
+                for r in ranges {
+                    let (Some(gap), Some(piece)) =
+                        (line.text.get(pos..r.start), line.text.get(r.start..r.end))
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    if !gap.is_empty() {
+                        spans.push(Span::styled(gap.to_string(), base));
+                    }
+                    spans.push(Span::styled(piece.to_string(), accent));
+                    pos = r.end;
+                }
+                match (valid, line.text.get(pos..)) {
+                    (true, Some(rest)) => {
+                        if !rest.is_empty() {
+                            spans.push(Span::styled(rest.to_string(), base));
+                        }
+                        Line::from(spans)
+                    }
+                    _ => Line::from(Span::styled(line.text.clone(), base)),
+                }
+            }
+            Paint::Diff(row) => {
+                let raw = line.text.strip_prefix("  ").unwrap_or(&line.text);
+                unified_line("  ", raw, row, theme)
+            }
+        }
+    }
+
+    /// Draws the visible part of the transcript and returns the cell its cursor is in.
+    fn render_transcript(&self, area: Rect, buf: &mut Buffer, theme: &Theme) -> Option<(u16, u16)> {
         let color_ok = color_capable();
-        let lines: Vec<Line<'static>> = self
-            .tlines
-            .iter()
-            .map(|line| {
-                if let Some((key, row)) = line.image
-                    && row >= 1
-                {
-                    return self.image_row_line(key, row, area.width, color_ok, theme);
+        let width = area.width as usize;
+        let top = self.top_row();
+        let cursor = self.transcript.cursor();
+        let selection = self.transcript.selection();
+        let mut cursor_cell = None;
+        let mut selected = Vec::new();
+        let mut y = area.y;
+        for (index, line) in self.tlines.iter().enumerate().skip(top.line) {
+            if y >= area.bottom() {
+                break;
+            }
+            let symbols: Vec<&str> = graphemes(&line.text).collect();
+            let starts = wrap::row_starts(&line.text, area.width);
+            let styles = wrap::styles(&line.text, &Self::styled_line(line, theme));
+            let first = if index == top.line { top.row } else { 0 };
+            for (row, start) in starts.iter().copied().enumerate().skip(first) {
+                if y >= area.bottom() {
+                    break;
                 }
-                let color = match line.kind {
-                    LineKind::User => theme.white,
-                    LineKind::Assistant => theme.fg,
-                    LineKind::ToolFold | LineKind::ToolBody => theme.muted,
-                    LineKind::Notice => theme.yellow,
-                    LineKind::Divider => theme.blue,
-                };
-                let base = Style::default().fg(color);
-                match &line.paint {
-                    Paint::Plain => Line::from(Span::styled(line.text.clone(), base)),
-                    Paint::Code { start, line: code } => match line.text.get(*start..) {
-                        Some(rest) => {
-                            let mut spans = Vec::new();
-                            if *start > 0 {
-                                spans.push(Span::styled(line.text[..*start].to_string(), base));
-                            }
-                            spans.extend(code_spans(rest, Some(code), base, theme));
-                            Line::from(spans)
-                        }
-                        None => Line::from(Span::styled(line.text.clone(), base)),
-                    },
-                    Paint::Inline(ranges) => {
-                        let accent = Style::default().fg(theme.cyan);
-                        let mut spans = Vec::new();
-                        let mut pos = 0usize;
-                        let mut valid = true;
-                        for r in ranges {
-                            let (Some(gap), Some(piece)) =
-                                (line.text.get(pos..r.start), line.text.get(r.start..r.end))
-                            else {
-                                valid = false;
-                                break;
-                            };
-                            if !gap.is_empty() {
-                                spans.push(Span::styled(gap.to_string(), base));
-                            }
-                            spans.push(Span::styled(piece.to_string(), accent));
-                            pos = r.end;
-                        }
-                        match (valid, line.text.get(pos..)) {
-                            (true, Some(rest)) => {
-                                if !rest.is_empty() {
-                                    spans.push(Span::styled(rest.to_string(), base));
-                                }
-                                Line::from(spans)
-                            }
-                            _ => Line::from(Span::styled(line.text.clone(), base)),
+                let end = starts.get(row + 1).copied().unwrap_or(symbols.len());
+                let image = line.image.filter(|(_, image_row)| *image_row >= 1);
+                if let Some((key, image_row)) = image {
+                    let image = self.image_row_line(key, image_row, area.width, color_ok, theme);
+                    buf.set_line(area.x, y, &image, area.width);
+                }
+                let mut x = 0;
+                // An empty line still has one cell for the cursor and the selection.
+                for i in start..end.max(start + 1) {
+                    let symbol = symbols.get(i).copied().unwrap_or(" ");
+                    let cells = wrap::cell_width(symbol);
+                    let at = area.x + x.min(width.saturating_sub(1)) as u16;
+                    let pos = Pos {
+                        line: index,
+                        col: i,
+                    };
+                    if pos == cursor {
+                        cursor_cell = Some((at, y));
+                    }
+                    if x + cells > width {
+                        continue;
+                    }
+                    if selection.is_some_and(|(from, to)| {
+                        (from.line, from.col) <= (index, i) && (index, i) <= (to.line, to.col)
+                    }) {
+                        selected.push(Rect::new(at, y, cells as u16, 1));
+                    }
+                    if cells > 0
+                        && image.is_none()
+                        && let Some(style) = styles.get(i).copied()
+                    {
+                        if symbol.starts_with(char::is_control) {
+                            buf.set_string(at, y, " ".repeat(cells), style);
+                        } else {
+                            buf.set_string(at, y, symbol, style);
                         }
                     }
-                    Paint::Diff(row) => {
-                        let raw = line.text.strip_prefix("  ").unwrap_or(&line.text);
-                        unified_line("  ", raw, row, theme)
-                    }
+                    x += cells;
                 }
-            })
-            .collect();
-        Widget::render(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((self.transcript_top as u16, 0)),
-            area,
-            buf,
-        );
+                y += 1;
+            }
+        }
         extend_tint(area, buf, theme);
+        for cells in selected {
+            buf.set_style(cells, Style::default().bg(theme.gray));
+        }
+        cursor_cell
     }
 
     /// Paints one of the six reserved image rows as upper-half blocks, two RGB pixels per
@@ -1853,11 +1969,14 @@ impl ChatView {
                                 Style::default().fg(theme.muted),
                             ));
                         }
-                        focus = lines.len();
-                        lines.push(Line::styled(
-                            format!("> {text}"),
-                            Style::default().fg(theme.fg),
-                        ));
+                        for (i, row) in text.split('\n').enumerate() {
+                            let marker = if i == 0 { "> " } else { "  " };
+                            lines.push(Line::styled(
+                                format!("{marker}{row}"),
+                                Style::default().fg(theme.fg),
+                            ));
+                        }
+                        focus = lines.len() - 1;
                     }
                 }
             }
@@ -1874,6 +1993,8 @@ impl ChatView {
                 VimMode::Normal => " NORMAL  RET: send  i: insert  ESC: transcript ",
                 _ => " ESC: back to normal mode ",
             }
+        } else if self.transcript.visual_anchor().is_some() {
+            " VISUAL  y: copy  ESC: cancel "
         } else if question_free_text {
             " answer the question above "
         } else {
@@ -1888,6 +2009,14 @@ impl ChatView {
         }
     }
 
+    fn wrapped_prompt(&self, width: u16) -> (Vec<String>, (usize, usize)) {
+        wrap_prompt_lines(
+            self.prompt.buffer.lines(),
+            width,
+            self.prompt.buffer.cursor(),
+        )
+    }
+
     /// Draws the bordered prompt and its wrapped text, returning the cursor: scrolled to
     /// follow the cursor only while editing, otherwise always from the top, and only reported
     /// when there is editable text area to put it in.
@@ -1897,6 +2026,7 @@ impl ChatView {
         buf: &mut Buffer,
         cx: &RenderCx,
         question_free_text: bool,
+        (rows, (cursor_row, cursor_col)): (Vec<String>, (usize, usize)),
     ) -> Option<(u16, u16)> {
         let theme = cx.theme;
         let border_style = Style::default().fg(if self.editing { theme.blue } else { theme.gray });
@@ -1910,11 +2040,6 @@ impl ChatView {
         let inner = block.inner(area);
         Widget::render(block, area, buf);
 
-        let (rows, (cursor_row, cursor_col)) = wrap_prompt_lines(
-            self.prompt.buffer.lines(),
-            inner.width,
-            self.prompt.buffer.cursor(),
-        );
         let scroll = if self.editing {
             (cursor_row + 1).saturating_sub(inner.height as usize)
         } else {
@@ -1948,7 +2073,8 @@ impl Default for ChatView {
 
 /// Row heights for the header, transcript, attention panel and the (bordered) prompt block,
 /// shared by `render()` and `message()`'s area update. Saturating so a pane shorter than the
-/// header and prompt never underflows or panics.
+/// header and prompt never underflows or panics. The prompt grows with its text up to half the
+/// pane, without taking rows the attention panel needs.
 struct ChatLayout {
     header: u16,
     transcript: u16,
@@ -1956,10 +2082,17 @@ struct ChatLayout {
     prompt: u16,
 }
 
-fn chat_layout(rows: u16, attention_rows: u16) -> ChatLayout {
+/// The prompt block's border and the three text rows it always has.
+const MIN_PROMPT_ROWS: u16 = 4;
+
+fn chat_layout(rows: u16, attention_rows: u16, prompt_text_rows: usize) -> ChatLayout {
     let header = rows.min(1);
     let remaining = rows.saturating_sub(header);
-    let prompt = remaining.min(4);
+    let max_prompt = (rows / 2)
+        .min(remaining.saturating_sub(attention_rows))
+        .max(MIN_PROMPT_ROWS);
+    let wanted = u16::try_from(prompt_text_rows.saturating_add(1)).unwrap_or(u16::MAX);
+    let prompt = remaining.min(wanted.clamp(MIN_PROMPT_ROWS, max_prompt));
     let remaining = remaining.saturating_sub(prompt);
     let attention = remaining.min(attention_rows);
     let transcript = remaining.saturating_sub(attention);
@@ -1994,8 +2127,8 @@ fn wrapped_rows(lines: &[Line], width: u16, max: u16) -> u16 {
 /// Heights `message()`'s area update reserves for the transcript and the prompt's inner text
 /// rows (the vim page size), minus the (unknown at that point) attention panel; a pending
 /// approval still gets its own space once the next `render()` actually draws it.
-fn layout_heights_without_attention(rows: u16) -> (u16, u16) {
-    let layout = chat_layout(rows, 0);
+fn layout_heights_without_attention(rows: u16, prompt_text_rows: usize) -> (u16, u16) {
+    let layout = chat_layout(rows, 0, prompt_text_rows);
     (layout.transcript, layout.prompt.saturating_sub(1))
 }
 
@@ -2286,13 +2419,16 @@ impl View for ChatView {
         match ev {
             InputEvent::Key { key } => self.handle_key(*key, cx),
             InputEvent::Paste { text } => {
-                if self.editing {
-                    self.handle_pasted_text(text);
-                    Handled::Yes
-                } else {
-                    Handled::No
-                }
+                self.handle_paste(text, cx);
+                Handled::Yes
             }
+            InputEvent::Mouse {
+                kind,
+                button,
+                row,
+                col,
+                ..
+            } => self.handle_mouse(*kind, *button, *row, *col, cx),
             _ => Handled::No,
         }
     }
@@ -2557,7 +2693,11 @@ impl View for ChatView {
             Some(AttentionBody::Approval { .. }) => ATTENTION_ROWS,
             None => 0,
         };
-        let layout = chat_layout(area.height, attention_rows);
+        if self.cols != area.width {
+            self.set_cols(area.width);
+        }
+        let wrapped_prompt = self.wrapped_prompt(area.width);
+        let layout = chat_layout(area.height, attention_rows, wrapped_prompt.0.len());
         let header_area = Rect::new(area.x, area.y, area.width, layout.header);
         let transcript_area = Rect::new(
             area.x,
@@ -2582,7 +2722,13 @@ impl View for ChatView {
         self.sync_transcript_view();
         self.ensure_visible_images_decoding();
         self.render_header(header_area, buf, cx.theme);
-        self.render_transcript(transcript_area, buf, cx.theme);
+        let transcript_cursor = self.render_transcript(transcript_area, buf, cx.theme);
+        if cx.focused
+            && !self.editing
+            && let Some(cell) = transcript_cursor.and_then(|at| buf.cell_mut(at))
+        {
+            cell.modifier.insert(Modifier::REVERSED);
+        }
         if attention_item.is_some() {
             let focus_end = wrapped_rows(&attention_lines[..=focus], area.width, FOCUS_SCAN_ROWS);
             let scroll = focus_end.saturating_sub(attention_area.height);
@@ -2599,7 +2745,7 @@ impl View for ChatView {
             &attention_item,
             Some(item) if matches!(&item.body, AttentionBody::Question { allow_freeform: true, .. })
         );
-        let cursor = self.render_prompt(prompt_area, buf, cx, question_free_text);
+        let cursor = self.render_prompt(prompt_area, buf, cx, question_free_text, wrapped_prompt);
         // RET-enlarge paints fitted to the whole pane, over the chat just drawn above; it
         // never replaces this `render()`'s normal output, only overlays it for this frame.
         if let Some(key) = self.enlarged {
@@ -2746,7 +2892,7 @@ mod tests {
 
     #[test]
     fn layout_heights_reserve_the_header_and_bordered_prompt_rows() {
-        let (transcript, prompt) = layout_heights_without_attention(24);
+        let (transcript, prompt) = layout_heights_without_attention(24, 1);
         assert_eq!(prompt, 3);
         assert_eq!(transcript, 19);
     }
@@ -2880,12 +3026,14 @@ mod tests {
             let old_cursor = view.transcript.cursor();
             view.transcript.set_text(&text);
             let max_line = view.tlines.len().saturating_sub(1);
-            let line = if was_at_bottom {
-                max_line
+            if was_at_bottom {
+                view.move_to_bottom();
             } else {
-                old_cursor.line.min(max_line)
-            };
-            view.transcript.set_cursor(Pos { line, col: 0 });
+                view.transcript.set_cursor(Pos {
+                    line: old_cursor.line.min(max_line),
+                    col: 0,
+                });
+            }
             view.sync_transcript_view();
             self.rebuilds += 1;
         }
@@ -3956,7 +4104,8 @@ mod tests {
         let cx_with_attention = render_cx(&theme, &overview_with_attention, true);
         for rows in 1..=14u16 {
             for attention_present in [false, true] {
-                let layout = chat_layout(rows, if attention_present { ATTENTION_ROWS } else { 0 });
+                let layout =
+                    chat_layout(rows, if attention_present { ATTENTION_ROWS } else { 0 }, 50);
                 assert_eq!(
                     layout.header + layout.transcript + layout.attention + layout.prompt,
                     rows

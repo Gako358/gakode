@@ -121,6 +121,7 @@ pub struct App {
     notice: Option<(NoticeLevel, String, u64)>,
     notice_duration_ms: u64,
     clipboard: Vec<String>,
+    mouse_grab: Option<PaneId>,
     exit: Option<Exit>,
     area: Rect,
     pane_sizes: HashMap<PaneId, (u16, u16)>,
@@ -162,6 +163,7 @@ impl App {
             notice: None,
             notice_duration_ms: NOTICE_DURATION_MS,
             clipboard: Vec::new(),
+            mouse_grab: None,
             exit: None,
             area: Rect::new(0, 0, cols, rows),
             pane_sizes: HashMap::new(),
@@ -520,7 +522,8 @@ impl App {
     }
 
     /// Routes a mouse event to the pane (or float) under it, translating the coordinates
-    /// to be relative to that pane's own drawing area, and focuses that pane.
+    /// to be relative to that pane's own drawing area, and focuses that pane. A drag and the
+    /// release ending it stay with the pane the button went down in, clamped to its edges.
     fn handle_mouse(
         &mut self,
         kind: MouseKind,
@@ -530,6 +533,7 @@ impl App {
         mods: Mods,
     ) {
         if !self.floats.is_empty() {
+            self.mouse_grab = None;
             let float_area = centered_rect(self.area, 60, 50);
             let ev = InputEvent::Mouse {
                 kind,
@@ -541,10 +545,32 @@ impl App {
             self.dispatch_float(&ev);
             return;
         }
-        let Some((pid, rect)) = self.pane_at(row, col) else {
+        let grabbed = match kind {
+            MouseKind::Drag => self.mouse_grab,
+            MouseKind::Up => self.mouse_grab.take(),
+            _ => None,
+        }
+        .and_then(|grab| {
+            self.windows
+                .layout_rects(main_area(self.area))
+                .into_iter()
+                .find(|(pid, _)| *pid == grab)
+        });
+        let Some((pid, rect)) = grabbed.or_else(|| self.pane_at(row, col)) else {
             return;
         };
         let inner = Block::default().borders(Borders::ALL).inner(rect);
+        let (row, col) = if grabbed.is_some() {
+            (
+                row.min(inner.bottom().saturating_sub(1)),
+                col.min(inner.right().saturating_sub(1)),
+            )
+        } else {
+            (row, col)
+        };
+        if kind == MouseKind::Down {
+            self.mouse_grab = Some(pid);
+        }
         let ev = InputEvent::Mouse {
             kind,
             button,

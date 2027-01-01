@@ -16,6 +16,11 @@ pub(crate) fn class(g: &str) -> Class {
     }
 }
 
+/// Splits `line` into the units `Pos::col` counts.
+pub fn graphemes(line: &str) -> impl Iterator<Item = &str> {
+    line.graphemes(true)
+}
+
 pub(crate) fn len(line: &str) -> usize {
     line.graphemes(true).count()
 }

@@ -1,4 +1,5 @@
-use gakode_vim::{Access, TextBuffer};
+use gakode_core::{Key, KeyCode, Mods};
+use gakode_vim::{Access, TextBuffer, VimMode};
 
 use crate::attachment::{
     CLIPBOARD_LABEL, PendingImage, PendingImageState, Prepared, image_media_type,
@@ -34,7 +35,27 @@ impl Prompt {
             });
             return;
         }
+        if self.buffer.mode() == VimMode::Insert {
+            self.buffer.insert(text);
+            return;
+        }
+        // Outside Insert mode the text goes after the cursor, like vim's `p`: a plain insert
+        // would land before the last character of the draft.
+        self.press(KeyCode::Esc);
+        self.press(KeyCode::Char('a'));
         self.buffer.insert(text);
+        self.press(KeyCode::Esc);
+    }
+
+    /// Feeds one unmodified, non-scrolling key to the buffer.
+    pub fn press(&mut self, code: KeyCode) {
+        self.buffer.handle(
+            Key {
+                code,
+                mods: Mods::default(),
+            },
+            1,
+        );
     }
 
     /// Starts attaching `path`; refuses a second image while one is already pending (loading,
@@ -122,6 +143,15 @@ mod tests {
         prompt.paste("hello");
         assert_eq!(prompt.buffer.text(), "hello");
         assert!(prompt.pending_image.is_none());
+    }
+
+    #[test]
+    fn pasting_twice_in_normal_mode_keeps_the_order() {
+        let mut prompt = Prompt::new();
+        prompt.paste("one\ntwo");
+        prompt.paste(" three");
+        assert_eq!(prompt.buffer.text(), "one\ntwo three");
+        assert_eq!(prompt.buffer.mode(), VimMode::Normal);
     }
 
     #[test]

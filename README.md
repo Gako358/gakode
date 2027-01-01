@@ -215,6 +215,9 @@ Known limits: the first build may be slow depending on what is already in `targe
 | `SPC e y`, `e Y`, `e j` | Approve all; approve and remember; reject next |
 | `SPC e i`, `e v`, `e x` | Attach image by path; paste clipboard image (Wayland PNG); remove staged image |
 | Prompt: `i`, `RET` (Normal), `C-RET`, `C-c C-c`, `C-x C-e` | Write; send; send; stop; edit prompt in Neovim |
+| Chat scrolling: mouse wheel, `j`/`k`, `Down`/`Up`, `C-d`/`C-u`, `PageDown`/`PageUp`, `gg`/`G` | Scroll by screen rows; the wheel and page keys also work while writing. At the bottom the chat follows new text |
+| Chat copy: mouse drag, or `v`/`V` and `y` | Copy to the system clipboard (the terminal must support OSC 52) |
+| Chat paste: your terminal's paste key | Paste into the prompt, which opens if needed and grows with its text up to half the pane |
 | Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Fold tool call; next/prev message; open file; enlarge image (`q`/`Esc` restores) |
 | `SPC t t`, `t n`, `t o`, `t p`, `t v` | Terminal: toggle, new, split, floating, Neovim |
 | `SPC t l`, `t f`, `t b`, `t r`, `t k` | Terminal: list, next, previous, rename, send interrupt (`C-c`) |

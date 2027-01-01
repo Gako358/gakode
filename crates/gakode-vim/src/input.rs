@@ -56,6 +56,20 @@ fn reverse_find(kind: FindKind) -> FindKind {
     }
 }
 
+fn arrow_as_motion(key: Key) -> Key {
+    let c = match key.code {
+        KeyCode::Left => 'h',
+        KeyCode::Down => 'j',
+        KeyCode::Up => 'k',
+        KeyCode::Right => 'l',
+        _ => return key,
+    };
+    Key {
+        code: KeyCode::Char(c),
+        ..key
+    }
+}
+
 impl TextBuffer {
     pub(crate) fn handle_normal(&mut self, key: Key, page: u16) -> VimEvent {
         // The gate only looks at the first key of a command: once a command
@@ -76,6 +90,7 @@ impl TextBuffer {
         if self.awaiting != Awaiting::None {
             return self.resolve_awaiting(key, page);
         }
+        let key = arrow_as_motion(key);
 
         if let Some((op, _)) = self.op {
             if is_plain_char(&key, op_char(op)) {

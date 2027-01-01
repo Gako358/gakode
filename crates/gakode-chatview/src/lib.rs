@@ -6,6 +6,7 @@ mod markdown;
 mod prompt;
 mod transcript;
 mod view;
+mod wrap;
 
 pub use view::ChatView;
 

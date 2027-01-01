@@ -68,6 +68,10 @@ impl Harness {
         }
     }
 
+    pub fn input(&mut self, ev: InputEvent) {
+        self.with_cx(|view, cx| view.input(&ev, cx));
+    }
+
     pub fn push(&mut self, p: Push) {
         self.with_cx(|view, cx| view.push(&p, cx));
     }

@@ -8,7 +8,10 @@ use gakode_contracts::{
     Decision, FinishKind, LiveEvent, LogBody, LogRecord, Message, Overview, Part, Push,
     QuestionOption, Role, ServiceError, ToolCall, ToolDisplay, ToolResult, ToolStatus, Usage,
 };
-use gakode_core::{AttentionId, CallId, ChatId, ProjectId, TermId, TurnId};
+use gakode_core::{
+    AttentionId, CallId, ChatId, InputEvent, Mods, MouseButton, MouseKind, ProjectId, TermId,
+    TurnId,
+};
 use gakode_tui::{Action, Harness, Place};
 
 fn empty_snapshot(summary: ChatSummary) -> ChatSnapshot {
@@ -2555,5 +2558,282 @@ fn allow_all_is_shown_in_the_header_and_toggles_off_without_asking() {
             },
             ..
         }]
+    ));
+}
+
+// --- scrolling, copy and paste ---
+
+fn user_text(text: &str) -> LogRecord {
+    record(Message {
+        role: Role::User,
+        parts: vec![Part::Text { text: text.into() }],
+    })
+}
+
+fn chat_with(chat: &ChatId, texts: &[String], cols: u16, rows: u16) -> Harness {
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), cols, rows);
+    let mut snapshot = empty_snapshot(chat_summary(chat.as_str(), ChatState::Idle));
+    snapshot.records = texts.iter().map(|text| user_text(text)).collect();
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+    harness.screen();
+    harness
+}
+
+fn numbered(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("line-{i:02}")).collect()
+}
+
+fn live(harness: &mut Harness, chat: &ChatId, text: &str) {
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Live {
+            event: LiveEvent::TextDelta { text: text.into() },
+        },
+    });
+}
+
+fn mouse(harness: &mut Harness, kind: MouseKind, button: MouseButton, row: usize, col: usize) {
+    harness.input(InputEvent::Mouse {
+        kind,
+        button,
+        row: row as u16,
+        col: col as u16,
+        mods: Mods::default(),
+    });
+}
+
+fn wheel(harness: &mut Harness, kind: MouseKind) {
+    mouse(harness, kind, MouseButton::None, 3, 3);
+}
+
+fn paste(harness: &mut Harness, text: &str) {
+    harness.input(InputEvent::Paste { text: text.into() });
+}
+
+fn copied(harness: &mut Harness) -> Vec<String> {
+    harness
+        .actions()
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Clipboard { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn find(harness: &mut Harness, needle: &str) -> (usize, usize) {
+    let screen = harness.screen();
+    screen
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let byte = line.find(needle)?;
+            Some((row, line[..byte].chars().count()))
+        })
+        .unwrap_or_else(|| panic!("{needle} not on screen: {screen:?}"))
+}
+
+#[test]
+fn the_wheel_scrolls_while_writing_and_the_bottom_follows_again() {
+    let chat = ChatId::from("c-wheel");
+    let mut harness = chat_with(&chat, &numbered(40), 80, 24);
+    harness.key("i");
+    assert!(harness.screen().join("\n").contains("line-39"));
+
+    wheel(&mut harness, MouseKind::ScrollUp);
+    let scrolled = harness.screen();
+    assert!(!scrolled.join("\n").contains("line-39"));
+    live(&mut harness, &chat, "streamed");
+    assert_eq!(
+        harness.screen(),
+        scrolled,
+        "new text must not move a reader"
+    );
+
+    for _ in 0..3 {
+        wheel(&mut harness, MouseKind::ScrollDown);
+    }
+    assert!(harness.screen().join("\n").contains("streamed"));
+    live(&mut harness, &chat, "\n\nmore\n\nfinal");
+    assert!(harness.screen().join("\n").contains("final"));
+}
+
+#[test]
+fn the_wheel_at_the_top_loads_older_history() {
+    let chat = ChatId::from("c-wheel-history");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-wheel-history", ChatState::Idle));
+    snapshot.more_before = Some(100);
+    snapshot.records = vec![user_text("one"), user_text("two")];
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+    harness.requests();
+    wheel(&mut harness, MouseKind::ScrollUp);
+    assert!(matches!(
+        harness.requests().as_slice(),
+        [(_, ClientRequest::ChatHistory { before: 100, .. })]
+    ));
+}
+
+#[test]
+fn a_wrapped_message_taller_than_the_screen_can_be_read_row_by_row() {
+    let words: Vec<String> = (0..200).map(|i| format!("word{i:03}")).collect();
+    let chat = ChatId::from("c-tall");
+    for (up, down) in [("k", "j"), ("Up", "Down")] {
+        let mut harness = chat_with(&chat, &[words.join(" ")], 20, 24);
+        assert!(
+            harness.screen().join("\n").contains("word199"),
+            "the end of the message is shown first"
+        );
+        let mut seen = harness.screen().join("\n");
+        for _ in 0..150 {
+            harness.key(up);
+            seen += &harness.screen().join("\n");
+        }
+        assert!(harness.screen().join("\n").contains("word000"));
+        for word in &words {
+            assert!(seen.contains(word.as_str()), "{word} was never shown");
+        }
+        for _ in 0..150 {
+            harness.key(down);
+        }
+        assert!(harness.screen().join("\n").contains("word199"));
+        live(&mut harness, &chat, "streamed");
+        assert!(harness.screen().join("\n").contains("streamed"));
+    }
+}
+
+#[test]
+fn keys_copy_from_the_transcript_even_while_text_streams_in() {
+    let chat = ChatId::from("c-yank");
+    let mut harness = chat_with(&chat, &["alpha beta".into(), "gamma".into()], 80, 24);
+    harness.key("g g V");
+    live(&mut harness, &chat, "streamed");
+    assert!(harness.screen().join("\n").contains("VISUAL"));
+    harness.key("y");
+    let text = copied(&mut harness);
+    assert!(
+        matches!(text.as_slice(), [text] if text.contains("alpha beta") && !text.contains("gamma")),
+        "got: {text:?}"
+    );
+    harness.key("$ y i w");
+    assert_eq!(copied(&mut harness), ["beta"]);
+}
+
+#[test]
+fn copying_with_y_does_not_approve_a_pending_tool_call() {
+    let chat = ChatId::from("c-yank-approval");
+    let mut harness = chat_with(&chat, &["alpha".into()], 80, 24);
+    harness.overview(Overview {
+        attention: vec![approval_item(&chat, "edit_file")],
+        ..Default::default()
+    });
+    harness.key("V y");
+    assert!(decide_requests(harness.requests()).is_empty());
+    assert_eq!(copied(&mut harness).len(), 1);
+    harness.key("y");
+    assert_eq!(decide_requests(harness.requests()).len(), 1);
+}
+
+#[test]
+fn dragging_copies_the_text_under_the_mouse_without_its_wrapping() {
+    let chat = ChatId::from("c-drag");
+    let text = "first second third fourth fifth";
+    let mut harness = chat_with(&chat, &[text.into(), "你好 end".into()], 20, 24);
+    let (from_row, from_col) = find(&mut harness, "second");
+    let (to_row, to_col) = find(&mut harness, "fifth");
+    assert!(to_row > from_row, "the message must wrap");
+
+    mouse(
+        &mut harness,
+        MouseKind::Down,
+        MouseButton::Left,
+        from_row,
+        from_col,
+    );
+    mouse(
+        &mut harness,
+        MouseKind::Drag,
+        MouseButton::Left,
+        to_row,
+        to_col + 4,
+    );
+    mouse(
+        &mut harness,
+        MouseKind::Up,
+        MouseButton::Left,
+        to_row,
+        to_col + 4,
+    );
+    assert_eq!(copied(&mut harness), ["second third fourth fifth"]);
+
+    let (row, col) = find(&mut harness, "你");
+    mouse(
+        &mut harness,
+        MouseKind::Down,
+        MouseButton::Left,
+        row,
+        col + 2,
+    );
+    mouse(&mut harness, MouseKind::Drag, MouseButton::Left, row, 19);
+    mouse(&mut harness, MouseKind::Up, MouseButton::Left, row, 19);
+    assert_eq!(copied(&mut harness), ["好 end"]);
+
+    mouse(&mut harness, MouseKind::Down, MouseButton::Left, row, col);
+    mouse(&mut harness, MouseKind::Up, MouseButton::Left, row, col);
+    assert!(copied(&mut harness).is_empty(), "a click copies nothing");
+}
+
+#[test]
+fn a_multiline_paste_opens_the_prompt_and_grows_it_until_it_is_sent() {
+    let chat = ChatId::from("c-paste");
+    let mut harness = chat_with(&chat, &numbered(40), 80, 24);
+    paste(&mut harness, "p1\rp2\r\np3\np4\rp5\rp6");
+    let screen = harness.screen();
+    for row in ["p1", "p2", "p3", "p4", "p5", "p6"] {
+        assert!(screen.iter().any(|l| l.trim() == row), "{row}: {screen:?}");
+    }
+    assert!(screen.join("\n").contains("line-39"), "still at the bottom");
+
+    harness.key("ESC RET");
+    assert_eq!(
+        sent_chat_input(&harness.actions()),
+        Some(vec![Part::Text {
+            text: "p1\np2\np3\np4\np5\np6".into()
+        }])
+    );
+    let (title_row, _) = find(&mut harness, "NORMAL");
+    assert_eq!(title_row, 20, "the prompt shrinks back");
+
+    let long: Vec<String> = (0..50).map(|i| format!("row-{i:02}")).collect();
+    paste(&mut harness, &long.join("\r"));
+    let (title_row, _) = find(&mut harness, "NORMAL");
+    assert_eq!(title_row, 12, "at most half of the pane");
+    assert!(harness.screen().join("\n").contains("row-49"));
+}
+
+#[test]
+fn a_multiline_paste_into_a_free_text_answer_shows_every_line_and_is_sent() {
+    let chat = ChatId::from("c-paste-answer");
+    let mut harness = chat_with(&chat, &["hello".into()], 80, 24);
+    harness.overview(Overview {
+        attention: vec![question_item(&chat, "why?", Vec::new(), true)],
+        ..Default::default()
+    });
+    paste(&mut harness, "a1\ra2\ra3\ra4\ra5\ra6\ra7\ra8");
+    let screen = harness.screen();
+    for row in ["> a1", "a2", "a8"] {
+        assert!(screen.iter().any(|l| l.trim() == row), "{row}: {screen:?}");
+    }
+    harness.key("RET");
+    let answers = decide_requests(harness.requests());
+    assert!(matches!(
+        answers.as_slice(),
+        [(_, Decision::Answer { text })] if text == "a1\na2\na3\na4\na5\na6\na7\na8"
     ));
 }

@@ -1081,3 +1081,37 @@ fn a_quote_and_a_paragraph_text_objects() {
     run_on(&mut buf, "dap", 10);
     assert_eq!(buf.text(), "c\nd");
 }
+
+#[test]
+fn arrows_move_like_hjkl_and_complete_operators() {
+    let mut b = TextBuffer::new(Access::Editable);
+    b.set_text("one\ntwo\nthree");
+    for (key, line, col) in [
+        (KeyCode::Down, 1, 0),
+        (KeyCode::Right, 1, 1),
+        (KeyCode::Up, 0, 1),
+        (KeyCode::Left, 0, 0),
+    ] {
+        b.handle(plain(key), 10);
+        assert_eq!(b.cursor(), Pos { line, col });
+    }
+    b.handle(plain(KeyCode::Char('d')), 10);
+    b.handle(plain(KeyCode::Down), 10);
+    assert_eq!(b.text(), "three");
+}
+
+#[test]
+fn refreshing_the_text_keeps_the_selection_inside_the_new_text() {
+    let mut b = TextBuffer::new(Access::ReadOnly);
+    b.set_text("one\ntwo\nthree");
+    b.select(
+        gakode_vim::VimMode::Visual,
+        Pos { line: 2, col: 4 },
+        Pos { line: 0, col: 1 },
+    );
+    b.refresh_text("one\ntwo");
+    assert_eq!(
+        b.selection(),
+        Some((Pos { line: 0, col: 1 }, Pos { line: 1, col: 2 }))
+    );
+}
