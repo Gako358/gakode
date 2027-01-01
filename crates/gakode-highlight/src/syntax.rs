@@ -14,6 +14,10 @@ pub(crate) enum Class {
     Type,
     Tag,
     Attribute,
+    Number,
+    Escape,
+    Regexp,
+    Annotation,
     Inserted,
     Deleted,
 }
@@ -186,13 +190,25 @@ fn scope_has_prefix(scope: &str, prefix: &str) -> bool {
 }
 
 const CLASS_ROWS: &[(&[&str], Class)] = &[
+    (&["constant.character.escape"], Class::Escape),
+    (&["constant.numeric", "storage.type.numeric"], Class::Number),
+    (&["string.regexp", "source.regexp"], Class::Regexp),
+    (
+        &[
+            "variable.annotation",
+            "punctuation.definition.annotation",
+            "punctuation.decorator",
+        ],
+        Class::Annotation,
+    ),
     (&["comment"], Class::Comment),
     (
         &[
             "constant",
             "support.constant",
-            "storage.type.numeric",
             "variable.language",
+            "support.function",
+            "support.macro",
         ],
         Class::Constant,
     ),
@@ -204,18 +220,13 @@ const CLASS_ROWS: &[(&[&str], Class)] = &[
             "entity.name.function",
             "entity.name.macro",
             "entity.name.section",
-            "support.function",
-            "support.macro",
             "variable.function",
             "markup.heading",
         ],
         Class::Function,
     ),
     (&["entity.name.tag"], Class::Tag),
-    (
-        &["entity.other.attribute-name", "variable.annotation"],
-        Class::Attribute,
-    ),
+    (&["entity.other.attribute-name"], Class::Attribute),
     (
         &[
             "entity.name",
@@ -261,11 +272,19 @@ fn classify(stack: &[Scope]) -> Option<Class> {
         .any(|t| scope_has_prefix(t, "meta.mapping.key.json"));
     for text in texts.iter().rev() {
         match classify_one(text) {
-            Some(ClassOutcome::Class(Class::String)) if has_json_key => return Some(Class::Tag),
+            Some(ClassOutcome::Class(Class::String)) if has_json_key => {
+                return Some(Class::Attribute);
+            }
             Some(ClassOutcome::Class(class)) => return Some(class),
-            Some(ClassOutcome::Stop) => return None,
+            Some(ClassOutcome::Stop) => break,
             None => continue,
         }
+    }
+    if texts
+        .last()
+        .is_some_and(|t| scope_has_prefix(t, "punctuation"))
+    {
+        return Some(Class::Operator);
     }
     None
 }
@@ -304,6 +323,99 @@ mod tests {
             Some("JavaScript")
         );
         assert_eq!(resolve_fence("golang").map(|s| s.name.as_str()), Some("Go"));
+    }
+
+    fn classes_for(lang: &str, line: &str) -> Vec<Class> {
+        let syntax = syntax_set()
+            .find_syntax_by_token(lang)
+            .unwrap_or_else(|| panic!("no bundled syntax for {lang:?}"));
+        let (mut state, mut stack) = new_state(syntax);
+        let runs = parse_line(&mut state, &mut stack, syntax, line).unwrap_or_default();
+        runs.into_iter().map(|r| r.class).collect()
+    }
+
+    #[test]
+    fn highlight_engine_classifies_escape_sequences() {
+        assert!(classes_for("rust", r#"let s = "a\nb";"#).contains(&Class::Escape));
+        assert!(classes_for("json", r#"{"a": "x\ny"}"#).contains(&Class::Escape));
+    }
+
+    #[test]
+    fn highlight_engine_classifies_numbers() {
+        assert!(classes_for("js", "let x = 42;").contains(&Class::Number));
+        assert!(classes_for("scala", "val x = 42").contains(&Class::Number));
+    }
+
+    #[test]
+    fn highlight_engine_classifies_regular_expressions() {
+        // `two-face`'s bundled Scala and Python grammars do not scope a regex-flavoured
+        // string (`"abc".r`, `re.compile(r"abc")`) as `string.regexp`/`source.regexp`; only
+        // JavaScript's real regex literal syntax does among the required languages.
+        assert!(classes_for("js", "let r = /abc/gi;").contains(&Class::Regexp));
+    }
+
+    #[test]
+    fn highlight_engine_classifies_annotations() {
+        assert!(classes_for("python", "@staticmethod").contains(&Class::Annotation));
+        assert!(classes_for("scala", "@deprecated").contains(&Class::Annotation));
+    }
+
+    fn class_at(lang: &str, line: &str, needle: &str) -> Option<Class> {
+        let syntax = syntax_set()
+            .find_syntax_by_token(lang)
+            .unwrap_or_else(|| panic!("no bundled syntax for {lang:?}"));
+        let (mut state, mut stack) = new_state(syntax);
+        let runs = parse_line(&mut state, &mut stack, syntax, line).expect("line parses");
+        let at = line.find(needle).expect("needle is in the line");
+        runs.iter()
+            .find(|r| r.start <= at && at < r.end)
+            .map(|r| r.class)
+    }
+
+    #[test]
+    fn highlight_engine_classifies_punctuation_as_operator() {
+        for lang in ["rust", "js"] {
+            for needle in ["(", ",", ")", ";"] {
+                assert_eq!(
+                    class_at(lang, "foo(a, b);", needle),
+                    Some(Class::Operator),
+                    "{needle:?} in {lang}"
+                );
+            }
+            assert_eq!(class_at(lang, "foo(a, b);", "a"), None, "{lang}");
+        }
+    }
+
+    #[test]
+    fn highlight_engine_punctuation_keeps_an_enclosing_class() {
+        for needle in ["\"", "(y", ", z", ");\""] {
+            assert_eq!(
+                class_at("rust", r#"foo("x(y, z);");"#, needle),
+                Some(Class::String),
+                "{needle:?}"
+            );
+        }
+        for needle in ["//", "(a", ", b", ");"] {
+            assert_eq!(
+                class_at("rust", "// foo(a, b);", needle),
+                Some(Class::Comment),
+                "{needle:?}"
+            );
+        }
+        assert_eq!(
+            class_at("python", "@staticmethod", "@"),
+            Some(Class::Annotation)
+        );
+        assert_eq!(
+            class_at("json", r#"{"a": "b"}"#, "\"a"),
+            Some(Class::Attribute)
+        );
+    }
+
+    #[test]
+    fn highlight_engine_json_keys_classify_as_attribute() {
+        assert!(classes_for("json", r#"{"a": "b"}"#).contains(&Class::Attribute));
+        assert!(!classes_for("json", r#"{"a": "b"}"#).contains(&Class::Tag));
     }
 
     #[test]

@@ -16,8 +16,10 @@ use gakode_contracts::{
     LogRecord, NewChat, NoticeLevel, Part, Push, QuestionOption, ServiceError, TermKind, TermOpen,
     ToolContent, ToolDisplay, ToolStatus,
 };
-use gakode_core::{AttentionId, CallId, ChatId, InputEvent, Key, KeyCode, Mods, ProjectId, TermId};
-use gakode_highlight::{UnifiedRow, code_spans, extend_tint, unified_line, unified_rows};
+use gakode_core::{
+    AttentionId, CallId, ChatId, InputEvent, Key, KeyCode, Mods, MouseKind, ProjectId, TermId,
+};
+use gakode_highlight::{UnifiedRow, extend_tint, unified_line, unified_rows};
 use gakode_tui::{
     Action, Capture, Cx, Handled, PickItem, Place, RenderCx, Theme, Then, View, ViewSpec,
 };
@@ -27,10 +29,12 @@ use crate::attachment::{PendingImageState, Prepared, Raster, Source, prepare};
 use crate::attention::{AttentionState, QuestionState};
 use crate::keys::{ctrl_only, no_ctrl_alt_logo, no_mods};
 use crate::markdown::Paint;
+use crate::paint;
 use crate::prompt::Prompt;
 use crate::transcript::{self, ImageKey, LineKind, TLine};
 use crate::wrap;
 
+mod complete;
 mod scroll;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,6 +159,8 @@ pub struct ChatView {
     enlarged: Option<ImageKey>,
     pending_send: Option<PendingSend>,
     approval_diff: Vec<UnifiedRow>,
+    completion: Option<complete::Completion>,
+    pending_files: Option<complete::PendingFiles>,
     #[cfg(test)]
     committed_rebuilds: usize,
 }
@@ -209,6 +215,8 @@ impl ChatView {
             enlarged: None,
             pending_send: None,
             approval_diff: Vec::new(),
+            completion: None,
+            pending_files: None,
             #[cfg(test)]
             committed_rebuilds: 0,
         }
@@ -861,6 +869,19 @@ impl ChatView {
         });
     }
 
+    /// Also used by `/profile`. `pick_profile` reaches this through `message()` (not a direct
+    /// `Action::Request`) so a response of `ServiceError::EngineChange` can be caught and
+    /// turned into a new-chat offer; `run_builtin` calls it directly.
+    fn set_profile(&mut self, profile: String, cx: &mut Cx) {
+        let tag = cx.request(ClientRequest::ChatUpdate {
+            chat: self.chat.clone(),
+            change: ChatChange::Profile {
+                profile: profile.clone(),
+            },
+        });
+        self.pending_profile = Some((tag, profile));
+    }
+
     fn pick_profile(&mut self, cx: &mut Cx) {
         let items = cx
             .catalog()
@@ -998,34 +1019,6 @@ impl ChatView {
         self.pending_add_file = Some((tag, path));
     }
 
-    fn show_command_completions(&mut self, cx: &mut Cx) {
-        let text = self.prompt.buffer.text();
-        let Some(typed) = text.strip_prefix('/') else {
-            return;
-        };
-        let typed = typed.to_string();
-        let items: Vec<PickItem> = cx
-            .catalog()
-            .commands
-            .iter()
-            .filter(|c| c.name.starts_with(&typed))
-            .map(|c| PickItem {
-                label: format!("/{}", c.name),
-                detail: c.description.clone(),
-                actions: vec![Action::Message {
-                    value: serde_json::json!({ "set_prompt_text": format!("/{} ", c.name) }),
-                }],
-            })
-            .collect();
-        if items.is_empty() {
-            return;
-        }
-        cx.act(Action::Pick {
-            title: "Commands".into(),
-            items,
-        });
-    }
-
     /// Blocks submission while a staged image is still loading or failed, so a send can
     /// never go out silently missing the image the user believes is attached.
     fn can_submit(&self) -> bool {
@@ -1036,6 +1029,9 @@ impl ChatView {
     }
 
     fn send_prompt(&mut self, cx: &mut Cx) {
+        if self.run_builtin(cx) {
+            return;
+        }
         if self.pending_send.is_some() {
             cx.act(Action::Notice {
                 level: NoticeLevel::Warn,
@@ -1343,6 +1339,11 @@ impl ChatView {
     }
 
     fn handle_prompt_key(&mut self, key: Key, cx: &mut Cx) -> Handled {
+        if let Some(handled) = self.completion_key(&key, cx) {
+            self.prompt.pending_ctrl_c = false;
+            self.prompt.pending_ctrl_x = false;
+            return handled;
+        }
         if ctrl_only(&key.mods) {
             match &key.code {
                 KeyCode::Enter => {
@@ -1374,13 +1375,6 @@ impl ChatView {
         self.prompt.pending_ctrl_x = false;
         if matches!(&key.code, KeyCode::Esc) && self.prompt.buffer.mode() == VimMode::Normal {
             self.editing = false;
-            return Handled::Yes;
-        }
-        if matches!(&key.code, KeyCode::Tab)
-            && no_mods(&key.mods)
-            && self.prompt.buffer.text().starts_with('/')
-        {
-            self.show_command_completions(cx);
             return Handled::Yes;
         }
         if no_mods(&key.mods) && matches!(&key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -1604,63 +1598,6 @@ impl ChatView {
         Widget::render(Paragraph::new(Line::from(spans)), area, buf);
     }
 
-    fn styled_line(line: &TLine, theme: &Theme) -> Line<'static> {
-        let color = match line.kind {
-            LineKind::User => theme.white,
-            LineKind::Assistant => theme.fg,
-            LineKind::ToolFold | LineKind::ToolBody => theme.muted,
-            LineKind::Notice => theme.yellow,
-            LineKind::Divider => theme.blue,
-        };
-        let base = Style::default().fg(color);
-        match &line.paint {
-            Paint::Plain => Line::from(Span::styled(line.text.clone(), base)),
-            Paint::Code { start, line: code } => match line.text.get(*start..) {
-                Some(rest) => {
-                    let mut spans = Vec::new();
-                    if *start > 0 {
-                        spans.push(Span::styled(line.text[..*start].to_string(), base));
-                    }
-                    spans.extend(code_spans(rest, Some(code), base, theme));
-                    Line::from(spans)
-                }
-                None => Line::from(Span::styled(line.text.clone(), base)),
-            },
-            Paint::Inline(ranges) => {
-                let accent = Style::default().fg(theme.cyan);
-                let mut spans = Vec::new();
-                let mut pos = 0usize;
-                let mut valid = true;
-                for r in ranges {
-                    let (Some(gap), Some(piece)) =
-                        (line.text.get(pos..r.start), line.text.get(r.start..r.end))
-                    else {
-                        valid = false;
-                        break;
-                    };
-                    if !gap.is_empty() {
-                        spans.push(Span::styled(gap.to_string(), base));
-                    }
-                    spans.push(Span::styled(piece.to_string(), accent));
-                    pos = r.end;
-                }
-                match (valid, line.text.get(pos..)) {
-                    (true, Some(rest)) => {
-                        if !rest.is_empty() {
-                            spans.push(Span::styled(rest.to_string(), base));
-                        }
-                        Line::from(spans)
-                    }
-                    _ => Line::from(Span::styled(line.text.clone(), base)),
-                }
-            }
-            Paint::Diff(row) => {
-                let raw = line.text.strip_prefix("  ").unwrap_or(&line.text);
-                unified_line("  ", raw, row, theme)
-            }
-        }
-    }
-
     /// Draws the visible part of the transcript and returns the cell its cursor is in.
     fn render_transcript(&self, area: Rect, buf: &mut Buffer, theme: &Theme) -> Option<(u16, u16)> {
         let color_ok = color_capable();
@@ -1677,7 +1614,7 @@ impl ChatView {
             }
             let symbols: Vec<&str> = graphemes(&line.text).collect();
             let starts = wrap::row_starts(&line.text, area.width);
-            let styles = wrap::styles(&line.text, &Self::styled_line(line, theme));
+            let styles = wrap::styles(&line.text, &paint::styled_line(line, theme));
             let first = if index == top.line { top.row } else { 0 };
             for (row, start) in starts.iter().copied().enumerate().skip(first) {
                 if y >= area.bottom() {
@@ -2419,6 +2356,7 @@ impl View for ChatView {
         match ev {
             InputEvent::Key { key } => self.handle_key(*key, cx),
             InputEvent::Paste { text } => {
+                self.close_completion();
                 self.handle_paste(text, cx);
                 Handled::Yes
             }
@@ -2428,12 +2366,19 @@ impl View for ChatView {
                 row,
                 col,
                 ..
-            } => self.handle_mouse(*kind, *button, *row, *col, cx),
+            } => {
+                // The wheel leaves the list open; only a click closes it.
+                if matches!(kind, MouseKind::Down) {
+                    self.close_completion();
+                }
+                self.handle_mouse(*kind, *button, *row, *col, cx)
+            }
             _ => Handled::No,
         }
     }
 
     fn command(&mut self, id: &str, cx: &mut Cx) -> Handled {
+        self.close_completion();
         match id {
             "chat.stop" => self.stop_turn(cx),
             "chat.toggle-window" => cx.act(Action::CloseWindow),
@@ -2470,10 +2415,6 @@ impl View for ChatView {
             self.apply_area(cols, rows);
             return;
         }
-        if let Some(text) = value.get("set_prompt_text").and_then(|v| v.as_str()) {
-            self.prompt.buffer.set_text(text);
-            return;
-        }
         if let Some(path) = value.get("add_file").and_then(|v| v.as_str()) {
             self.request_add_file(cx, path.to_string());
             return;
@@ -2483,14 +2424,7 @@ impl View for ChatView {
             return;
         }
         if let Some(profile) = value.get("set_profile").and_then(|v| v.as_str()) {
-            let profile = profile.to_string();
-            let tag = cx.request(ClientRequest::ChatUpdate {
-                chat: self.chat.clone(),
-                change: ChatChange::Profile {
-                    profile: profile.clone(),
-                },
-            });
-            self.pending_profile = Some((tag, profile));
+            self.set_profile(profile.to_string(), cx);
         }
     }
 
@@ -2621,6 +2555,10 @@ impl View for ChatView {
             }
             return;
         }
+        if self.pending_files.as_ref().map(|pending| pending.tag) == Some(tag) {
+            self.files_response(result, cx);
+            return;
+        }
         if Some(tag) == self.history_tag {
             self.history_tag = None;
             match result {
@@ -2746,6 +2684,22 @@ impl View for ChatView {
             Some(item) if matches!(&item.body, AttentionBody::Question { allow_freeform: true, .. })
         );
         let cursor = self.render_prompt(prompt_area, buf, cx, question_free_text, wrapped_prompt);
+        if cx.focused {
+            // `CompletionList::render` draws at the bottom of the rect it is given; when the
+            // transcript itself has no rows, anchor to everything above the prompt instead
+            // (an empty transcript rect would make it draw nothing at all).
+            let above = if transcript_area.height == 0 {
+                Rect::new(
+                    area.x,
+                    area.y,
+                    area.width,
+                    prompt_area.y.saturating_sub(area.y),
+                )
+            } else {
+                transcript_area
+            };
+            self.render_completion(above, buf, cx.theme);
+        }
         // RET-enlarge paints fitted to the whole pane, over the chat just drawn above; it
         // never replaces this `render()`'s normal output, only overlays it for this frame.
         if let Some(key) = self.enlarged {
@@ -3509,10 +3463,10 @@ mod tests {
         // overlap test and every later line is coloured as the line before it: the
         // comment renders with no colour at all, and the keyword renders as a comment.
         let comment_row = find_row(&buf, area, "// c");
-        assert_eq!(cell_at(&buf, area, comment_row, "/").fg, theme.muted);
+        assert_eq!(cell_at(&buf, area, comment_row, "/").fg, theme.comment);
 
         let keyword_row = find_row(&buf, area, "fn main");
-        assert_eq!(cell_at(&buf, area, keyword_row, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, keyword_row, "fn").fg, theme.keyword);
     }
 
     #[test]
@@ -3529,7 +3483,7 @@ mod tests {
         view.render_transcript(area, &mut buf, &theme);
 
         let keyword_row = find_row(&buf, area, "fn main");
-        assert_eq!(cell_at(&buf, area, keyword_row, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, keyword_row, "fn").fg, theme.keyword);
     }
 
     #[test]
@@ -3545,9 +3499,9 @@ mod tests {
         let mut buf = Buffer::empty(area);
         view.render_transcript(area, &mut buf, &theme);
         let row_one = find_row(&buf, area, "fn one");
-        assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.keyword);
         let row_two = find_row(&buf, area, "fn two");
-        assert_eq!(cell_at(&buf, area, row_two, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, row_two, "fn").fg, theme.keyword);
 
         view.apply_live_push(&LiveEvent::TextDelta {
             text: "fn three() {}\n```".into(),
@@ -3559,7 +3513,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         view.render_transcript(area, &mut buf, &theme);
         let row_one = find_row(&buf, area, "fn one");
-        assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.keyword);
     }
 
     #[test]
@@ -3575,7 +3529,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         view.render_transcript(area, &mut buf, &theme);
         let row = find_row(&buf, area, "fn one");
-        assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.keyword);
 
         view.snapshot = Some(snapshot(&chat, Vec::new()));
         view.apply_record_push(&record(
@@ -3595,7 +3549,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         view.render_transcript(area, &mut buf, &theme);
         let row = find_row(&buf, area, "fn one");
-        assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.keyword);
     }
 
     #[test]
@@ -3701,7 +3655,7 @@ mod tests {
         view.render_transcript(area, &mut buf, &theme);
 
         let labelled_row = find_row(&buf, area, "fn main");
-        assert_eq!(cell_at(&buf, area, labelled_row, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, labelled_row, "fn").fg, theme.keyword);
 
         let unlabelled_row = find_row(&buf, area, "fn plain");
         assert_eq!(cell_at(&buf, area, unlabelled_row, "fn").fg, theme.fg);
@@ -3724,8 +3678,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::single_range_in_vec_init)]
     fn highlight_chat_render_transcript_falls_back_to_plain_on_an_invalid_range() {
+        use gakode_highlight::{Mark, ProseRole};
+
         let mut view = ChatView::new(ChatId::new());
         view.apply_live_push(&LiveEvent::TextDelta {
             text: "```rust\nfn f() {}\n```".into(),
@@ -3746,7 +3701,10 @@ mod tests {
                     line: code_line,
                 },
             ),
-            plain_tline("hi", Paint::Inline(vec![10..12])),
+            plain_tline(
+                "hi",
+                Paint::Marks(vec![(10..12, Mark::new(ProseRole::Path))]),
+            ),
         ];
 
         let theme = Theme::default();
@@ -3756,6 +3714,50 @@ mod tests {
 
         assert!(buf_text_row(&buf, area, 0).contains("short"));
         assert!(buf_text_row(&buf, area, 1).contains("hi"));
+    }
+
+    #[test]
+    fn highlight_chat_prose_gives_each_kind_of_text_its_own_colour() {
+        let chat = ChatId::from("c-highlight-prose");
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![record(
+                1,
+                LogBody::Message {
+                    turn: gakode_core::TurnId::new(),
+                    message: Message {
+                        role: Role::Assistant,
+                        parts: vec![Part::Text {
+                            text: "see \"hello\" at src/main.rs and `code` now plain".into(),
+                        }],
+                    },
+                },
+            )],
+        ));
+        view.rebuild_transcript();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        let row = find_row(&buf, area, "hello");
+        let quoted = cell_at(&buf, area, row, "hello").fg;
+        let path = cell_at(&buf, area, row, "src/main.rs").fg;
+        let code = cell_at(&buf, area, row, "code").fg;
+        let plain = cell_at(&buf, area, row, "plain").fg;
+
+        assert_eq!(quoted, theme.quoted_string);
+        assert_eq!(path, theme.path);
+        assert_eq!(code, theme.inline_code);
+        assert_eq!(plain, theme.fg);
+        assert_ne!(quoted, path);
+        assert_ne!(quoted, code);
+        assert_ne!(quoted, plain);
+        assert_ne!(path, code);
+        assert_ne!(path, plain);
+        assert_ne!(code, plain);
     }
 
     #[test]
@@ -3883,12 +3885,12 @@ mod tests {
 
         let added_row = find_row(&buf, area, "+fn main");
         assert_eq!(cell_at(&buf, area, added_row, "+").fg, theme.green);
-        assert_eq!(cell_at(&buf, area, added_row, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, added_row, "fn").fg, theme.keyword);
         assert_eq!(last_column_bg(&buf, area, added_row), theme.diff_added_bg);
 
         let removed_row = find_row(&buf, area, "-let x");
         assert_eq!(cell_at(&buf, area, removed_row, "-").fg, theme.red);
-        assert_eq!(cell_at(&buf, area, removed_row, "let").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, removed_row, "let").fg, theme.keyword);
         assert_eq!(
             last_column_bg(&buf, area, removed_row),
             theme.diff_removed_bg
@@ -4013,12 +4015,12 @@ mod tests {
 
         let added_row = find_row(&buf, area, "+fn main");
         assert_eq!(cell_at(&buf, area, added_row, "+").fg, theme.green);
-        assert_eq!(cell_at(&buf, area, added_row, "fn").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, added_row, "fn").fg, theme.keyword);
         assert_eq!(last_column_bg(&buf, area, added_row), theme.diff_added_bg);
 
         let removed_row = find_row(&buf, area, "-let x");
         assert_eq!(cell_at(&buf, area, removed_row, "-").fg, theme.red);
-        assert_eq!(cell_at(&buf, area, removed_row, "let").fg, theme.purple);
+        assert_eq!(cell_at(&buf, area, removed_row, "let").fg, theme.keyword);
         assert_eq!(
             last_column_bg(&buf, area, removed_row),
             theme.diff_removed_bg

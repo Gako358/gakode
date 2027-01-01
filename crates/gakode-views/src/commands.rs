@@ -328,9 +328,8 @@ fn open_discover(cx: &mut Cx) {
 }
 
 fn add_directory(cx: &mut Cx) {
-    cx.act(Action::Prompt {
+    cx.act(Action::DirectoryPrompt {
         label: "Add project directory (absolute path)".into(),
-        initial: String::new(),
         run: Box::new(|text| {
             vec![Action::Request {
                 req: ClientRequest::ProjectOpen {

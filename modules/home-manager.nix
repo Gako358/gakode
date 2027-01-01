@@ -401,34 +401,49 @@ let
     exec ${cfg.jail.package}/bin/gakode-jail-launch --config ${jailConfigJson} "$@"
   '';
 
-  finalConfig = effectiveSettings // {
-    schemaVersion = 1;
-    agentsFile = "${../assets/AGENTS.md}";
-    agentsFileJailed = "${agentsFileJailed}";
-    agentsFileUnjailed = "${../assets/AGENTS-unjailed.md}";
-    agentsDirs = [ "${../assets/agents}" ] ++ cfg.extraAgentsDirs;
-    skillsDirs = [ "${../assets/skills}" ] ++ cfg.extraSkillsDirs;
-    commandsDirs = cfg.extraCommandsDirs;
-    worker = "${wrappedWorker}/bin/gakode-worker";
-    jail = {
-      launcher = if cfg.jail.enable then "${jailLauncher}" else null;
-      inherit (cfg.jail) enable;
+  color =
+    description:
+    lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "#[0-9a-fA-F]{6}");
+      default = null;
+      inherit description;
     };
-    providers = defaultProviders;
-    models = { };
-    notes = {
-      inherit (cfg.notes) enable directory;
-    };
-    mugge = {
-      inherit (cfg.mugge) enable;
-    };
-    inherit (cfg)
-      defaultProfile
-      reviewStandardsFile
-      profiles
-      projects
-      ;
-  };
+
+  # An older running daemon (systemd's keep-old switch) rejects an unknown
+  # `theme` key, so it is written only when at least one colour is set.
+  themeColors = lib.filterAttrs (_: v: v != null) cfg.theme;
+
+  finalConfig =
+    effectiveSettings
+    // {
+      schemaVersion = 1;
+      agentsFile = "${../assets/AGENTS.md}";
+      agentsFileJailed = "${agentsFileJailed}";
+      agentsFileUnjailed = "${../assets/AGENTS-unjailed.md}";
+      agentsDirs = [ "${../assets/agents}" ] ++ cfg.extraAgentsDirs;
+      skillsDirs = [ "${../assets/skills}" ] ++ cfg.extraSkillsDirs;
+      commandsDirs = cfg.extraCommandsDirs;
+      worker = "${wrappedWorker}/bin/gakode-worker";
+      jail = {
+        launcher = if cfg.jail.enable then "${jailLauncher}" else null;
+        inherit (cfg.jail) enable;
+      };
+      providers = defaultProviders;
+      models = { };
+      notes = {
+        inherit (cfg.notes) enable directory;
+      };
+      mugge = {
+        inherit (cfg.mugge) enable;
+      };
+      inherit (cfg)
+        defaultProfile
+        reviewStandardsFile
+        profiles
+        projects
+        ;
+    }
+    // lib.optionalAttrs (themeColors != { }) { theme = themeColors; };
 in
 {
   options.programs.gakode = {
@@ -483,6 +498,50 @@ in
         default = true;
         description = "Whether mugge chat commands are enabled.";
       };
+    };
+
+    theme = lib.mapAttrs (_: color) {
+      background = "Main background colour, painted only when set (also terminal panes, floats and the enlarged image).";
+      backgroundAlt = "Background of the top and bottom bars, pickers, dialogs, terminal scrollback and the completion list.";
+      line = "Background of the selected row in most lists, including the completion list, and of the input row in prompts.";
+      gray = "Colour of unfocused borders and background of selected chat text.";
+      muted = "Colour of secondary and dimmed text, such as help lines and tool output.";
+      foreground = "Main text colour.";
+      white = "Colour of your own chat messages, titles and selected items.";
+      cyan = "Base cyan accent colour.";
+      blue = "Base blue accent colour.";
+      lightBlue = "Base light blue accent colour.";
+      red = "Base red accent colour.";
+      coral = "Base coral accent colour.";
+      yellow = "Base yellow accent colour.";
+      green = "Base green accent colour.";
+      purple = "Base purple accent colour.";
+      diffAddedBackground = "Background of added lines in a diff.";
+      diffRemovedBackground = "Background of removed lines in a diff.";
+      keyword = "Colour of keywords in code blocks and diffs.";
+      string = "Colour of string literals in code blocks and diffs.";
+      comment = "Colour of comments in code blocks and diffs.";
+      number = "Colour of numeric literals in code blocks and diffs.";
+      constant = "Colour of named constants in code blocks and diffs.";
+      function = "Colour of function and macro names in code blocks and diffs.";
+      type = "Colour of type names in code blocks and diffs.";
+      operator = "Colour of operators in code blocks and diffs.";
+      escape = "Colour of escape sequences in code blocks and diffs.";
+      regexp = "Colour of regular expression literals in code blocks and diffs.";
+      tag = "Colour of markup tags in code blocks and diffs.";
+      attribute = "Colour of markup and tag attributes in code blocks and diffs.";
+      annotation = "Colour of decorators and annotations in code blocks and diffs.";
+      heading = "Colour of headings in chat prose.";
+      strong = "Colour of bold text in chat prose.";
+      emphasis = "Colour of italic text in chat prose.";
+      link = "Colour of links in chat prose.";
+      inlineCode = "Colour of inline code in chat prose.";
+      quote = "Colour of block quotes in chat prose.";
+      listMarker = "Colour of list markers in chat prose.";
+      quotedString = "Colour of \"quoted strings\" in chat prose.";
+      path = "Colour of file paths in chat prose.";
+      proseNumber = "Colour of numbers in chat prose.";
+      command = "Colour of built-in /commands in chat prose.";
     };
 
     extraAgentsDirs = lib.mkOption {

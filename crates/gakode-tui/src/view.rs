@@ -111,6 +111,11 @@ pub enum Action {
         initial: String,
         run: Box<dyn FnOnce(String) -> Vec<Action> + Send>,
     },
+    /// Like `Prompt`, but TAB completes directory paths.
+    DirectoryPrompt {
+        label: String,
+        run: Box<dyn FnOnce(String) -> Vec<Action> + Send>,
+    },
     Confirm {
         text: String,
         yes: Vec<Action>,

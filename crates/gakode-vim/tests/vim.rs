@@ -1115,3 +1115,45 @@ fn refreshing_the_text_keeps_the_selection_inside_the_new_text() {
         Some((Pos { line: 0, col: 1 }, Pos { line: 1, col: 2 }))
     );
 }
+
+#[test]
+fn replace_before_cursor_handles_multi_byte_graphemes() {
+    let mut buf = TextBuffer::new(Access::Editable);
+    buf.set_text("");
+    run_on(&mut buf, "icafé🙂", 10);
+    buf.replace_before_cursor(2, "X");
+    assert_eq!(buf.text(), "cafX");
+    assert_eq!(buf.cursor(), Pos { line: 0, col: 4 });
+}
+
+#[test]
+fn replace_before_cursor_clamps_at_the_start_of_the_line() {
+    let mut buf = TextBuffer::new(Access::Editable);
+    buf.set_text("");
+    run_on(&mut buf, "iab", 10);
+    buf.replace_before_cursor(10, "X");
+    assert_eq!(buf.text(), "X");
+    assert_eq!(buf.cursor(), Pos { line: 0, col: 1 });
+}
+
+#[test]
+fn replace_before_cursor_is_a_no_op_outside_insert_mode() {
+    let mut buf = TextBuffer::new(Access::Editable);
+    buf.set_text("hello");
+    buf.set_cursor(Pos { line: 0, col: 4 });
+    buf.replace_before_cursor(2, "X");
+    assert_eq!(buf.text(), "hello");
+}
+
+#[test]
+fn undo_after_typing_and_a_completion_reverts_both_together() {
+    let mut buf = TextBuffer::new(Access::Editable);
+    buf.set_text("");
+    run_on(&mut buf, "i/ag", 10);
+    buf.replace_before_cursor(3, "/agent ");
+    run_on(&mut buf, "<Esc>", 10);
+    assert_eq!(buf.text(), "/agent ");
+    let event = run_on(&mut buf, "u", 10);
+    assert_eq!(event, VimEvent::Changed);
+    assert_eq!(buf.text(), "");
+}

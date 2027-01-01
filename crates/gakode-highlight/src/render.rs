@@ -17,15 +17,19 @@ fn expand_tabs(text: &str) -> String {
 
 fn class_color(class: Class, theme: &Theme) -> ratatui::style::Color {
     match class {
-        Class::Comment => theme.muted,
-        Class::Keyword => theme.purple,
-        Class::Operator => theme.cyan,
-        Class::String => theme.green,
-        Class::Constant => theme.coral,
-        Class::Function => theme.blue,
-        Class::Type => theme.yellow,
-        Class::Tag => theme.red,
-        Class::Attribute => theme.light_blue,
+        Class::Comment => theme.comment,
+        Class::Keyword => theme.keyword,
+        Class::Operator => theme.operator,
+        Class::String => theme.string,
+        Class::Constant => theme.constant,
+        Class::Function => theme.function,
+        Class::Type => theme.type_,
+        Class::Tag => theme.tag,
+        Class::Attribute => theme.attribute,
+        Class::Number => theme.number,
+        Class::Escape => theme.escape,
+        Class::Regexp => theme.regexp,
+        Class::Annotation => theme.annotation,
         Class::Inserted => theme.green,
         Class::Deleted => theme.red,
     }

@@ -1809,7 +1809,7 @@ mod tests {
                 if a.as_deref() == Some("f") && b.as_deref() == Some("n") {
                     let cell = buf.cell((x, y)).expect("cell exists");
                     assert_eq!(
-                        cell.fg, theme.purple,
+                        cell.fg, theme.keyword,
                         "unselected row keeps its syntax colour"
                     );
                     found = true;

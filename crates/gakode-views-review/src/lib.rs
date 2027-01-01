@@ -1384,7 +1384,7 @@ mod tests {
         let (fx, fy) = find_cell("fn").expect("the added line's fn keyword must be rendered");
         let fn_cell = buf.cell((fx, fy)).expect("cell exists");
         assert_eq!(
-            fn_cell.fg, theme.purple,
+            fn_cell.fg, theme.keyword,
             "keyword colour on the selected row"
         );
         assert_eq!(
@@ -1405,7 +1405,7 @@ mod tests {
         assert_ne!((lx, ly), (fx, fy));
         let let_cell = buf.cell((lx, ly)).expect("cell exists");
         assert_eq!(
-            let_cell.fg, theme.purple,
+            let_cell.fg, theme.keyword,
             "an unselected row keeps its syntax colour too"
         );
     }

@@ -958,11 +958,11 @@ mod tests {
             .expect("expected the user line");
         assert_eq!(line.text, "> see code here");
         match &line.paint {
-            Paint::Inline(ranges) => {
-                assert_eq!(ranges.len(), 1);
-                assert_eq!(&line.text[ranges[0].clone()], "code");
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(&line.text[marks[0].0.clone()], "code");
             }
-            other => panic!("expected inline paint, got {other:?}"),
+            other => panic!("expected marked paint, got {other:?}"),
         }
     }
 

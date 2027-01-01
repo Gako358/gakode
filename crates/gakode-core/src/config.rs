@@ -35,6 +35,7 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub notes: Option<NotesConfig>,
     pub mugge: Option<MuggeConfig>,
+    pub theme: Option<ThemeConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -235,6 +236,105 @@ pub struct NotesConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MuggeConfig {
     pub enable: bool,
+}
+
+/// An "#rrggbb" colour: '#' plus 6 ASCII hex digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HexColor(pub u8, pub u8, pub u8);
+
+#[derive(Debug, Error)]
+#[error("invalid hex color: {0}")]
+pub struct ParseHexColorError(pub String);
+
+impl fmt::Display for HexColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.0, self.1, self.2)
+    }
+}
+
+impl FromStr for HexColor {
+    type Err = ParseHexColorError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = s.as_bytes();
+        if bytes.len() != 7 || bytes[0] != b'#' || !bytes[1..7].iter().all(u8::is_ascii_hexdigit) {
+            return Err(ParseHexColorError(s.to_string()));
+        }
+        let hex = &s[1..7];
+        let invalid = || ParseHexColorError(s.to_string());
+        let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| invalid())?;
+        let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| invalid())?;
+        let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| invalid())?;
+        Ok(HexColor(r, g, b))
+    }
+}
+
+impl Serialize for HexColor {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for HexColor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// The theme options, 41 of them: base colours, code roles and chat roles (IF-THEME-01).
+/// A role left unset follows its base colour until it is set itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct ThemeConfig {
+    pub background: Option<HexColor>,
+    pub background_alt: Option<HexColor>,
+    pub line: Option<HexColor>,
+    pub gray: Option<HexColor>,
+    pub muted: Option<HexColor>,
+    pub foreground: Option<HexColor>,
+    pub white: Option<HexColor>,
+    pub cyan: Option<HexColor>,
+    pub blue: Option<HexColor>,
+    pub light_blue: Option<HexColor>,
+    pub red: Option<HexColor>,
+    pub coral: Option<HexColor>,
+    pub yellow: Option<HexColor>,
+    pub green: Option<HexColor>,
+    pub purple: Option<HexColor>,
+    pub diff_added_background: Option<HexColor>,
+    pub diff_removed_background: Option<HexColor>,
+    pub keyword: Option<HexColor>,
+    pub string: Option<HexColor>,
+    pub comment: Option<HexColor>,
+    pub number: Option<HexColor>,
+    pub constant: Option<HexColor>,
+    pub function: Option<HexColor>,
+    #[serde(rename = "type")]
+    pub type_: Option<HexColor>,
+    pub operator: Option<HexColor>,
+    pub escape: Option<HexColor>,
+    pub regexp: Option<HexColor>,
+    pub tag: Option<HexColor>,
+    pub attribute: Option<HexColor>,
+    pub annotation: Option<HexColor>,
+    pub heading: Option<HexColor>,
+    pub strong: Option<HexColor>,
+    pub emphasis: Option<HexColor>,
+    pub link: Option<HexColor>,
+    pub inline_code: Option<HexColor>,
+    pub quote: Option<HexColor>,
+    pub list_marker: Option<HexColor>,
+    pub quoted_string: Option<HexColor>,
+    pub path: Option<HexColor>,
+    pub prose_number: Option<HexColor>,
+    pub command: Option<HexColor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -481,6 +581,7 @@ mod tests {
             },
             notes: None,
             mugge: None,
+            theme: None,
         }
     }
 

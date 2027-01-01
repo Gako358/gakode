@@ -11,7 +11,7 @@ use gakode_contracts::{
 use gakode_core::{ChatId, InputEvent, Key, Mods, MouseButton, MouseKind, ProjectId};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Direction, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -270,6 +270,10 @@ impl App {
 
     pub fn catalog(&mut self, c: Catalog) {
         self.catalog = c;
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     pub fn exit(&self) -> Option<&Exit> {
@@ -878,6 +882,9 @@ impl App {
                 initial,
                 run,
             } => self.push_float(Box::new(PromptView::new(label, initial, run))),
+            Action::DirectoryPrompt { label, run } => {
+                self.push_float(Box::new(PromptView::with_directories(label, run)))
+            }
             Action::Confirm { text, yes } => self.push_float(Box::new(ConfirmView::new(text, yes))),
             Action::Request { req, then } => {
                 let tag = self.next_tag;
@@ -1190,6 +1197,20 @@ impl App {
             let cursor = float.render(float_area, buf, &rendercx);
             float_cursor = clamp_cursor(cursor, float_area);
         }
+        if theme.paint_background {
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        if cell.bg == Color::Reset {
+                            cell.bg = theme.bg;
+                        }
+                        if cell.fg == Color::Reset {
+                            cell.fg = theme.fg;
+                        }
+                    }
+                }
+            }
+        }
         if self.floats.is_empty() {
             focused_cursor
         } else {
@@ -1483,12 +1504,23 @@ fn translate_event(ev: crossterm::event::Event) -> Option<InputEvent> {
     }
 }
 
-/// `keys.terminalLeader` from the user's config, falling back to `C-SPC` when there is no
-/// config file or it fails to load (IF-02).
-fn load_terminal_leader(paths: &gakode_core::Paths) -> Key {
-    gakode_core::config::Config::load(&paths.config_file)
-        .map(|config| config.keys.terminal_leader)
-        .unwrap_or_else(|_| Key::from_str("C-SPC").expect("C-SPC parses"))
+/// `keys.terminalLeader` and `theme` from the user's config, falling back to `C-SPC` and
+/// the default theme when there is no config file or it fails to load (IF-02).
+fn load_ui(paths: &gakode_core::Paths) -> (Key, Theme) {
+    match gakode_core::config::Config::load(&paths.config_file) {
+        Ok(config) => {
+            let theme = config
+                .theme
+                .as_ref()
+                .map(Theme::from_config)
+                .unwrap_or_default();
+            (config.keys.terminal_leader, theme)
+        }
+        Err(_) => (
+            Key::from_str("C-SPC").expect("C-SPC parses"),
+            Theme::default(),
+        ),
+    }
 }
 
 /// A reserved tag for the one-off bootstrap `Catalog` request (and its re-fetch after a
@@ -1534,14 +1566,20 @@ fn submit_outbox(
 }
 
 pub async fn run(client: Client, registry: Registry, start: ViewSpec) -> Result<Exit, TuiError> {
-    let terminal_leader = gakode_core::Paths::from_env()
-        .map(|paths| load_terminal_leader(&paths))
-        .unwrap_or_else(|_| Key::from_str("C-SPC").expect("C-SPC parses"));
+    let (terminal_leader, theme) = gakode_core::Paths::from_env()
+        .map(|paths| load_ui(&paths))
+        .unwrap_or_else(|_| {
+            (
+                Key::from_str("C-SPC").expect("C-SPC parses"),
+                Theme::default(),
+            )
+        });
 
     let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
     let mut terminal = ratatui::Terminal::new(backend)?;
     let size = terminal.size()?;
-    let app = App::new(registry, start, size.width, size.height, terminal_leader)?;
+    let mut app = App::new(registry, start, size.width, size.height, terminal_leader)?;
+    app.set_theme(theme);
     let _guard = TerminalGuard::engage(RealTerminalIo)?;
 
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
@@ -1712,10 +1750,7 @@ fn base64_encode(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        App, TerminalGuard, TerminalIo, leave_with_best_effort, load_terminal_leader,
-        translate_event,
-    };
+    use super::{App, TerminalGuard, TerminalIo, leave_with_best_effort, load_ui, translate_event};
     use crate::view::{
         Action, Binding, Capture, Cx, Handled, Place, Registry, RenderCx, View, ViewSpec,
     };
@@ -1742,21 +1777,21 @@ mod tests {
     }
 
     #[test]
-    fn terminal_leader_falls_back_to_c_spc_without_a_config_file() {
+    fn load_ui_falls_back_to_c_spc_and_the_default_theme_without_a_config_file() {
         let dir = unique_dir("no-config");
         let paths = gakode_core::Paths {
             config_file: dir.join("config.json"),
             state_dir: dir.clone(),
             runtime_dir: dir,
         };
-        assert_eq!(
-            load_terminal_leader(&paths),
-            Key::from_str("C-SPC").unwrap()
-        );
+        let (leader, theme) = load_ui(&paths);
+        assert_eq!(leader, Key::from_str("C-SPC").unwrap());
+        assert_eq!(theme.bg, crate::theme::Theme::default().bg);
+        assert!(!theme.paint_background);
     }
 
     #[test]
-    fn terminal_leader_is_read_from_the_config_file() {
+    fn load_ui_reads_the_leader_and_theme_from_the_config_file() {
         let dir = unique_dir("with-config");
         let config_path = dir.join("config.json");
         let config = serde_json::json!({
@@ -1782,6 +1817,7 @@ mod tests {
             "notifications": {"approval": true, "question": true, "finished": true, "failed": true, "minTurnSeconds": 20},
             "keys": {"terminalLeader": "C-x"},
             "limits": {"maxParallelAgents": 1, "toolOutputBytes": 1000},
+            "theme": {"background": "#010203"},
         });
         std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
         let paths = gakode_core::Paths {
@@ -1789,7 +1825,10 @@ mod tests {
             state_dir: dir.clone(),
             runtime_dir: dir,
         };
-        assert_eq!(load_terminal_leader(&paths), Key::from_str("C-x").unwrap());
+        let (leader, theme) = load_ui(&paths);
+        assert_eq!(leader, Key::from_str("C-x").unwrap());
+        assert_eq!(theme.bg, ratatui::style::Color::Rgb(0x01, 0x02, 0x03));
+        assert!(theme.paint_background);
     }
 
     struct FakeTerminalIo {
@@ -2245,6 +2284,55 @@ mod tests {
         assert_eq!((position.x, position.y), (2, 2));
     }
 
+    fn theme_with_background(r: u8, g: u8, b: u8) -> crate::theme::Theme {
+        let config = gakode_core::config::ThemeConfig {
+            background: Some(gakode_core::config::HexColor(r, g, b)),
+            ..gakode_core::config::ThemeConfig::default()
+        };
+        crate::theme::Theme::from_config(&config)
+    }
+
+    #[test]
+    fn background_is_not_painted_by_default() {
+        let mut app = app_with_cursor_pane(None, 10, 5);
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        app.render_into(area, &mut buf);
+        // the pane's inner body (row 2: row 1 is the bordered pane's top edge), left
+        // untouched by the inert view itself
+        assert_eq!(buf[(1, 2)].bg, super::Color::Reset);
+        assert_eq!(buf[(1, 2)].fg, super::Color::Reset);
+    }
+
+    #[test]
+    fn background_is_painted_in_the_pane_when_set() {
+        let mut app = app_with_cursor_pane(None, 10, 5);
+        let theme = theme_with_background(0x10, 0x20, 0x30);
+        app.set_theme(theme);
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        app.render_into(area, &mut buf);
+        assert_eq!(buf[(1, 2)].bg, theme.bg);
+        assert_eq!(buf[(1, 2)].fg, theme.fg);
+    }
+
+    #[test]
+    fn background_is_painted_in_a_float_when_set() {
+        let mut app = app_with_cursor_pane(Some((2, 1)), 10, 5);
+        app.push_float(Box::new(CursorView {
+            spec: cursor_view_spec("float"),
+            cursor: None,
+        }));
+        let theme = theme_with_background(0x10, 0x20, 0x30);
+        app.set_theme(theme);
+        let area = Rect::new(0, 0, 10, 5);
+        let mut buf = Buffer::empty(area);
+        app.render_into(area, &mut buf);
+        // float_area = centered_rect(10x5, 60, 50) = Rect { x: 2, y: 1, width: 6, height: 2 }
+        assert_eq!(buf[(3, 1)].bg, theme.bg);
+        assert_eq!(buf[(3, 1)].fg, theme.fg);
+    }
+
     fn app_with_project_pane(project_id: &str, cols: u16, rows: u16) -> App {
         let mut registry = Registry::new();
         registry.view("inert", |arg| {
@@ -2286,6 +2374,26 @@ mod tests {
             screen[5].starts_with("total 0s"),
             "bottom bar missing: {screen:?}"
         );
+    }
+
+    #[test]
+    fn background_painted_leaves_the_status_bars_own_colour_unchanged() {
+        let project = project_summary("PROJ", ProjectState::Ready);
+        let mut app = app_with_project_pane(project.id.as_str(), 20, 6);
+        let mut chat = chat_summary("c-1", ChatState::Idle);
+        chat.project = project.id.clone();
+        app.overview(Overview {
+            projects: vec![project],
+            chats: vec![chat],
+            ..Overview::default()
+        });
+        let theme = theme_with_background(0x10, 0x20, 0x30);
+        app.set_theme(theme);
+        let area = Rect::new(0, 0, 20, 6);
+        let mut buf = Buffer::empty(area);
+        app.render_into(area, &mut buf);
+        assert_eq!(buf[(0, 0)].bg, theme.bg_alt);
+        assert_eq!(buf[(0, 0)].fg, theme.fg);
     }
 
     #[test]

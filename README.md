@@ -85,7 +85,7 @@ nix run github:Gako358/gakode -- --version
    ```sh
    gakode
    ```
-4. Add your first project with `SPC p r` (enter an absolute directory path) or discover configured directories with `SPC p d`, then open a chat with `SPC e n` (or `SPC e e` for the last chat). Press `i` in the chat to write, then `ESC` and `RET` to send (or `C-RET`, in terminals with the kitty keyboard protocol).
+4. Add your first project with `SPC p r` (enter an absolute directory path, `TAB` completes it) or discover configured directories with `SPC p d`, then open a chat with `SPC e n` (or `SPC e e` for the last chat). Press `i` in the chat to write, then `ESC` and `RET` to send (or `C-RET`, in terminals with the kitty keyboard protocol).
 5. Detach at any time with `SPC q` — running turns, sub-agents, and terminals keep running in the daemon. Run `gakode` again to reattach. Use `gakode reload` after config changes, or `gakode stop` (`--force` if busy) to shut down the daemon.
 
 ## Configuration
@@ -148,6 +148,33 @@ You can add OpenAI-compatible and Azure OpenAI providers in `providers` in `conf
 - Azure sends the `api-key` header and treats the model name as the deployment name. `apiVersion` must be `null` (or omitted, which omits the `api-version` query parameter), `"v1"`, or `"preview"` (which appends `?api-version=v1` or `?api-version=preview`). OpenAI-compatible providers send `Authorization: Bearer` (Anthropic sends `x-api-key`).
 - **Using custom providers with Home Manager**: the Home Manager module generates `~/.config/gakode/config.json` with only the three built-in `providers` (`github-copilot`, `anthropic`, `claude`), so adding `openai`/`azure` providers requires a custom `config.json` referenced via `GAKODE_CONFIG` (for example, copy the generated `~/.config/gakode/config.json` to `~/.config/gakode/custom.json` and add your `providers` and `profiles`). Ensure **both** the client shell and the `gakode.service` systemd user daemon see the same `GAKODE_CONFIG` — e.g., set `home.sessionVariables.GAKODE_CONFIG` and `systemd.user.services.gakode.Service.Environment = [ "GAKODE_CONFIG=%h/.config/gakode/custom.json" ];` in Home Manager (or `systemctl --user set-environment GAKODE_CONFIG=...`). After editing that file, run `gakode reload` (keeps active sessions). Because `gakode.service` uses `X-SwitchMethod = "keep-old"`, changing the unit's `Environment` does not restart an already-running daemon on `home-manager switch`; wait until no turns/terminals need to stay alive (check `gakode status`), then run `gakode stop` (or `systemctl --user restart gakode`) so the daemon picks up the new `GAKODE_CONFIG`.
 
+### Theme
+
+gakode uses the Bivrost colours by default. Change single colours with `programs.gakode.theme`. Each option takes a `"#rrggbb"` string, or `null` (the default) to leave it unset.
+
+- **Base colours** (17): `background`, `backgroundAlt`, `line`, `gray`, `muted`, `foreground`, `white`, `cyan`, `blue`, `lightBlue`, `red`, `coral`, `yellow`, `green`, `purple`, `diffAddedBackground`, `diffRemovedBackground`.
+- **Code roles** (13, syntax highlighting in code blocks and diffs): `keyword`, `string`, `comment`, `number`, `constant`, `function`, `type`, `operator`, `escape`, `regexp`, `tag`, `attribute`, `annotation`.
+- **Chat roles** (11, chat text outside code blocks): `heading`, `strong`, `emphasis`, `link`, `inlineCode`, `quote`, `listMarker`, `quotedString`, `path`, `proseNumber`, `command`.
+
+Most roles use a base colour until you set them. For example, `keyword` uses `red`, so a new `red` also changes keywords. The exceptions are:
+
+- `comment`, `function` and `operator` have their own default colours.
+- `quote` uses `comment`, `quotedString` uses `string`, `proseNumber` uses `number`, and `command` uses `function`. A new `string` therefore also changes quoted strings in chat text.
+
+While `background` is unset, gakode does not paint the main background, so your terminal's own background and transparency show through. When you set it, gakode paints that colour everywhere that has no background of its own, also in terminal panes, floating windows and the enlarged image. Text without a colour of its own then uses `foreground`.
+
+```nix
+programs.gakode.theme = {
+  red = "#ff7a70";
+  quotedString = "#b6d162";
+  # background = "#0d1117"; # the terminal's transparency no longer shows through
+};
+```
+
+The client reads the theme when it starts, so detach with `SPC q` and run `gakode` again to see a change.
+
+A daemon from a version without theme options does not know the `theme` key, so `gakode reload` fails there. `gakode.service` keeps the old daemon running when you switch, so run `gakode stop` once after the upgrade. After that, `gakode reload` accepts a config with a theme.
+
 ### Project discovery
 
 `SPC p d` lists new child directories under the roots configured here, instead of adding each project by hand with `SPC p r`:
@@ -194,7 +221,7 @@ Known limits: the first build may be slow depending on what is already in `targe
 | --- | --- |
 | `SPC o` | Overview (`j`/`k` move, `RET` open, `a` approve, `d` deny, `A` answer; on a row without a pending approval `d` marks or unmarks it for deletion and `x` deletes everything marked). Deleting a project removes its chats, terminals and worker from gakode, never its files on disk; it asks for confirmation only when something is running |
 | `SPC q` | Detach client (daemon stays running) |
-| `SPC p p`, `p r`, `p d`, `p c` | Switch project; add directory; discover projects; clean missing |
+| `SPC p p`, `p r`, `p d`, `p c` | Switch project; add directory (`TAB` completes the path); discover projects; clean missing |
 | `SPC p b`, `SPC TAB` | Chats and terminals of current project |
 | `SPC p f`, `p w`, `SPC SPC`, `SPC f f`, `f g` | Find file in Neovim (current / split); search text |
 | `SPC e E`, `e R`, `e S` | Open project unjailed; restart project worker; global status (`p` filter current project, `i` diagnostics, `RET` open target in split, `q`/`Esc` close) |
@@ -214,7 +241,8 @@ Known limits: the first build may be slow depending on what is already in `targe
 | Question: `j`/`k`, `TAB`, `RET`, `/` | Move; select several (when the question accepts more than one); answer; free text, sent together with the selected options. Several questions are shown one after another |
 | `SPC e y`, `e Y`, `e j` | Approve all; approve and remember; reject next |
 | `SPC e i`, `e v`, `e x` | Attach image by path; paste clipboard image (Wayland PNG); remove staged image |
-| Prompt: `i`, `RET` (Normal), `C-RET`, `C-c C-c`, `C-x C-e` | Write; send; send; stop; edit prompt in Neovim |
+| Prompt: `i`, `RET` (Normal), `C-RET`, `C-c C-c`, `C-x C-e`, `TAB` | Write; send; send; stop; edit prompt in Neovim; complete the `/command`, agent, profile or file path before the cursor |
+| Completion list: `TAB`/`RET`, `C-n`/`Down`, `C-p`/`Up`, typing/`Backspace`, `ESC` | Accept; next item; previous item; narrow the list; close the list only, keeping Insert mode |
 | Chat scrolling: mouse wheel, `j`/`k`, `Down`/`Up`, `C-d`/`C-u`, `PageDown`/`PageUp`, `gg`/`G` | Scroll by screen rows; the wheel and page keys also work while writing. At the bottom the chat follows new text |
 | Chat copy: mouse drag, or `v`/`V` and `y` | Copy to the system clipboard (the terminal must support OSC 52) |
 | Chat paste: your terminal's paste key | Paste into the prompt, which opens if needed and grows with its text up to half the pane |
@@ -236,6 +264,27 @@ Known limits: the first build may be slow depending on what is already in `targe
 ### Status bars
 
 A top bar spans the full width and shows `PROJECT │ AGENT │ PROVIDER/MODEL` (with `(VARIANT)` appended when one is set) for the focused chat, or the project's most recently updated chat from other panes of that project; without a project it shows only `gakode`. A bottom bar shows `total TIME` and, once the chat has a prompt, `working TIME` while it runs or `last TIME` once it finishes. Both times in the bottom bar tick once per second while the shown chat is working. Durations are written as `14s`, `2m 04s`, or `1h 02m 03s`.
+
+### Built-in slash commands
+
+Typed in the prompt and run directly by the client, without going to your agent. A project slash command file (a `.md` file in one of `commandsDirs`) with the same name always wins over a built-in.
+
+| Command | Purpose | With an argument | Without an argument |
+| --- | --- | --- | --- |
+| `/agent NAME` | Switch agent | switches to `NAME`, or warns `unknown agent: NAME` and keeps your draft | same as `SPC e a` |
+| `/profile NAME` | Switch profile | switches to `NAME`, or warns `unknown profile: NAME` and keeps your draft | same as `SPC e m` |
+| `/rename TEXT` | Rename this chat | renames it to `TEXT` | same as `SPC e r` |
+| `/add-file PATH` | Add a file to the prompt | adds `PATH` | same as `SPC e @` |
+| `/attach-image PATH` | Attach an image | attaches `PATH`, relative to the project | same as `SPC e i` |
+| `/compact` | Compact this chat | warns `/compact takes no argument` and keeps your draft | same as `SPC e c` |
+| `/stop` | Stop the current turn | warns `/stop takes no argument` and keeps your draft | same as `SPC e q` |
+| `/new` | Start a new chat | warns `/new takes no argument` and keeps your draft | same as `SPC e n` |
+| `/find` | Find a chat | warns `/find takes no argument` and keeps your draft | same as `SPC e f` |
+| `/auto-edit` | Toggle automatic edits | warns `/auto-edit takes no argument` and keeps your draft | same as `SPC e t` |
+| `/allow-all` | Toggle allow all actions | warns `/allow-all takes no argument` and keeps your draft | same as `SPC e T` |
+| `/delete` | Delete this chat | warns `/delete takes no argument` and keeps your draft | same as `SPC e k` |
+
+An argument that spans more than one line warns `/NAME takes one line` instead and also keeps your draft.
 
 ## Safe use
 

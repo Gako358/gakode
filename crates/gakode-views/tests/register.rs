@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use gakode_contracts::ClientRequest;
@@ -45,6 +46,35 @@ fn e_capital_s_dispatches_project_status() {
         "SPC e S must dispatch project.status, which requests Status"
     );
     assert!(app.has_float(), "SPC e S opens the status float");
+}
+
+#[test]
+fn p_r_opens_the_directory_prompt_and_its_run_sends_project_open() {
+    let mut app = app_with_our_bindings();
+    press(&mut app, "SPC");
+    press(&mut app, "p");
+    press(&mut app, "r");
+    assert!(app.has_float(), "SPC p r must open the directory prompt");
+    let screen = app.screen(80, 24).join("\n");
+    assert!(screen.contains("Add project directory"));
+    assert!(
+        screen.contains("TAB: complete"),
+        "a plain Action::Prompt has no TAB hint; SPC p r must open Action::DirectoryPrompt"
+    );
+
+    for c in "/tmp/example".chars() {
+        press(&mut app, &c.to_string());
+    }
+    press(&mut app, "RET");
+
+    let outbox = app.take_outbox();
+    assert!(
+        outbox.iter().any(|(_, req)| matches!(
+            req,
+            ClientRequest::ProjectOpen { root, .. } if root == &PathBuf::from("/tmp/example")
+        )),
+        "RET in the directory prompt must queue a ProjectOpen for the typed path"
+    );
 }
 
 #[test]

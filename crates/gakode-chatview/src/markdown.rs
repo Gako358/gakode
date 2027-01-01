@@ -1,8 +1,10 @@
 use std::ops::Range;
 
 use gakode_core::sanitize;
-use gakode_highlight::{Code, CodeLine, UnifiedRow, code};
+use gakode_highlight::{Code, CodeLine, Mark, ProseRole, UnifiedRow, code, prose_marks};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+
+use crate::slash;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum Paint {
@@ -11,8 +13,9 @@ pub(crate) enum Paint {
     /// `start` is the byte offset where the code starts in the line (a fenced block may share
     /// its first line with a preceding list item marker).
     Code { start: usize, line: CodeLine },
-    /// Byte ranges, local to the line, of each inline code span on it.
-    Inline(Vec<Range<usize>>),
+    /// Byte ranges and roles, local to the line: `gakode_highlight::prose_marks`'s output. A
+    /// line with no marks uses `Plain` instead.
+    Marks(Vec<(Range<usize>, Mark)>),
     /// `text` (on the `FlatLine`) is `"  "` plus the raw diff line.
     Diff(UnifiedRow),
 }
@@ -28,19 +31,45 @@ struct Block {
 }
 
 type FencedRanges = Vec<(Range<usize>, String)>;
+type Structure = Vec<(Range<usize>, Mark)>;
+
+/// Flushes the run from `*run_start` to `out_len` under the current top-of-stack mark (if
+/// any), exactly like `classify` in `gakode-highlight/src/syntax.rs` flushes a run of its scope
+/// stack, then moves `*run_start` to `out_len` regardless, so the next run starts there.
+fn flush_run(out_len: usize, stack: &[Mark], run_start: &mut usize, structure: &mut Structure) {
+    if let Some(&top) = stack.last()
+        && out_len > *run_start
+    {
+        structure.push((*run_start..out_len, top));
+    }
+    *run_start = out_len;
+}
+
+/// Records a one-shot mark for text that does not wrap further nested content (inline code,
+/// a list item marker), combined with whatever is currently on the stack.
+fn push_leaf(start: usize, end: usize, role: ProseRole, stack: &[Mark], structure: &mut Structure) {
+    structure.push((start..end, Mark::new(role).inside(stack.last().copied())));
+}
 
 /// Shared by `flatten` and `flatten_lines`: runs the markdown parser once and records the
-/// output byte range of every fenced code block (with its fence info string) and every
-/// inline code span, alongside the same flattened text `flatten` has always produced.
-fn flatten_raw(clean: &str) -> (String, FencedRanges, Vec<Range<usize>>) {
+/// output byte range of every fenced or indented code block (with its fence info string, empty
+/// for an indented block) and every structural prose mark (headings, quotes, emphasis, links,
+/// inline code, list markers), flattened from a style stack to flat, non-overlapping ranges,
+/// alongside the same flattened text `flatten` has always produced.
+fn flatten_raw(clean: &str) -> (String, FencedRanges, Structure) {
     let mut out = String::new();
     let mut fenced = Vec::new();
-    let mut inline = Vec::new();
+    let mut structure: Structure = Vec::new();
     let mut open_fence: Option<(usize, String)> = None;
+    let mut stack: Vec<Mark> = Vec::new();
+    let mut run_start = 0usize;
     for event in Parser::new(clean) {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
                 open_fence = Some((out.len(), info.to_string()));
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => {
+                open_fence = Some((out.len(), String::new()));
             }
             Event::End(TagEnd::CodeBlock) => {
                 if let Some((start, info)) = open_fence.take() {
@@ -48,25 +77,90 @@ fn flatten_raw(clean: &str) -> (String, FencedRanges, Vec<Range<usize>>) {
                 }
             }
             Event::Code(t) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
                 let start = out.len();
                 out.push_str(&t);
-                inline.push(start..out.len());
+                push_leaf(
+                    start,
+                    out.len(),
+                    ProseRole::InlineCode,
+                    &stack,
+                    &mut structure,
+                );
+                run_start = out.len();
             }
             Event::Text(t) => out.push_str(&t),
             Event::SoftBreak => out.push(' '),
             Event::HardBreak => out.push('\n'),
-            Event::Start(Tag::Paragraph) | Event::Start(Tag::Heading { .. }) => {
+            Event::Start(Tag::Paragraph) => {
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
             }
-            Event::End(TagEnd::Paragraph) | Event::End(TagEnd::Heading(_)) => out.push('\n'),
-            Event::Start(Tag::Item) => out.push_str("- "),
+            Event::End(TagEnd::Paragraph) => out.push('\n'),
+            Event::Start(Tag::Heading { .. }) => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.push(Mark::new(ProseRole::Heading).inside(stack.last().copied()));
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.pop();
+                out.push('\n');
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.push(Mark::new(ProseRole::Quote).inside(stack.last().copied()));
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.pop();
+            }
+            Event::Start(Tag::Strong) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.push(Mark::new(ProseRole::Strong).inside(stack.last().copied()));
+            }
+            Event::End(TagEnd::Strong) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.pop();
+            }
+            Event::Start(Tag::Emphasis) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.push(Mark::new(ProseRole::Emphasis).inside(stack.last().copied()));
+            }
+            Event::End(TagEnd::Emphasis) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.pop();
+            }
+            Event::Start(Tag::Link { .. }) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.push(Mark::new(ProseRole::Link).inside(stack.last().copied()));
+            }
+            Event::End(TagEnd::Link) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                stack.pop();
+            }
+            Event::Start(Tag::Item) => {
+                flush_run(out.len(), &stack, &mut run_start, &mut structure);
+                let start = out.len();
+                out.push_str("- ");
+                push_leaf(
+                    start,
+                    out.len(),
+                    ProseRole::ListMarker,
+                    &stack,
+                    &mut structure,
+                );
+                run_start = out.len();
+            }
             Event::End(TagEnd::Item) => out.push('\n'),
             _ => {}
         }
     }
-    (out, fenced, inline)
+    flush_run(out.len(), &stack, &mut run_start, &mut structure);
+    (out, fenced, structure)
 }
 
 /// Flattens markdown assistant/user text to plain lines for the terminal transcript.
@@ -81,12 +175,12 @@ pub fn flatten(src: &str) -> String {
 /// `FlatLine::text` values (with `\n`) equal `flatten(src)` exactly.
 pub(crate) fn flatten_lines(src: &str) -> Vec<FlatLine> {
     let clean = sanitize(src);
-    let (out, fenced, inline) = flatten_raw(&clean);
+    let (out, fenced, structure) = flatten_raw(&clean);
     let trimmed_len = out.trim_end().len();
     let text = &out[..trimmed_len];
 
     let blocks = build_blocks(text, fenced);
-    split_lines(text, &blocks, &inline)
+    split_lines(text, &blocks, &structure)
 }
 
 /// An empty fence (no content, or entirely cut by `trim_end`) has `range.start >= end`;
@@ -117,10 +211,10 @@ pub(crate) fn shift_paint(paint: Paint, by: usize) -> Paint {
             start: start + by,
             line,
         },
-        Paint::Inline(ranges) => Paint::Inline(
-            ranges
+        Paint::Marks(marks) => Paint::Marks(
+            marks
                 .into_iter()
-                .map(|r| r.start + by..r.end + by)
+                .map(|(r, mark)| (r.start + by..r.end + by, mark))
                 .collect(),
         ),
         other => other,
@@ -157,24 +251,25 @@ fn line_spans(text: &str) -> Vec<Range<usize>> {
     spans
 }
 
-fn split_lines(text: &str, blocks: &[Block], inline: &[Range<usize>]) -> Vec<FlatLine> {
+fn split_lines(text: &str, blocks: &[Block], structure: &[(Range<usize>, Mark)]) -> Vec<FlatLine> {
     if text.is_empty() {
         return Vec::new();
     }
     let spans = line_spans(text);
 
-    // `spans`, `blocks` and `inline` are all already sorted by byte position, so one forward
-    // pass with two cursors (one per structure) classifies every line in O(lines + blocks +
-    // inline spans) total: `block_idx` only advances once a block's range ends at or before
-    // the current span, and `block_line` (replacing a from-scratch newline count) is reset to
-    // 0 exactly then, so it still numbers each block's lines 0, 1, 2, ... in order. `inline_idx`
-    // only advances past spans that cannot reach any later line; the inner peek loop below it
-    // does not advance it, so a span crossing a line break stays available for the next line.
+    // `spans`, `blocks` and `structure` are all already sorted by byte position, so one
+    // forward pass with two cursors (one per structure) classifies every line in O(lines +
+    // blocks + structure marks) total: `block_idx` only advances once a block's range ends at
+    // or before the current span, and `block_line` (replacing a from-scratch newline count) is
+    // reset to 0 exactly then, so it still numbers each block's lines 0, 1, 2, ... in order.
+    // `structure_idx` only advances past marks that cannot reach any later line; the inner peek
+    // loop below it does not advance it, so a mark crossing a line break stays available for
+    // the next line.
     let mut lines = Vec::with_capacity(spans.len());
     let mut block_idx = 0usize;
     let mut block_line = 0usize;
     let mut block_started = false;
-    let mut inline_idx = 0usize;
+    let mut structure_idx = 0usize;
     for span in spans {
         while block_idx < blocks.len() && blocks[block_idx].range.end <= span.start {
             block_idx += 1;
@@ -202,22 +297,24 @@ fn split_lines(text: &str, blocks: &[Block], inline: &[Range<usize>]) -> Vec<Fla
             }
             block_line += 1;
         } else {
-            while inline_idx < inline.len() && inline[inline_idx].end <= span.start {
-                inline_idx += 1;
+            while structure_idx < structure.len() && structure[structure_idx].0.end <= span.start {
+                structure_idx += 1;
             }
-            let mut ranges: Vec<Range<usize>> = Vec::new();
-            let mut j = inline_idx;
-            while j < inline.len() && inline[j].start < span.end {
-                let r = &inline[j];
+            let mut local: Vec<(Range<usize>, Mark)> = Vec::new();
+            let mut j = structure_idx;
+            while j < structure.len() && structure[j].0.start < span.end {
+                let (r, mark) = &structure[j];
                 if r.end > span.start {
-                    ranges.push(
+                    local.push((
                         r.start.max(span.start) - span.start..r.end.min(span.end) - span.start,
-                    );
+                        *mark,
+                    ));
                 }
                 j += 1;
             }
-            if !ranges.is_empty() {
-                paint = Paint::Inline(ranges);
+            let marks = prose_marks(&line_text, &local, |name| slash::builtin(name).is_some());
+            if !marks.is_empty() {
+                paint = Paint::Marks(marks);
             }
         }
         lines.push(FlatLine {
@@ -260,6 +357,9 @@ mod tests {
             "para one\n\npara two\n\n\nafter blank lines",
             "```\nunlabelled\n```",
             "    indented code stays plain",
+            "> quote\n>> nested quote",
+            "- item\n  - nested item\n- another",
+            "see [here](https://example.com) and more",
         ];
         for src in samples {
             let flat = flatten_lines(src);
@@ -272,11 +372,67 @@ mod tests {
         let flat = flatten_lines("see `code` here");
         assert_eq!(flat.len(), 1);
         match &flat[0].paint {
-            Paint::Inline(ranges) => {
-                assert_eq!(ranges.len(), 1);
-                assert_eq!(&flat[0].text[ranges[0].clone()], "code");
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(&flat[0].text[marks[0].0.clone()], "code");
+                assert_eq!(marks[0].1.role, ProseRole::InlineCode);
             }
-            other => panic!("expected inline paint, got {other:?}"),
+            other => panic!("expected marked paint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn highlight_chat_heading_gets_a_heading_mark() {
+        let flat = flatten_lines("# Title");
+        assert_eq!(flat.len(), 1);
+        match &flat[0].paint {
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(&flat[0].text[marks[0].0.clone()], "Title");
+                assert_eq!(marks[0].1.role, ProseRole::Heading);
+            }
+            other => panic!("expected marked paint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn highlight_chat_list_marker_gets_its_own_mark() {
+        let flat = flatten_lines("- item");
+        assert_eq!(flat.len(), 1);
+        match &flat[0].paint {
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(&flat[0].text[marks[0].0.clone()], "- ");
+                assert_eq!(marks[0].1.role, ProseRole::ListMarker);
+            }
+            other => panic!("expected marked paint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn highlight_chat_link_text_gets_a_link_mark() {
+        let flat = flatten_lines("see [here](https://example.com) now");
+        assert_eq!(flat.len(), 1);
+        match &flat[0].paint {
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(&flat[0].text[marks[0].0.clone()], "here");
+                assert_eq!(marks[0].1.role, ProseRole::Link);
+            }
+            other => panic!("expected marked paint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn highlight_chat_blockquote_gets_a_quote_mark() {
+        let flat = flatten_lines("> quoted text");
+        assert_eq!(flat.len(), 1);
+        match &flat[0].paint {
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(marks[0].1.role, ProseRole::Quote);
+            }
+            other => panic!("expected marked paint, got {other:?}"),
         }
     }
 
@@ -401,11 +557,16 @@ mod tests {
         assert_eq!(joined(&flat), flatten(src));
         assert_eq!(flat.len(), 1);
         match &flat[0].paint {
-            Paint::Inline(ranges) => {
-                assert_eq!(ranges.len(), 1);
-                assert_eq!(&flat[0].text[ranges[0].clone()], "x");
+            Paint::Marks(marks) => {
+                // The list marker ("- ") and the inline code ("x") each get their own mark.
+                assert_eq!(marks.len(), 2);
+                let code = marks
+                    .iter()
+                    .find(|(_, mark)| mark.role == ProseRole::InlineCode)
+                    .expect("expected an inline code mark");
+                assert_eq!(&flat[0].text[code.0.clone()], "x");
             }
-            other => panic!("expected inline paint, got {other:?}"),
+            other => panic!("expected marked paint, got {other:?}"),
         }
     }
 
@@ -461,22 +622,27 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::single_range_in_vec_init)]
     fn highlight_chat_split_lines_handles_an_inline_span_crossing_a_line_break() {
         // Not reachable through real markdown (an inline code span's content cannot contain
-        // a raw newline), but `split_lines` must still clip such a range per line rather than
-        // panic or lose it, so it is driven directly with a hand-built range.
+        // a raw newline), but `split_lines` must still clip such a mark per line rather than
+        // panic or lose it, so it is driven directly with a hand-built structure mark.
         let text = "ab\ncd";
-        let inline = vec![1..4];
-        let lines = split_lines(text, &[], &inline);
+        let structure = vec![(1..4, Mark::new(ProseRole::InlineCode))];
+        let lines = split_lines(text, &[], &structure);
         assert_eq!(lines.len(), 2);
         match &lines[0].paint {
-            Paint::Inline(ranges) => assert_eq!(ranges, &[1..2]),
-            other => panic!("expected inline paint on line 0, got {other:?}"),
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(marks[0].0, 1..2);
+            }
+            other => panic!("expected marked paint on line 0, got {other:?}"),
         }
         match &lines[1].paint {
-            Paint::Inline(ranges) => assert_eq!(ranges, &[0..1]),
-            other => panic!("expected inline paint on line 1, got {other:?}"),
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(marks[0].0, 0..1);
+            }
+            other => panic!("expected marked paint on line 1, got {other:?}"),
         }
     }
 
@@ -485,13 +651,14 @@ mod tests {
         let flat = flatten_lines("see `a` and `b` and `c` here");
         assert_eq!(flat.len(), 1);
         match &flat[0].paint {
-            Paint::Inline(ranges) => {
-                assert_eq!(ranges.len(), 3);
-                for r in ranges {
+            Paint::Marks(marks) => {
+                assert_eq!(marks.len(), 3);
+                for (r, mark) in marks {
                     assert_eq!(flat[0].text[r.clone()].len(), 1);
+                    assert_eq!(mark.role, ProseRole::InlineCode);
                 }
             }
-            other => panic!("expected inline paint, got {other:?}"),
+            other => panic!("expected marked paint, got {other:?}"),
         }
     }
 
@@ -532,8 +699,8 @@ mod tests {
         let flat = flatten_lines(&src);
         let elapsed = start.elapsed();
         assert_eq!(flat.len(), 20_000);
-        assert!(matches!(&flat[0].paint, Paint::Inline(r) if r.len() == 1));
-        assert!(matches!(&flat[19_999].paint, Paint::Inline(r) if r.len() == 1));
+        assert!(matches!(&flat[0].paint, Paint::Marks(m) if m.len() == 1));
+        assert!(matches!(&flat[19_999].paint, Paint::Marks(m) if m.len() == 1));
         assert!(
             elapsed < std::time::Duration::from_secs(10),
             "took {elapsed:?}; quadratic inline-span scanning would take far longer at this size"

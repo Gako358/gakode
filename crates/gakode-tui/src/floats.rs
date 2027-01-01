@@ -1,5 +1,7 @@
-use gakode_contracts::{ClientResult, Push};
-use gakode_core::{InputEvent, KeyCode};
+use std::path::PathBuf;
+
+use gakode_contracts::{ClientResult, NoticeLevel, Push};
+use gakode_core::{InputEvent, Key, KeyCode, Mods};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -9,11 +11,32 @@ use ratatui::widgets::{
 };
 use serde_json::Value;
 
+use crate::completion::{CompletionItem, CompletionList};
 use crate::view::{Action, Capture, Cx, Handled, PickItem, RenderCx, View, ViewSpec};
 
 const PROMPT_MARKER: &str = "> ";
 const PROMPT_PLACEHOLDER: &str = "type here";
 const PROMPT_HINT: &str = " RET: confirm  ESC: cancel ";
+const PROMPT_HINT_DIRECTORIES: &str = " TAB: complete  RET: confirm  ESC: cancel ";
+
+fn no_mods(m: Mods) -> bool {
+    !m.ctrl && !m.alt && !m.shift && !m.logo
+}
+
+fn ctrl_only(m: Mods) -> bool {
+    m.ctrl && !m.alt && !m.shift && !m.logo
+}
+
+fn no_ctrl_alt_logo(m: Mods) -> bool {
+    !m.ctrl && !m.alt && !m.logo
+}
+
+/// An unset or empty `$HOME` is treated the same: nothing to expand `~` against.
+fn home_from_env() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Returns the suffix of `text` (by grapheme) that fits in `max_width` display columns,
 /// dropping graphemes from the left so the end of the text stays visible, together with
@@ -169,10 +192,21 @@ impl View for PickerView {
     }
 }
 
+/// The directory read for an open completion list, cached so narrowing by typing or
+/// Backspace filters it in memory instead of reading the directory again on every key.
+struct DirectoryCache {
+    dir: PathBuf,
+    entries: Vec<(String, PathBuf)>,
+}
+
 pub(crate) struct PromptView {
     label: String,
     text: String,
     run: Option<Box<dyn FnOnce(String) -> Vec<Action> + Send>>,
+    directories: bool,
+    home: Option<PathBuf>,
+    completion: Option<CompletionList>,
+    directory_cache: Option<DirectoryCache>,
 }
 
 impl PromptView {
@@ -185,6 +219,211 @@ impl PromptView {
             label,
             text: initial,
             run: Some(run),
+            directories: false,
+            home: None,
+            completion: None,
+            directory_cache: None,
+        }
+    }
+
+    pub(crate) fn with_directories(
+        label: String,
+        run: Box<dyn FnOnce(String) -> Vec<Action> + Send>,
+    ) -> Self {
+        PromptView {
+            directories: true,
+            home: home_from_env(),
+            ..PromptView::new(label, String::new(), run)
+        }
+    }
+
+    /// Replaces empty text or a bare `~` with the absolute home directory (trailing `/`)
+    /// before it is read, so a letter typed right after TAB still narrows an existing
+    /// directory instead of becoming a relative path that resolves to nothing. Left
+    /// alone when home is unknown.
+    fn apply_home_shortcut(&mut self) {
+        if (self.text.is_empty() || self.text == "~")
+            && let Some(home) = &self.home
+        {
+            self.text = format!("{}/", home.display());
+        }
+    }
+
+    /// TAB with no list open yet: reads the directory once and caches its entries so
+    /// narrowing afterward does not read it again.
+    fn start_directory_completion(&mut self, cx: &mut Cx) {
+        self.apply_home_shortcut();
+        let found = crate::completion::split_directory(&self.text, self.home.as_deref()).and_then(
+            |(dir, prefix)| {
+                crate::completion::read_directory(&dir).map(|entries| (dir, prefix, entries))
+            },
+        );
+        let Some((dir, prefix, entries)) = found else {
+            cx.act(Action::Notice {
+                level: NoticeLevel::Info,
+                text: "No completions".into(),
+            });
+            return;
+        };
+        let items = crate::completion::filter_entries(&entries, &prefix);
+        self.directory_cache = Some(DirectoryCache { dir, entries });
+        self.apply_directory_items(items, true, cx);
+    }
+
+    /// Typing or Backspace while a list is open: filters the cached entries in memory.
+    /// Moving to a different directory (a `/` typed or deleted) closes the list instead
+    /// of reading the new one; the next TAB reads it.
+    fn narrow_directory_completion(&mut self, cx: &mut Cx) {
+        let Some(cache) = self.directory_cache.as_ref() else {
+            self.completion = None;
+            return;
+        };
+        let resolved = crate::completion::split_directory(&self.text, self.home.as_deref());
+        let Some((dir, prefix)) = resolved else {
+            self.close_directory_completion();
+            return;
+        };
+        if dir != cache.dir {
+            self.close_directory_completion();
+            return;
+        }
+        let items = crate::completion::filter_entries(&cache.entries, &prefix);
+        self.apply_directory_items(items, false, cx);
+    }
+
+    /// `first` is only set for the very first TAB of a session: a single match inserts
+    /// directly then, and an empty result shows a notice then, but not while narrowing
+    /// an already-open list.
+    fn apply_directory_items(&mut self, items: Vec<CompletionItem>, first: bool, cx: &mut Cx) {
+        if first && items.len() == 1 {
+            self.text = items.into_iter().next().expect("checked len == 1").insert;
+            self.close_directory_completion();
+            return;
+        }
+        match CompletionList::new(items) {
+            Some(list) => self.completion = Some(list),
+            None => {
+                self.close_directory_completion();
+                if first {
+                    cx.act(Action::Notice {
+                        level: NoticeLevel::Info,
+                        text: "No completions".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn close_directory_completion(&mut self) {
+        self.completion = None;
+        self.directory_cache = None;
+    }
+
+    fn move_completion(&mut self, down: bool) {
+        if let Some(completion) = self.completion.as_mut() {
+            completion.move_selection(down);
+        }
+    }
+
+    fn accept_directory(&mut self) {
+        if let Some(completion) = self.completion.take() {
+            self.text = completion.selected().insert.clone();
+        }
+        self.directory_cache = None;
+    }
+
+    /// Keys while a directory completion list is open. Typing and Backspace are accepted
+    /// with Shift held too (so `_`, `+` or a shifted Backspace still narrows the list, as
+    /// in the chat prompt), everything else needs no modifier; any other key closes it.
+    fn handle_list_key(&mut self, key: Key, cx: &mut Cx) -> Handled {
+        if no_mods(key.mods) {
+            match key.code {
+                KeyCode::Tab | KeyCode::Enter => {
+                    self.accept_directory();
+                    return Handled::Yes;
+                }
+                KeyCode::Down => {
+                    self.move_completion(true);
+                    return Handled::Yes;
+                }
+                KeyCode::Up => {
+                    self.move_completion(false);
+                    return Handled::Yes;
+                }
+                KeyCode::Esc => {
+                    self.close_directory_completion();
+                    return Handled::Yes;
+                }
+                _ => {}
+            }
+        } else if ctrl_only(key.mods) {
+            match key.code {
+                KeyCode::Char('n') => {
+                    self.move_completion(true);
+                    return Handled::Yes;
+                }
+                KeyCode::Char('p') => {
+                    self.move_completion(false);
+                    return Handled::Yes;
+                }
+                _ => {}
+            }
+        }
+        if no_ctrl_alt_logo(key.mods) {
+            match key.code {
+                KeyCode::Char(c) => {
+                    self.text.push(c);
+                    self.narrow_directory_completion(cx);
+                    return Handled::Yes;
+                }
+                KeyCode::Backspace => {
+                    self.text.pop();
+                    self.narrow_directory_completion(cx);
+                    return Handled::Yes;
+                }
+                _ => {}
+            }
+        }
+        self.close_directory_completion();
+        Handled::No
+    }
+
+    fn handle_key(&mut self, key: Key, cx: &mut Cx) -> Handled {
+        if self.directories {
+            if self.completion.is_some() {
+                return self.handle_list_key(key, cx);
+            }
+            if key.code == KeyCode::Tab && no_mods(key.mods) {
+                self.start_directory_completion(cx);
+                return Handled::Yes;
+            }
+        }
+        match key.code {
+            KeyCode::Char(c) => {
+                self.text.push(c);
+                Handled::Yes
+            }
+            KeyCode::Backspace => {
+                self.text.pop();
+                Handled::Yes
+            }
+            KeyCode::Enter => {
+                let mut actions = self
+                    .run
+                    .take()
+                    .map(|run| run(std::mem::take(&mut self.text)))
+                    .unwrap_or_default();
+                cx.act(Action::CloseWindow);
+                for action in actions.drain(..) {
+                    cx.act(action);
+                }
+                Handled::Yes
+            }
+            KeyCode::Esc => {
+                cx.act(Action::CloseWindow);
+                Handled::Yes
+            }
+            _ => Handled::No,
         }
     }
 }
@@ -206,34 +445,9 @@ impl View for PromptView {
     fn close(&mut self, _cx: &mut Cx) {}
     fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
         match ev {
-            InputEvent::Key { key } => match key.code {
-                KeyCode::Char(c) => {
-                    self.text.push(c);
-                    Handled::Yes
-                }
-                KeyCode::Backspace => {
-                    self.text.pop();
-                    Handled::Yes
-                }
-                KeyCode::Enter => {
-                    let mut actions = self
-                        .run
-                        .take()
-                        .map(|run| run(std::mem::take(&mut self.text)))
-                        .unwrap_or_default();
-                    cx.act(Action::CloseWindow);
-                    for action in actions.drain(..) {
-                        cx.act(action);
-                    }
-                    Handled::Yes
-                }
-                KeyCode::Esc => {
-                    cx.act(Action::CloseWindow);
-                    Handled::Yes
-                }
-                _ => Handled::No,
-            },
+            InputEvent::Key { key } => self.handle_key(*key, cx),
             InputEvent::Paste { text } => {
+                self.close_directory_completion();
                 self.text.extend(text.chars().filter(|c| !c.is_control()));
                 Handled::Yes
             }
@@ -247,10 +461,15 @@ impl View for PromptView {
     fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
     fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)> {
+        let hint = if self.directories {
+            PROMPT_HINT_DIRECTORIES
+        } else {
+            PROMPT_HINT
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .title(self.label.clone())
-            .title_bottom(PROMPT_HINT)
+            .title_bottom(hint)
             .border_style(Style::default().fg(cx.theme.blue));
         let inner = block.inner(area);
         block
@@ -280,7 +499,7 @@ impl View for PromptView {
         let text_width = row.width.saturating_sub(marker_width);
         let last_col = row.x + row.width - 1;
 
-        if self.text.is_empty() {
+        let cursor = if self.text.is_empty() {
             buf.set_stringn(
                 text_x,
                 row.y,
@@ -288,21 +507,35 @@ impl View for PromptView {
                 text_width as usize,
                 row_style.fg(cx.theme.muted),
             );
-            return Some((text_x.min(last_col), row.y));
+            (text_x.min(last_col), row.y)
+        } else {
+            // One column is kept free of text so the cursor can sit right after it
+            // instead of on the border.
+            let text_render_width = text_width.saturating_sub(1);
+            let (visible, cursor_offset) = scroll_to_cursor(&self.text, text_render_width);
+            buf.set_stringn(
+                text_x,
+                row.y,
+                &visible,
+                text_render_width as usize,
+                row_style.fg(cx.theme.white),
+            );
+            ((text_x + cursor_offset).min(last_col), row.y)
+        };
+
+        if let Some(completion) = &self.completion {
+            let available = inner.height.saturating_sub(1);
+            let rows = (completion.rows() as u16).min(available);
+            let list_area = Rect {
+                x: inner.x,
+                y: inner.y + 1,
+                width: inner.width,
+                height: rows,
+            };
+            completion.render(list_area, buf, cx.theme);
         }
 
-        // One column is kept free of text so the cursor can sit right after it
-        // instead of on the border.
-        let text_render_width = text_width.saturating_sub(1);
-        let (visible, cursor_offset) = scroll_to_cursor(&self.text, text_render_width);
-        buf.set_stringn(
-            text_x,
-            row.y,
-            &visible,
-            text_render_width as usize,
-            row_style.fg(cx.theme.white),
-        );
-        Some(((text_x + cursor_offset).min(last_col), row.y))
+        Some(cursor)
     }
 }
 
@@ -374,12 +607,14 @@ impl View for ConfirmView {
 #[cfg(test)]
 mod tests {
     use super::{PROMPT_HINT, PROMPT_PLACEHOLDER, PromptView, scroll_to_cursor};
+    use crate::completion::{CompletionItem, CompletionList};
     use crate::theme::Theme;
     use crate::view::{Action, Cx, Handled, RenderCx, View};
     use gakode_contracts::{Catalog, Overview};
     use gakode_core::{InputEvent, Key, KeyCode, Mods};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     fn render_cx<'a>(theme: &'a Theme, overview: &'a Overview) -> RenderCx<'a> {
@@ -592,5 +827,558 @@ mod tests {
 
         assert_eq!(received.lock().unwrap().as_deref(), Some("hello"));
         assert!(matches!(cx.actions.first(), Some(Action::CloseWindow)));
+    }
+
+    fn unique_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gakode-tui-floats-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn noop_run() -> Box<dyn FnOnce(String) -> Vec<Action> + Send> {
+        Box::new(|_| Vec::new())
+    }
+
+    fn type_str(view: &mut PromptView, s: &str) {
+        for c in s.chars() {
+            type_char(view, c);
+        }
+    }
+
+    fn press_key(view: &mut PromptView, code: KeyCode, mods: Mods) -> (Handled, Vec<Action>) {
+        let overview = Overview::default();
+        let catalog = Catalog::default();
+        let mut next_tag = 1u64;
+        let mut cx = Cx::new(&overview, &catalog, None, &mut next_tag);
+        let handled = view.input(
+            &InputEvent::Key {
+                key: Key { code, mods },
+            },
+            &mut cx,
+        );
+        (handled, cx.actions)
+    }
+
+    fn ctrl(c: char) -> (KeyCode, Mods) {
+        (
+            KeyCode::Char(c),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        )
+    }
+
+    #[test]
+    fn tab_with_a_single_directory_match_inserts_it_directly() {
+        let base = unique_dir("single-match");
+        std::fs::create_dir_all(base.join("onlyone")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/", base.display()));
+
+        let (_, actions) = press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        assert_eq!(view.text, format!("{}/onlyone/", base.display()));
+        assert!(view.completion.is_none());
+        assert!(actions.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tab_with_several_directory_matches_opens_a_list() {
+        let base = unique_dir("several-matches");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/al", base.display()));
+
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        let completion = view.completion.as_ref().expect("list should be open");
+        assert_eq!(completion.selected().label, "alpha/");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn down_up_and_c_n_c_p_move_the_selection() {
+        let base = unique_dir("move-selection");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/al", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        press_key(&mut view, KeyCode::Down, Mods::default());
+        assert_eq!(
+            view.completion.as_ref().unwrap().selected().label,
+            "alphabet/"
+        );
+
+        let (code, mods) = ctrl('p');
+        press_key(&mut view, code, mods);
+        assert_eq!(view.completion.as_ref().unwrap().selected().label, "alpha/");
+
+        let (code, mods) = ctrl('n');
+        press_key(&mut view, code, mods);
+        assert_eq!(
+            view.completion.as_ref().unwrap().selected().label,
+            "alphabet/"
+        );
+
+        press_key(&mut view, KeyCode::Up, Mods::default());
+        assert_eq!(view.completion.as_ref().unwrap().selected().label, "alpha/");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tab_accepts_the_selection_without_submitting_then_enter_submits() {
+        let base = unique_dir("accept-then-submit");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let received: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let received_for_run = received.clone();
+        let mut view = PromptView::with_directories(
+            "Label".to_string(),
+            Box::new(move |text| {
+                *received_for_run.lock().unwrap() = Some(text);
+                Vec::new()
+            }),
+        );
+        type_str(&mut view, &format!("{}/al", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        let (_, accept_actions) = press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert!(view.completion.is_none());
+        assert!(
+            !accept_actions
+                .iter()
+                .any(|a| matches!(a, Action::CloseWindow)),
+            "accepting a completion must not submit the prompt"
+        );
+        let expected = format!("{}/alpha/", base.display());
+        assert_eq!(view.text, expected);
+
+        let (_, submit_actions) = press_key(&mut view, KeyCode::Enter, Mods::default());
+        assert_eq!(received.lock().unwrap().as_deref(), Some(expected.as_str()));
+        assert!(matches!(submit_actions.first(), Some(Action::CloseWindow)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn esc_closes_only_the_list_first_then_closes_the_window() {
+        let base = unique_dir("esc-twice");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        let typed = format!("{}/al", base.display());
+        type_str(&mut view, &typed);
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert!(view.completion.is_some());
+
+        let (_, first_esc) = press_key(&mut view, KeyCode::Esc, Mods::default());
+        assert!(view.completion.is_none());
+        assert!(first_esc.is_empty());
+        assert_eq!(view.text, typed);
+
+        let (_, second_esc) = press_key(&mut view, KeyCode::Esc, Mods::default());
+        assert!(matches!(second_esc.first(), Some(Action::CloseWindow)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn typing_that_matches_nothing_closes_the_list_without_a_notice() {
+        let base = unique_dir("narrow-to-nothing");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/al", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert!(view.completion.is_some());
+
+        let (_, actions) = press_key(&mut view, KeyCode::Char('z'), Mods::default());
+
+        assert!(view.completion.is_none());
+        assert!(
+            actions.is_empty(),
+            "narrowing to nothing must not show a notice"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tab_with_no_matches_shows_a_notice() {
+        let base = unique_dir("no-match");
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/nope", base.display()));
+
+        let (_, actions) = press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        assert!(view.completion.is_none());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice { text, .. } if text == "No completions"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_ordinary_prompt_still_ignores_tab() {
+        let mut view = PromptView::new("Label".to_string(), String::new(), noop_run());
+        type_str(&mut view, "abc");
+
+        let (handled, actions) = press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        assert_eq!(handled, Handled::No);
+        assert_eq!(view.text, "abc");
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn a_directory_prompt_mentions_tab_in_its_bottom_hint() {
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &render_cx(&theme, &overview));
+
+        let bottom = text_at(&buf, 0, 2, area.width);
+        assert!(bottom.contains("TAB: complete"));
+    }
+
+    #[test]
+    fn directory_completion_list_renders_right_below_the_input_row_with_no_gap() {
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        view.completion = CompletionList::new(vec![
+            CompletionItem {
+                label: "one/".into(),
+                detail: String::new(),
+                insert: "/one/".into(),
+            },
+            CompletionItem {
+                label: "two/".into(),
+                detail: String::new(),
+                insert: "/two/".into(),
+            },
+        ]);
+        // Area tall enough to leave room below the two rows the list actually uses;
+        // that room must stay empty instead of the list sinking to the bottom of it.
+        let area = Rect::new(0, 0, 20, 8);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &render_cx(&theme, &overview));
+
+        assert_eq!(text_at(&buf, 1, 1, 2), "> ");
+        assert_eq!(text_at(&buf, 1, 2, 3), "one");
+        assert_eq!(text_at(&buf, 1, 3, 3), "two");
+        assert_eq!(
+            text_at(&buf, 1, 4, 3),
+            "   ",
+            "no list row below the two items"
+        );
+    }
+
+    #[test]
+    fn directory_completion_list_does_not_panic_in_a_tiny_area() {
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        view.completion = CompletionList::new(vec![CompletionItem {
+            label: "one/".into(),
+            detail: String::new(),
+            insert: "/one/".into(),
+        }]);
+        let area = Rect::new(0, 0, 3, 3);
+        let mut buf = Buffer::empty(area);
+        let cursor = view.render(area, &mut buf, &render_cx(&theme, &overview));
+
+        assert_eq!(cursor, Some((1, 1)));
+    }
+
+    #[test]
+    fn tab_on_empty_text_lists_home_then_typing_narrows_it() {
+        let home = unique_dir("home-empty");
+        std::fs::create_dir_all(home.join("alpha")).unwrap();
+        std::fs::create_dir_all(home.join("alphabet")).unwrap();
+        std::fs::create_dir_all(home.join("beta")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        view.home = Some(home.clone());
+
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert_eq!(view.text, format!("{}/", home.display()));
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should be open")
+                .rows(),
+            3
+        );
+
+        type_char(&mut view, 'a');
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should still be open")
+                .rows(),
+            2,
+            "typing a letter right after TAB on empty text must narrow, not close"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tab_on_a_bare_tilde_lists_home_then_typing_narrows_it() {
+        let home = unique_dir("home-tilde");
+        std::fs::create_dir_all(home.join("alpha")).unwrap();
+        std::fs::create_dir_all(home.join("alphabet")).unwrap();
+        std::fs::create_dir_all(home.join("beta")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        view.home = Some(home.clone());
+        view.text = "~".to_string();
+
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert_eq!(view.text, format!("{}/", home.display()));
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should be open")
+                .rows(),
+            3
+        );
+
+        type_char(&mut view, 'a');
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should still be open")
+                .rows(),
+            2,
+            "typing a letter right after TAB on a bare tilde must narrow, not close"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tab_on_empty_text_without_a_known_home_shows_a_notice_and_leaves_text_alone() {
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        view.home = None;
+
+        let (_, actions) = press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        assert_eq!(view.text, "");
+        assert!(view.completion.is_none());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice { text, .. } if text == "No completions"))
+        );
+    }
+
+    #[test]
+    fn a_shifted_underscore_narrows_the_list_without_closing_it() {
+        let base = unique_dir("shift-underscore");
+        std::fs::create_dir_all(base.join("foo_bar")).unwrap();
+        std::fs::create_dir_all(base.join("foo_baz")).unwrap();
+        std::fs::create_dir_all(base.join("food")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/foo", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert_eq!(view.completion.as_ref().expect("list open").rows(), 3);
+
+        let (handled, _) = press_key(
+            &mut view,
+            KeyCode::Char('_'),
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+
+        assert_eq!(handled, Handled::Yes);
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should still be open")
+                .rows(),
+            2,
+            "a shifted '_' must narrow the list, not close it"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_shifted_backspace_widens_the_list_without_closing_it() {
+        let base = unique_dir("shift-backspace");
+        std::fs::create_dir_all(base.join("foo_bar")).unwrap();
+        std::fs::create_dir_all(base.join("foo_baz")).unwrap();
+        std::fs::create_dir_all(base.join("food")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/foo_", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert_eq!(view.completion.as_ref().expect("list open").rows(), 2);
+
+        let (handled, _) = press_key(
+            &mut view,
+            KeyCode::Backspace,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+
+        assert_eq!(handled, Handled::Yes);
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should still be open")
+                .rows(),
+            3,
+            "a shifted Backspace must widen the list, not close it"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn paste_closes_the_directory_list() {
+        let base = unique_dir("paste-closes-list");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/al", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert!(view.completion.is_some());
+
+        let overview = Overview::default();
+        let catalog = Catalog::default();
+        let mut next_tag = 1u64;
+        let mut cx = Cx::new(&overview, &catalog, None, &mut next_tag);
+        let handled = view.input(
+            &InputEvent::Paste {
+                text: "x".to_string(),
+            },
+            &mut cx,
+        );
+
+        assert_eq!(handled, Handled::Yes);
+        assert!(view.completion.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backspace_narrows_then_widens_the_list_and_keeps_it_open() {
+        let base = unique_dir("backspace-narrow-widen");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        std::fs::create_dir_all(base.join("beta")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/al", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert_eq!(
+            view.completion.as_ref().expect("list open").rows(),
+            2,
+            "'al' matches alpha and alphabet"
+        );
+
+        press_key(&mut view, KeyCode::Backspace, Mods::default());
+        assert_eq!(
+            view.completion.as_ref().expect("list open").rows(),
+            2,
+            "'a' still matches only alpha and alphabet"
+        );
+
+        press_key(&mut view, KeyCode::Backspace, Mods::default());
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should still be open")
+                .rows(),
+            3,
+            "backspacing back to an empty prefix widens to all three"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn enter_accepts_the_selection_without_submitting() {
+        let base = unique_dir("enter-accepts");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let received: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let received_for_run = received.clone();
+        let mut view = PromptView::with_directories(
+            "Label".to_string(),
+            Box::new(move |text| {
+                *received_for_run.lock().unwrap() = Some(text);
+                Vec::new()
+            }),
+        );
+        type_str(&mut view, &format!("{}/al", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+
+        let (_, actions) = press_key(&mut view, KeyCode::Enter, Mods::default());
+
+        assert!(view.completion.is_none());
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::CloseWindow)),
+            "RET must accept the selection, not submit the prompt"
+        );
+        assert_eq!(view.text, format!("{}/alpha/", base.display()));
+        assert!(
+            received.lock().unwrap().is_none(),
+            "run must not have been called yet"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn narrowing_does_not_read_the_directory_again() {
+        let base = unique_dir("no-reread");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/a", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert_eq!(view.completion.as_ref().expect("list open").rows(), 2);
+
+        // Added to disk after the TAB read the directory; a re-read while narrowing
+        // would pick this up too, since it also starts with "al".
+        std::fs::create_dir_all(base.join("alz")).unwrap();
+
+        type_char(&mut view, 'l');
+
+        assert_eq!(
+            view.completion
+                .as_ref()
+                .expect("list should still be open")
+                .rows(),
+            2,
+            "narrowing must filter the cached entries, not re-read the directory"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn typing_a_slash_closes_the_list_instead_of_reading_a_new_directory() {
+        let base = unique_dir("slash-closes");
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("alphabet")).unwrap();
+        let mut view = PromptView::with_directories("Label".to_string(), noop_run());
+        type_str(&mut view, &format!("{}/al", base.display()));
+        press_key(&mut view, KeyCode::Tab, Mods::default());
+        assert!(view.completion.is_some());
+
+        type_char(&mut view, '/');
+
+        assert!(
+            view.completion.is_none(),
+            "moving into a different directory must close the list, not read it"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

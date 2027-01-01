@@ -1,6 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gakode_core::config::{ApprovalMode, Config, ConfigError, HookKind, HookWhen, ModelRef, Price};
+use gakode_core::config::{
+    ApprovalMode, Config, ConfigError, HexColor, HookKind, HookWhen, ModelRef, Price, ThemeConfig,
+};
 
 const SAMPLE: &str = r#"{
   "schemaVersion": 1,
@@ -146,4 +148,104 @@ fn hook_and_approval_enums_use_their_documented_casing() {
         serde_json::to_string(&ApprovalMode::Ask).unwrap(),
         "\"ask\""
     );
+}
+
+#[test]
+fn config_without_a_theme_key_parses_with_theme_none() {
+    let config: Config = serde_json::from_str(SAMPLE).unwrap();
+    assert_eq!(config.theme, None);
+}
+
+#[test]
+fn config_with_a_theme_key_parses_its_hex_colors() {
+    let with_theme = SAMPLE.replacen(
+        "\"toolOutputBytes\": 50000 }\n}",
+        "\"toolOutputBytes\": 50000 },\n  \"theme\": { \"background\": \"#0d1117\", \"keyword\": \"#ff0000\" }\n}",
+        1,
+    );
+    let config: Config = serde_json::from_str(&with_theme).unwrap();
+    let theme = config.theme.expect("theme present");
+    assert_eq!(theme.background, Some(HexColor(0x0d, 0x11, 0x17)));
+    assert_eq!(theme.keyword, Some(HexColor(0xff, 0x00, 0x00)));
+    assert_eq!(theme.foreground, None);
+}
+
+#[test]
+fn theme_rejects_an_unknown_key() {
+    let bad = SAMPLE.replacen(
+        "\"toolOutputBytes\": 50000 }\n}",
+        "\"toolOutputBytes\": 50000 },\n  \"theme\": { \"nope\": \"#0d1117\" }\n}",
+        1,
+    );
+    let err = serde_json::from_str::<Config>(&bad).unwrap_err();
+    assert!(err.to_string().contains("unknown field"), "{err}");
+}
+
+#[test]
+fn hex_color_rejects_non_ascii_too_short_and_unmarked_values() {
+    for bad in ["#ééé", "#12345", "123456", "#+12345", "#+1+2+3"] {
+        let json = format!("{{\"background\": {bad:?}}}");
+        assert!(
+            serde_json::from_str::<ThemeConfig>(&json).is_err(),
+            "{bad} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn theme_config_serializes_with_the_41_documented_names() {
+    let value = serde_json::to_value(ThemeConfig::default()).unwrap();
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut expected = vec![
+        "annotation",
+        "attribute",
+        "background",
+        "backgroundAlt",
+        "blue",
+        "coral",
+        "comment",
+        "command",
+        "constant",
+        "cyan",
+        "diffAddedBackground",
+        "diffRemovedBackground",
+        "emphasis",
+        "escape",
+        "foreground",
+        "function",
+        "gray",
+        "green",
+        "heading",
+        "inlineCode",
+        "keyword",
+        "line",
+        "lightBlue",
+        "link",
+        "listMarker",
+        "muted",
+        "number",
+        "operator",
+        "path",
+        "proseNumber",
+        "purple",
+        "quote",
+        "quotedString",
+        "red",
+        "regexp",
+        "string",
+        "strong",
+        "tag",
+        "type",
+        "white",
+        "yellow",
+    ];
+    expected.sort_unstable();
+    assert_eq!(keys.len(), 41);
+    assert_eq!(keys, expected);
 }

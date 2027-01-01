@@ -258,6 +258,24 @@ impl TextBuffer {
         self.desired_col = DesiredCol::Col(self.cursor.col);
     }
 
+    /// Replaces the `count` graphemes before the cursor on its line (clamped to the start of
+    /// the line) with `text`, for accepting a completion. Insert mode only; like other
+    /// insert-mode edits, this pushes no undo snapshot of its own, so it undoes together with
+    /// the typing before it.
+    pub fn replace_before_cursor(&mut self, count: usize, text: &str) {
+        if !matches!(self.mode, VimMode::Insert) {
+            return;
+        }
+        let from = Pos {
+            line: self.cursor.line,
+            col: self.cursor.col.saturating_sub(count),
+        };
+        self.delete_char_range(from, self.cursor);
+        let end = self.insert_text_at(from, text);
+        self.cursor = self.clamp_for_mode(end);
+        self.sync_desired_col();
+    }
+
     pub fn text(&self) -> String {
         self.lines.join("\n")
     }

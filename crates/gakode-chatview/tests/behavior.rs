@@ -1783,8 +1783,8 @@ fn tab_completes_a_slash_command_from_the_catalog() {
                 description: "Show help".into(),
             },
             CommandInfo {
-                name: "other".into(),
-                description: "".into(),
+                name: "hello".into(),
+                description: "Say hello".into(),
             },
         ],
         ..Default::default()
@@ -1793,16 +1793,19 @@ fn tab_completes_a_slash_command_from_the_catalog() {
     harness.key("i / h");
     harness.key("TAB");
 
-    let items = pick_items(harness.actions()).expect("expected a Pick action");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].label, "/help");
-    let Action::Message { value } = &items[0].actions[0] else {
-        panic!("expected a message action")
-    };
-    harness.message(value.clone());
+    // Two catalog commands match "/h", so TAB opens an in-view list instead of inserting
+    // directly; it floats above the prompt, not as a separate Pick action.
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("/help"), "got: {screen}");
+    assert!(screen.contains("Show help"), "got: {screen}");
+    assert!(screen.contains("/hello"), "got: {screen}");
+    assert!(screen.contains("Say hello"), "got: {screen}");
+
+    harness.key("RET");
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("/help"));
+    assert!(screen.contains("/help "), "got: {screen}");
+    assert!(!screen.contains("Show help"), "the list should be closed");
 }
 
 #[test]

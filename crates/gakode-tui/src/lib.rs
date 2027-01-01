@@ -1,6 +1,7 @@
 mod app;
 mod bars;
 mod client;
+mod completion;
 mod floats;
 mod screen;
 mod theme;
@@ -12,6 +13,7 @@ mod harness;
 
 pub use app::{App, Exit, TuiError, run, run_loop};
 pub use client::{Client, ClientError};
+pub use completion::{CompletionItem, CompletionList, is_valid_name};
 pub use theme::Theme;
 pub use view::{
     Action, Binding, Capture, CommandFn, Cx, Handled, PickItem, Place, Registry, RenderCx, Then,

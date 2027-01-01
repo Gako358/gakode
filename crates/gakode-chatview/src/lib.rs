@@ -1,9 +1,12 @@
 mod attachment;
 mod attention;
 mod commands;
+mod completion;
 mod keys;
 mod markdown;
+mod paint;
 mod prompt;
+mod slash;
 mod transcript;
 mod view;
 mod wrap;

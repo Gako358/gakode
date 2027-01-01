@@ -166,12 +166,66 @@ let
     }
   );
   relativeNotesDirEval = mkEval (lib.recursiveUpdate baseManaged { notes.directory = "notes"; });
+  themeEval = mkEval (
+    lib.recursiveUpdate baseManaged {
+      theme = {
+        background = "#ff0000";
+        keyword = "#00ff00";
+      };
+    }
+  );
+  themeInvalidEval = mkEval (lib.recursiveUpdate baseManaged { theme.background = "red"; });
 
   onConfig = parseJsonText onEval.config.xdg.configFile."gakode/config.json".text;
   offConfig = parseJsonText offEval.config.xdg.configFile."gakode/config.json".text;
   notesDisabledConfig =
     parseJsonText
       notesDisabledEval.config.xdg.configFile."gakode/config.json".text;
+  themeConfig = parseJsonText themeEval.config.xdg.configFile."gakode/config.json".text;
+
+  expectedThemeOptions = [
+    "background"
+    "backgroundAlt"
+    "line"
+    "gray"
+    "muted"
+    "foreground"
+    "white"
+    "cyan"
+    "blue"
+    "lightBlue"
+    "red"
+    "coral"
+    "yellow"
+    "green"
+    "purple"
+    "diffAddedBackground"
+    "diffRemovedBackground"
+    "keyword"
+    "string"
+    "comment"
+    "number"
+    "constant"
+    "function"
+    "type"
+    "operator"
+    "escape"
+    "regexp"
+    "tag"
+    "attribute"
+    "annotation"
+    "heading"
+    "strong"
+    "emphasis"
+    "link"
+    "inlineCode"
+    "quote"
+    "listMarker"
+    "quotedString"
+    "path"
+    "proseNumber"
+    "command"
+  ];
 
   artifactsCheck =
     pkgs.runCommand "gakode-hm-module-test"
@@ -317,5 +371,28 @@ assert onConfig.skillsDirs == offConfig.skillsDirs;
 assert onConfig.commandsDirs == [ ];
 assert onConfig.jail.enable == true && onConfig.jail.launcher != null;
 assert offConfig.jail.enable == false && offConfig.jail.launcher == null;
+
+# no theme key by default: an older running daemon rejects an unknown key.
+assert !(onConfig ? theme);
+assert !(offConfig ? theme);
+
+# only set colours reach config.json, under their own names.
+assert
+  themeConfig.theme == {
+    background = "#ff0000";
+    keyword = "#00ff00";
+  };
+
+# there are exactly 41 theme options, with these names.
+assert
+  lib.sort (a: b: a < b) (lib.attrNames onEval.options.programs.gakode.theme)
+  == lib.sort (a: b: a < b) expectedThemeOptions;
+
+# a value that is not null or "#rrggbb" fails evaluation.
+assert
+  !(builtins.tryEval (
+    builtins.deepSeq themeInvalidEval.config.xdg.configFile."gakode/config.json".text
+      themeInvalidEval.config.xdg.configFile."gakode/config.json".text
+  )).success;
 
 artifactsCheck
