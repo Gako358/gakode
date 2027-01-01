@@ -336,9 +336,12 @@ async fn invalid_init_probe_records_even_a_partial_premature_write() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut probe = fixture_ready(&listener).await;
     let mut stdin = fake.stdin.take().unwrap();
-    stdin.write_all(b"early sentinel").await.unwrap();
+    stdin
+        .write_all(b"{\"shouldQuery\":false}\nearly sentinel")
+        .await
+        .unwrap();
+    let mut probe = fixture_ready(&listener).await;
     probe.write_all(b"?").await.unwrap();
     let output = tokio::time::timeout(Duration::from_secs(10), fake.wait_with_output())
         .await

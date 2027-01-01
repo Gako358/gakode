@@ -18,10 +18,11 @@ pub struct CommandSpec<'a> {
 /// unverified against the real program (R-4, S-3): `--strict-mcp-config`,
 /// `--tools ""`, `--setting-sources ""`, `--allowedTools`, `--effort`.
 ///
-/// `--tools ""` and `--setting-sources ""` apply even without an MCP config
-/// (`compact()`, the doctor probe): otherwise claude's own default tools
-/// would never be empty, and the fail-closed init check (`valid_init` with
-/// `expect_gateway = false`) could never pass against a real binary.
+/// `--tools ""`, `--setting-sources ""` and `--strict-mcp-config` apply even
+/// without an MCP config (`compact()`, the doctor probe): otherwise claude
+/// offers its own default tools and the account's claude.ai connectors, and
+/// the fail-closed init check (`valid_init` with `expect_gateway = false`)
+/// could never pass against a real binary.
 pub fn build(spec: &CommandSpec<'_>) -> Command {
     let mut cmd = Command::new(spec.program);
     cmd.current_dir(spec.cwd)
@@ -39,14 +40,14 @@ pub fn build(spec: &CommandSpec<'_>) -> Command {
         .arg("--tools")
         .arg("")
         .arg("--setting-sources")
-        .arg("");
+        .arg("")
+        .arg("--strict-mcp-config");
     if let Some(id) = spec.resume {
         cmd.arg("--resume").arg(id);
     }
     if let Some(mcp_config) = spec.mcp_config {
         cmd.arg("--mcp-config")
             .arg(mcp_config)
-            .arg("--strict-mcp-config")
             .arg("--allowedTools")
             .arg("mcp__gakode__*");
     }
@@ -124,9 +125,9 @@ mod tests {
         let args: Vec<_> = cmd.as_std().get_args().collect();
         assert!(!args.contains(&std::ffi::OsStr::new("--mcp-config")));
         assert!(!args.contains(&std::ffi::OsStr::new("--allowedTools")));
-        assert!(!args.contains(&std::ffi::OsStr::new("--strict-mcp-config")));
-        // Without these two, claude's own default tools would never be
-        // empty and compact()/the doctor probe could never pass init.
+        // Without these, claude's own default tools and connectors would never
+        // be empty and compact()/the doctor probe could never pass init.
+        assert!(args.contains(&std::ffi::OsStr::new("--strict-mcp-config")));
         assert!(args.contains(&std::ffi::OsStr::new("--tools")));
         assert!(args.contains(&std::ffi::OsStr::new("--setting-sources")));
     }

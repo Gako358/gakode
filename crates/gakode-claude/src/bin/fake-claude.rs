@@ -47,7 +47,7 @@ fn main() {
 
     match mode.as_str() {
         "gakode-test-extra-tool" => {
-            emit(&json!({
+            emit_init(json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__read_file", "Bash"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
@@ -63,6 +63,7 @@ fn main() {
             }
         }
         "gakode-test-sentinel-invalid-init" => {
+            read_handshake();
             let mut probe = UnixStream::connect(fixture_socket(&marker)).unwrap();
             let mut request = [0];
             probe.read_exact(&mut request).unwrap();
@@ -88,7 +89,7 @@ fn main() {
             }));
         }
         "gakode-test-sentinel-valid" => {
-            emit(&json!({
+            emit_init(json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__read_file"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
@@ -110,7 +111,7 @@ fn main() {
             thread::sleep(Duration::from_millis(500));
         }
         "gakode-test-tool-call" => {
-            emit(&json!({
+            emit_init(json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__shell_command"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
@@ -128,7 +129,7 @@ fn main() {
             eprintln!("fake-claude: simulated crash, no API key configured");
         }
         "gakode-test-exit-during-call" => {
-            emit(&json!({
+            emit_init(json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__shell_command"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
@@ -144,7 +145,7 @@ fn main() {
             let _ = probe.read_exact(&mut byte);
         }
         "gakode-test-orphan-child" => {
-            emit(&json!({
+            emit_init(json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__read_file"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
@@ -162,7 +163,7 @@ fn main() {
                 // before even reporting init.
                 return;
             }
-            emit(&json!({
+            emit_init(json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__read_file"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
@@ -175,7 +176,7 @@ fn main() {
             );
         }
         "gakode-test-compact" => {
-            emit(&json!({
+            emit_init(json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": [], "mcp_servers": [],
             }));
@@ -191,11 +192,12 @@ fn main() {
             );
         }
         _ => {
-            emit(&json!({
+            let init = json!({
                 "type": "system", "subtype": "init", "session_id": session_id,
                 "tools": ["mcp__gakode__read_file"],
                 "mcp_servers": [{"name": "gakode", "status": "connected"}],
-            }));
+            });
+            emit_init(init.clone());
             let received = read_one_stdin_line(&marker);
             let prompt = prompt_file
                 .as_deref()
@@ -205,6 +207,8 @@ fn main() {
                 &marker,
                 &format!("resume={resume:?} received={received} prompt={prompt}"),
             );
+            emit(&init);
+            emit(&json!({"type": "stream_event", "event": {"type": "message_start"}}));
             emit(&json!({
                 "type": "assistant",
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
@@ -229,6 +233,29 @@ fn emit(v: &Value) {
     let mut out = io::stdout();
     let _ = writeln!(out, "{v}");
     let _ = out.flush();
+}
+
+/// Like the real program, which reports init only once a user message arrives.
+fn emit_init(init: Value) {
+    read_handshake();
+    emit(&init);
+    emit(
+        &json!({"type": "result", "subtype": "success", "session_id": init["session_id"],
+        "total_cost_usd": 0, "usage": {}}),
+    );
+}
+
+/// Reads byte by byte, so nothing after the handshake is buffered out of sight
+/// of the premature-stdin probe.
+fn read_handshake() {
+    let stdin = io::stdin();
+    let mut line = Vec::new();
+    let mut byte = [0u8];
+    while rustix::io::read(&stdin, &mut byte).unwrap() == 1 && byte != *b"\n" {
+        line.push(byte[0]);
+    }
+    let line: Value = serde_json::from_slice(&line).unwrap();
+    assert_eq!(line["shouldQuery"], false, "unexpected handshake: {line}");
 }
 
 fn read_one_stdin_line(marker: &Option<PathBuf>) -> String {

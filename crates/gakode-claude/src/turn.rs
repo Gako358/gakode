@@ -22,11 +22,10 @@ use crate::command::{self, CommandSpec};
 use crate::mcp_config;
 use crate::mcp_server::{self, GakodeMcpHandler};
 use crate::process;
-use crate::protocol::{self, McpServerStatus, OutLine, WireBlock};
+use crate::protocol::{self, InLine, McpServerStatus, OutLine, WireBlock};
 
-/// No real claude has ever been reachable to measure a realistic bound; this
-/// is deliberately generous so a slow but working start is never mistaken
-/// for a hang (IF-05: "init that never comes"). Shrunk under `cfg(test)` so
+/// Deliberately generous so a slow but working start is never mistaken for a
+/// hang (IF-05: "init that never comes"). Shrunk under `cfg(test)` so
 /// the in-crate unit test below does not have to wait a real minute.
 #[cfg(not(test))]
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -121,6 +120,20 @@ fn valid_init(tools: &[String], servers: &[McpServerStatus], expect_gateway: boo
     }
 }
 
+fn check_init(
+    tools: &[String],
+    servers: &[McpServerStatus],
+    expect_gateway: bool,
+) -> Result<(), String> {
+    if valid_init(tools, servers, expect_gateway) {
+        Ok(())
+    } else {
+        Err(format!(
+            "claude reported tools or MCP servers outside gakode: {tools:?} {servers:?}"
+        ))
+    }
+}
+
 struct Spawned {
     child: Child,
     stdin: ChildStdin,
@@ -178,36 +191,56 @@ async fn wait_for_init(
     registry: &CallRegistry,
     expect_gateway: bool,
 ) -> Result<(), InitFailure> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(InitFailure::Cancelled),
-        _ = registry.wait_premature() => {
-            Err(InitFailure::Protocol(
-                "a tool call arrived before init was accepted".to_string(),
-            ))
-        }
-        line = lines.next_line() => {
-            let text = match line {
-                Ok(Some(text)) => text,
-                Ok(None) => {
-                    return Err(InitFailure::Exited("claude exited before init".to_string()));
-                }
-                Err(e) => {
-                    return Err(InitFailure::Exited(format!("reading claude stdout: {e}")));
-                }
-            };
-            match serde_json::from_str::<OutLine>(&text) {
-                Ok(OutLine::System { subtype, tools, mcp_servers, .. }) if subtype == "init" => {
-                    if valid_init(&tools, &mcp_servers, expect_gateway) {
-                        Ok(())
-                    } else {
-                        Err(InitFailure::Protocol(format!(
-                            "claude reported tools or MCP servers outside gakode: {tools:?} {mcp_servers:?}"
-                        )))
-                    }
-                }
-                Ok(_) => Err(InitFailure::Protocol("claude produced output before init".to_string())),
-                Err(e) => Err(InitFailure::Protocol(format!("could not parse claude output: {e}"))),
+    let mut initialized = false;
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(InitFailure::Cancelled),
+            _ = registry.wait_premature() => {
+                return Err(InitFailure::Protocol(
+                    "a tool call arrived before init was accepted".to_string(),
+                ));
+            }
+            line = lines.next_line() => line,
+        };
+        let text = match line {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                return Err(InitFailure::Exited("claude exited before init".to_string()));
+            }
+            Err(e) => {
+                return Err(InitFailure::Exited(format!("reading claude stdout: {e}")));
+            }
+        };
+        match serde_json::from_str::<OutLine>(&text) {
+            Ok(OutLine::System {
+                subtype,
+                tools,
+                mcp_servers,
+                ..
+            }) if subtype == "init" => {
+                check_init(&tools, &mcp_servers, expect_gateway).map_err(InitFailure::Protocol)?;
+                initialized = true;
+            }
+            // The handshake's own result must be consumed here, or `exchange`
+            // would take it for the end of the turn.
+            Ok(OutLine::Result { subtype, .. }) if initialized => {
+                return if subtype == "success" {
+                    Ok(())
+                } else {
+                    Err(InitFailure::Protocol(format!("claude result: {subtype}")))
+                };
+            }
+            Ok(OutLine::System { .. } | OutLine::Other) => {}
+            Ok(_) => {
+                return Err(InitFailure::Protocol(
+                    "claude produced output before the handshake finished".to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(InitFailure::Protocol(format!(
+                    "could not parse claude output: {e}"
+                )));
             }
         }
     }
@@ -230,6 +263,19 @@ async fn wait_for_init_bounded(
             "claude did not send init within {INIT_TIMEOUT:?}"
         ))),
     }
+}
+
+/// Gets claude to report init, and checks it, before any project text is sent.
+async fn handshake(
+    proc: &mut Spawned,
+    cancel: &CancellationToken,
+    registry: &CallRegistry,
+    expect_gateway: bool,
+) -> Result<(), InitFailure> {
+    write_line(&mut proc.stdin, &protocol::handshake_line())
+        .await
+        .map_err(|e| InitFailure::Exited(format!("claude did not accept the handshake: {e}")))?;
+    wait_for_init_bounded(&mut proc.lines, cancel, registry, expect_gateway).await
 }
 
 fn input_blocks(system: &str, history: &[Message], resuming: bool) -> Vec<WireBlock> {
@@ -261,8 +307,11 @@ fn compact_input_blocks(system: &str, history: &[Message], resuming: bool) -> Ve
 }
 
 async fn write_input_line(stdin: &mut ChildStdin, blocks: Vec<WireBlock>) -> Result<(), String> {
-    let line = protocol::input_line(blocks);
-    let mut text = serde_json::to_string(&line).map_err(|e| e.to_string())?;
+    write_line(stdin, &protocol::input_line(blocks)).await
+}
+
+async fn write_line(stdin: &mut ChildStdin, line: &InLine) -> Result<(), String> {
+    let mut text = serde_json::to_string(line).map_err(|e| e.to_string())?;
     text.push('\n');
     stdin
         .write_all(text.as_bytes())
@@ -293,6 +342,7 @@ async fn to_gakode_message(
                 let (call_id, result) = registry.take_result(&tool_use_id).await;
                 parts.push(protocol::tool_output_part(call_id, &tool_use_id, result));
             }
+            WireBlock::Other => {}
         }
     }
     if parts.is_empty() {
@@ -452,7 +502,7 @@ async fn attempt_turn(
     ));
 
     let outcome_result: Result<TurnOutcome, TurnError> =
-        match wait_for_init_bounded(&mut proc.lines, cancel, &registry, true).await {
+        match handshake(&mut proc, cancel, &registry, true).await {
             Err(InitFailure::Cancelled) => Ok(TurnOutcome::Cancelled),
             Err(InitFailure::Exited(message)) => Err(TurnError::Exited(message)),
             Err(InitFailure::Protocol(message)) => Err(TurnError::Other(message)),
@@ -549,7 +599,11 @@ async fn exchange(
                             Err(TurnError::Other(format!("claude result: {subtype}")))
                         };
                     }
-                    Ok(OutLine::System { .. }) => {}
+                    // claude reports init again for every user message.
+                    Ok(OutLine::System { subtype, tools, mcp_servers, .. }) if subtype == "init" => {
+                        check_init(&tools, &mcp_servers, true).map_err(TurnError::Other)?;
+                    }
+                    Ok(OutLine::System { .. } | OutLine::Other) => {}
                     Err(e) => return Err(TurnError::Other(format!("could not parse claude output: {e}"))),
                 }
             }
@@ -628,22 +682,21 @@ async fn attempt_compact(
     };
     let mut proc = spawn(&spec).await?;
 
-    let result =
-        match wait_for_init_bounded(&mut proc.lines, cancel, &CallRegistry::new(), false).await {
-            Err(InitFailure::Cancelled) => Err(TurnError::Other("cancelled".to_string())),
-            Err(InitFailure::Exited(message)) => Err(TurnError::Exited(message)),
-            Err(InitFailure::Protocol(message)) => Err(TurnError::Other(message)),
-            Ok(()) => {
-                compact_exchange(
-                    &mut proc.stdin,
-                    &mut proc.lines,
-                    input,
-                    resume.is_some(),
-                    cancel,
-                )
-                .await
-            }
-        };
+    let result = match handshake(&mut proc, cancel, &CallRegistry::new(), false).await {
+        Err(InitFailure::Cancelled) => Err(TurnError::Other("cancelled".to_string())),
+        Err(InitFailure::Exited(message)) => Err(TurnError::Exited(message)),
+        Err(InitFailure::Protocol(message)) => Err(TurnError::Other(message)),
+        Ok(()) => {
+            compact_exchange(
+                &mut proc.stdin,
+                &mut proc.lines,
+                input,
+                resume.is_some(),
+                cancel,
+            )
+            .await
+        }
+    };
 
     let result = finish(proc, result).await;
     drop(files);
@@ -724,7 +777,7 @@ pub async fn probe_turn(program: &str, paths: &Paths) -> Result<(), String> {
     let cancel = CancellationToken::new();
 
     let registry = CallRegistry::new();
-    match wait_for_init_bounded(&mut proc.lines, &cancel, &registry, false).await {
+    match handshake(&mut proc, &cancel, &registry, false).await {
         Err(InitFailure::Exited(message)) => {
             return finish(proc, Err(TurnError::Exited(message))).await;
         }
@@ -734,13 +787,11 @@ pub async fn probe_turn(program: &str, paths: &Paths) -> Result<(), String> {
         Err(InitFailure::Cancelled) | Ok(()) => {}
     }
 
-    let line = protocol::input_line(vec![WireBlock::Text {
+    let ping = vec![WireBlock::Text {
         text: "ping".to_string(),
-    }]);
-    let mut text = serde_json::to_string(&line).map_err(|e| e.to_string())?;
-    text.push('\n');
-    if let Err(e) = proc.stdin.write_all(text.as_bytes()).await {
-        return finish(proc, Err(TurnError::Other(e.to_string()))).await;
+    }];
+    if let Err(e) = write_input_line(&mut proc.stdin, ping).await {
+        return finish(proc, Err(TurnError::Other(e))).await;
     }
 
     let result = loop {

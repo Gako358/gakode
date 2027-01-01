@@ -15,9 +15,11 @@ pub fn strip_prefix(name: &str) -> &str {
 const PREFIX_EXPLANATION: &str = "Your tools are provided by one MCP server named \"gakode\" and appear to you as \
      \"mcp__gakode__<tool>\"; gakode's own chat log and approvals use the name after that prefix.";
 
-const STARTUP_PROMPT: &str = "You are starting a gakode turn. Wait for the first user message; \
-it carries the full turn instructions and context. Treat that first message's SYSTEM section as \
+const STARTUP_PROMPT: &str = "You are starting a gakode turn. Wait for the first user message with \
+a SYSTEM section; it carries the full turn instructions and context. Treat that SYSTEM section as \
 the system prompt for this turn.";
+
+const HANDSHAKE_TEXT: &str = "gakode handshake; the turn follows in the next message.";
 
 pub fn startup_prompt() -> &'static str {
     STARTUP_PROMPT
@@ -74,6 +76,8 @@ pub enum WireBlock {
     Image {
         source: ImageSource,
     },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -111,22 +115,45 @@ pub enum OutLine {
         #[serde(default)]
         usage: WireUsage,
     },
+    /// Lines gakode has no use for, such as `stream_event` and `rate_limit_event`.
+    #[serde(other)]
+    Other,
 }
 
 /// A line of `--input-format stream-json`, written to the program's stdin.
 #[derive(Serialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InLine {
-    User { message: WireMessage },
+    User {
+        message: WireMessage,
+        #[serde(rename = "shouldQuery", skip_serializing_if = "Option::is_none")]
+        should_query: Option<bool>,
+    },
 }
 
-pub fn input_line(blocks: Vec<WireBlock>) -> InLine {
+fn user_line(blocks: Vec<WireBlock>, should_query: Option<bool>) -> InLine {
     InLine::User {
         message: WireMessage {
             role: "user".to_string(),
             content: blocks,
         },
+        should_query,
     }
+}
+
+pub fn input_line(blocks: Vec<WireBlock>) -> InLine {
+    user_line(blocks, None)
+}
+
+/// claude reports init only after a first user message. `shouldQuery: false`
+/// gets that init, and an empty result, without a model call.
+pub fn handshake_line() -> InLine {
+    user_line(
+        vec![WireBlock::Text {
+            text: HANDSHAKE_TEXT.to_string(),
+        }],
+        Some(false),
+    )
 }
 
 pub fn message_to_blocks(message: &GakodeMessage) -> Vec<WireBlock> {
@@ -217,6 +244,27 @@ mod tests {
         let prompt = system_prompt("be terse");
         assert!(prompt.contains("be terse"));
         assert!(prompt.contains(MCP_PREFIX));
+    }
+
+    #[test]
+    fn output_gakode_does_not_use_still_parses() {
+        for line in [
+            r#"{"type":"stream_event","event":{"type":"message_stop"},"session_id":"s"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+        ] {
+            assert!(matches!(serde_json::from_str(line), Ok(OutLine::Other)));
+        }
+        let block = r#"{"type":"redacted_thinking","data":"x"}"#;
+        assert!(matches!(serde_json::from_str(block), Ok(WireBlock::Other)));
+    }
+
+    #[test]
+    fn only_the_handshake_asks_for_no_query() {
+        let handshake = serde_json::to_value(handshake_line()).unwrap();
+        assert_eq!(handshake["type"], "user");
+        assert_eq!(handshake["shouldQuery"], false);
+        let input = serde_json::to_value(input_line(vec![])).unwrap();
+        assert!(input.get("shouldQuery").is_none());
     }
 
     #[test]
