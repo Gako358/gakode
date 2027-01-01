@@ -182,6 +182,31 @@ fn tool_calls_fold_and_unfold_with_tab() {
 }
 
 #[test]
+fn prompts_have_a_header_and_long_actions_take_one_row() {
+    let chat = ChatId::from("c-look");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 40, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-look", ChatState::Idle));
+    snapshot.records.push(record(Message {
+        role: Role::User,
+        parts: vec![Part::Text {
+            text: "please look".into(),
+        }],
+    }));
+    let path = format!("{}.rs", "long/".repeat(30));
+    snapshot.records.push(record(tool_call_message(&path)));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    let screen = harness.screen();
+    let row = |text: &str| screen.iter().position(|l| l.contains(text)).unwrap();
+    assert_eq!(row("> please look"), row("You") + 1);
+    assert_eq!(screen.iter().filter(|l| l.contains("long/")).count(), 1);
+    assert!(screen[row("long/")].trim_end().ends_with('…'));
+}
+
+#[test]
 fn gx_then_j_moves_the_cursor_down_exactly_one_line() {
     let chat = ChatId::from("c-gx");
     let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
@@ -2715,7 +2740,7 @@ fn a_wrapped_message_taller_than_the_screen_can_be_read_row_by_row() {
 fn keys_copy_from_the_transcript_even_while_text_streams_in() {
     let chat = ChatId::from("c-yank");
     let mut harness = chat_with(&chat, &["alpha beta".into(), "gamma".into()], 80, 24);
-    harness.key("g g V");
+    harness.key("g g j V");
     live(&mut harness, &chat, "streamed");
     assert!(harness.screen().join("\n").contains("VISUAL"));
     harness.key("y");

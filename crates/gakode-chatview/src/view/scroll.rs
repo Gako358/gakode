@@ -25,7 +25,9 @@ impl ChatView {
     }
 
     fn row_starts(&self, line: usize) -> Vec<usize> {
-        wrap::row_starts(self.line_text(line), self.cols)
+        self.tlines
+            .get(line)
+            .map_or_else(|| vec![0], |line| line_row_starts(line, self.cols))
     }
 
     fn last_row_of(&self, line: usize) -> usize {

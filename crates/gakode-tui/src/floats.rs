@@ -12,10 +12,12 @@ use ratatui::widgets::{
 use serde_json::Value;
 
 use crate::completion::{CompletionItem, CompletionList};
+use crate::theme::Theme;
 use crate::view::{Action, Capture, Cx, Handled, PickItem, RenderCx, View, ViewSpec};
 
 const PROMPT_MARKER: &str = "> ";
 const PROMPT_PLACEHOLDER: &str = "type here";
+const PICKER_PLACEHOLDER: &str = "type to filter";
 const PROMPT_HINT: &str = " RET: confirm  ESC: cancel ";
 const PROMPT_HINT_DIRECTORIES: &str = " TAB: complete  RET: confirm  ESC: cancel ";
 
@@ -58,6 +60,85 @@ fn scroll_to_cursor(text: &str, max_width: u16) -> (String, u16) {
     (graphemes[start..].concat(), total.min(max_width) as u16)
 }
 
+/// Draws the one-row text input in `row` and returns where its cursor belongs.
+fn render_input_row(
+    text: &str,
+    placeholder: &str,
+    row: Rect,
+    buf: &mut Buffer,
+    theme: &Theme,
+) -> (u16, u16) {
+    let row_style = Style::default().bg(theme.line);
+    buf.set_style(row, row_style);
+
+    let marker_width = Span::raw(PROMPT_MARKER).width() as u16;
+    buf.set_stringn(
+        row.x,
+        row.y,
+        PROMPT_MARKER,
+        row.width as usize,
+        row_style.fg(theme.white),
+    );
+    let text_x = row.x + marker_width.min(row.width);
+    let text_width = row.width.saturating_sub(marker_width);
+    let last_col = row.x + row.width - 1;
+
+    if text.is_empty() {
+        buf.set_stringn(
+            text_x,
+            row.y,
+            placeholder,
+            text_width as usize,
+            row_style.fg(theme.muted),
+        );
+        return (text_x.min(last_col), row.y);
+    }
+    // One column is kept free of text so the cursor can sit right after it
+    // instead of on the border.
+    let text_render_width = text_width.saturating_sub(1);
+    let (visible, cursor_offset) = scroll_to_cursor(text, text_render_width);
+    buf.set_stringn(
+        text_x,
+        row.y,
+        &visible,
+        text_render_width as usize,
+        row_style.fg(theme.white),
+    );
+    ((text_x + cursor_offset).min(last_col), row.y)
+}
+
+/// Finds the characters of `needle` in order, not necessarily adjacent, in `haystack`.
+/// Returns the length and start of the tightest such stretch.
+fn fuzzy_span(haystack: &[char], needle: &[char]) -> Option<(usize, usize)> {
+    let (first, rest) = needle.split_first()?;
+    (0..haystack.len())
+        .filter(|&start| haystack[start] == *first)
+        .filter_map(|start| {
+            let mut end = start + 1;
+            for c in rest {
+                end += haystack[end..].iter().position(|h| h == c)? + 1;
+            }
+            Some((end - start, start))
+        })
+        .min()
+}
+
+/// Sort key of a picker item, best first; `None` when it does not match. Details match
+/// only as a substring: project paths share long prefixes that nearly any short filter
+/// would match fuzzily.
+fn match_rank(item: &PickItem, filter: &str) -> Option<(bool, usize, bool, usize)> {
+    let filter = filter.to_lowercase();
+    let needle: Vec<char> = filter.chars().collect();
+    let label: Vec<char> = item.label.to_lowercase().chars().collect();
+    if let Some((span, start)) = fuzzy_span(&label, &needle) {
+        return Some((false, span, span != label.len(), start));
+    }
+    item.detail
+        .to_lowercase()
+        .contains(&filter)
+        .then_some((true, 0, false, 0))
+}
+
 pub(crate) struct PickerView {
     title: String,
     items: Vec<PickItem>,
@@ -75,22 +156,20 @@ impl PickerView {
         }
     }
 
-    /// Indices of `items` matching the current filter (case-insensitive substring of the
-    /// label or detail), in original order.
+    /// Indices of `items` matching the current filter, best match first and otherwise in
+    /// original order.
     fn matching(&self) -> Vec<usize> {
         if self.filter.is_empty() {
             return (0..self.items.len()).collect();
         }
-        let needle = self.filter.to_lowercase();
-        self.items
+        let mut ranked: Vec<_> = self
+            .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                item.label.to_lowercase().contains(&needle)
-                    || item.detail.to_lowercase().contains(&needle)
-            })
-            .map(|(i, _)| i)
-            .collect()
+            .filter_map(|(i, item)| Some((match_rank(item, &self.filter)?, i)))
+            .collect();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, i)| i).collect()
     }
 }
 
@@ -161,16 +240,23 @@ impl View for PickerView {
     fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
     fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)> {
-        let title = if self.filter.is_empty() {
-            self.title.clone()
-        } else {
-            format!("{} / {}", self.title, self.filter)
-        };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(self.title.clone());
         let inner = block.inner(area);
         block
             .style(Style::default().fg(cx.theme.fg).bg(cx.theme.bg_alt))
             .render(area, buf);
+        if inner.width == 0 || inner.height == 0 {
+            return None;
+        }
+        let row = Rect { height: 1, ..inner };
+        let cursor = render_input_row(&self.filter, PICKER_PLACEHOLDER, row, buf, cx.theme);
+        let list_area = Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        };
         let matching = self.matching();
         let items: Vec<ListItem> = matching
             .iter()
@@ -187,8 +273,8 @@ impl View for PickerView {
             Some(self.selected.min(matching.len() - 1))
         };
         let mut state = ListState::default().with_selected(selected);
-        StatefulWidget::render(list, inner, buf, &mut state);
-        None
+        StatefulWidget::render(list, list_area, buf, &mut state);
+        Some(cursor)
     }
 }
 
@@ -484,44 +570,7 @@ impl View for PromptView {
             width: inner.width,
             height: 1,
         };
-        let row_style = Style::default().bg(cx.theme.line);
-        buf.set_style(row, row_style);
-
-        let marker_width = Span::raw(PROMPT_MARKER).width() as u16;
-        buf.set_stringn(
-            row.x,
-            row.y,
-            PROMPT_MARKER,
-            row.width as usize,
-            row_style.fg(cx.theme.white),
-        );
-        let text_x = row.x + marker_width.min(row.width);
-        let text_width = row.width.saturating_sub(marker_width);
-        let last_col = row.x + row.width - 1;
-
-        let cursor = if self.text.is_empty() {
-            buf.set_stringn(
-                text_x,
-                row.y,
-                PROMPT_PLACEHOLDER,
-                text_width as usize,
-                row_style.fg(cx.theme.muted),
-            );
-            (text_x.min(last_col), row.y)
-        } else {
-            // One column is kept free of text so the cursor can sit right after it
-            // instead of on the border.
-            let text_render_width = text_width.saturating_sub(1);
-            let (visible, cursor_offset) = scroll_to_cursor(&self.text, text_render_width);
-            buf.set_stringn(
-                text_x,
-                row.y,
-                &visible,
-                text_render_width as usize,
-                row_style.fg(cx.theme.white),
-            );
-            ((text_x + cursor_offset).min(last_col), row.y)
-        };
+        let cursor = render_input_row(&self.text, PROMPT_PLACEHOLDER, row, buf, cx.theme);
 
         if let Some(completion) = &self.completion {
             let available = inner.height.saturating_sub(1);
@@ -606,10 +655,10 @@ impl View for ConfirmView {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROMPT_HINT, PROMPT_PLACEHOLDER, PromptView, scroll_to_cursor};
+    use super::{PROMPT_HINT, PROMPT_PLACEHOLDER, PickerView, PromptView, scroll_to_cursor};
     use crate::completion::{CompletionItem, CompletionList};
     use crate::theme::Theme;
-    use crate::view::{Action, Cx, Handled, RenderCx, View};
+    use crate::view::{Action, Cx, Handled, PickItem, RenderCx, View};
     use gakode_contracts::{Catalog, Overview};
     use gakode_core::{InputEvent, Key, KeyCode, Mods};
     use ratatui::buffer::Buffer;
@@ -646,6 +695,79 @@ mod tests {
             },
             &mut cx,
         );
+    }
+
+    fn filtered_labels(items: &[(&str, &str)], filter: &str) -> Vec<String> {
+        let mut view = PickerView::new("Switch project".to_string(), pick_items(items));
+        view.filter = filter.to_string();
+        view.matching()
+            .into_iter()
+            .map(|i| view.items[i].label.clone())
+            .collect()
+    }
+
+    fn pick_items(items: &[(&str, &str)]) -> Vec<PickItem> {
+        items
+            .iter()
+            .map(|(label, detail)| PickItem {
+                label: label.to_string(),
+                detail: detail.to_string(),
+                actions: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn picker_matches_characters_in_order_ignoring_case() {
+        let items = [("emacs-flake", ""), ("Gakode", ""), ("dotfiles", "")];
+        assert_eq!(filtered_labels(&items, "gkd"), ["Gakode"]);
+        assert_eq!(filtered_labels(&items, "EFL"), ["emacs-flake"]);
+        assert!(filtered_labels(&items, "dkg").is_empty());
+    }
+
+    #[test]
+    fn picker_lists_the_tightest_label_match_first_and_path_matches_last() {
+        let items = [
+            ("notes", "/home/me/api/notes"),
+            ("a-pretty-idea", ""),
+            ("my-api", ""),
+            ("api-web", ""),
+            ("api", ""),
+        ];
+        assert_eq!(
+            filtered_labels(&items, "api"),
+            ["api", "api-web", "my-api", "a-pretty-idea", "notes"]
+        );
+    }
+
+    #[test]
+    fn picker_paths_do_not_match_fuzzily() {
+        let items = [("notes", "/home/me/Projects/notes")];
+        assert!(filtered_labels(&items, "hmp").is_empty());
+        assert_eq!(filtered_labels(&items, "projects/no"), ["notes"]);
+    }
+
+    #[test]
+    fn picker_shows_the_typed_filter_above_the_matches() {
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let mut view = PickerView::new(
+            "Switch project".to_string(),
+            pick_items(&[("dotfiles", ""), ("gakode", "")]),
+        );
+        let area = Rect::new(0, 0, 30, 5);
+        let mut buf = Buffer::empty(area);
+        let cursor = view.render(area, &mut buf, &render_cx(&theme, &overview));
+        assert_eq!(text_at(&buf, 1, 1, 16), "> type to filter");
+        assert_eq!(text_at(&buf, 1, 2, 8), "dotfiles");
+        assert_eq!(cursor, Some((3, 1)));
+
+        view.filter = "gkd".to_string();
+        let mut buf = Buffer::empty(area);
+        let cursor = view.render(area, &mut buf, &render_cx(&theme, &overview));
+        assert_eq!(text_at(&buf, 1, 1, 6), "> gkd ");
+        assert_eq!(text_at(&buf, 1, 2, 6), "gakode");
+        assert_eq!(cursor, Some((6, 1)));
     }
 
     #[test]

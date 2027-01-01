@@ -1,4 +1,4 @@
-use gakode_contracts::{ChatSummary, Overview};
+use gakode_contracts::{ChatSummary, Overview, ProjectState};
 use gakode_core::sanitize;
 
 use crate::view::ViewSpec;
@@ -94,11 +94,29 @@ pub(crate) fn bottom_bar_text(spec: &ViewSpec, overview: &Overview, now: u64) ->
     }
 }
 
+/// Right end of the bottom row: which safeguards are off. Empty when none are.
+pub(crate) fn bottom_bar_warning(spec: &ViewSpec, overview: &Overview) -> &'static str {
+    let allow_all = bar_chat(spec, overview).is_some_and(|c| c.allow_all);
+    // `jailed` is also false for a project that was never started, so it only counts
+    // while a worker is starting or running.
+    let unjailed = pane_project(spec, overview)
+        .and_then(|id| overview.projects.iter().find(|p| p.id == id))
+        .is_some_and(|p| {
+            !p.jailed && matches!(p.state, ProjectState::Starting { .. } | ProjectState::Ready)
+        });
+    match (allow_all, unjailed) {
+        (true, true) => "❄ ALLOW ALL │ UNJAILED",
+        (true, false) => "❄ ALLOW ALL",
+        (false, true) => "❄ UNJAILED",
+        (false, false) => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gakode_contracts::testing::{chat_summary, project_summary};
-    use gakode_contracts::{ChatState, ProjectState, TermKind, TermSummary};
+    use gakode_contracts::{ChatState, TermKind, TermSummary};
     use gakode_core::config::ModelRef;
 
     fn project(name: &str) -> gakode_contracts::ProjectSummary {
@@ -238,6 +256,45 @@ mod tests {
             bottom_bar_text(&spec, &overview, 999_999),
             "total 1h 02m 03s │ last 2m 04s"
         );
+    }
+
+    #[test]
+    fn bottom_bar_warning_names_each_safeguard_that_is_off() {
+        for (allow_all, jailed, expected) in [
+            (false, true, ""),
+            (true, true, "❄ ALLOW ALL"),
+            (false, false, "❄ UNJAILED"),
+            (true, false, "❄ ALLOW ALL │ UNJAILED"),
+        ] {
+            let mut project = project("PROJECT");
+            project.jailed = jailed;
+            let mut chat = chat_in(&project, "c-1");
+            chat.allow_all = allow_all;
+            let spec = ViewSpec::chat(&chat.id);
+            let overview = Overview {
+                projects: vec![project],
+                chats: vec![chat],
+                ..Overview::default()
+            };
+            assert_eq!(bottom_bar_warning(&spec, &overview), expected);
+        }
+    }
+
+    #[test]
+    fn bottom_bar_warning_shows_unjailed_without_chats_but_not_for_a_closed_project() {
+        for (state, expected) in [
+            (ProjectState::Ready, "❄ UNJAILED"),
+            (ProjectState::Closed, ""),
+        ] {
+            let mut project = project_summary("PROJECT", state);
+            project.jailed = false;
+            let spec = ViewSpec::project(&project.id);
+            let overview = Overview {
+                projects: vec![project],
+                ..Overview::default()
+            };
+            assert_eq!(bottom_bar_warning(&spec, &overview), expected);
+        }
     }
 
     #[test]

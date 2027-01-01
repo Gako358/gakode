@@ -28,10 +28,9 @@ use gakode_vim::{Access, Pos, TextBuffer, VimEvent, VimMode, graphemes};
 use crate::attachment::{PendingImageState, Prepared, Raster, Source, prepare};
 use crate::attention::{AttentionState, QuestionState};
 use crate::keys::{ctrl_only, no_ctrl_alt_logo, no_mods};
-use crate::markdown::Paint;
 use crate::paint;
 use crate::prompt::Prompt;
-use crate::transcript::{self, ImageKey, LineKind, TLine};
+use crate::transcript::{self, FoldId, ImageKey, LineKind, TLine};
 use crate::wrap;
 
 mod complete;
@@ -119,7 +118,7 @@ pub struct ChatView {
     live_text: String,
     live_reasoning: String,
     running: BTreeMap<CallId, RunningInfo>,
-    expanded: HashSet<CallId>,
+    expanded: HashSet<FoldId>,
     transcript: TextBuffer,
     tlines: Vec<TLine>,
     committed_line_count: usize,
@@ -166,6 +165,15 @@ pub struct ChatView {
     pending_files: Option<complete::PendingFiles>,
     #[cfg(test)]
     committed_rebuilds: usize,
+}
+
+/// Fold headers are cut at the edge instead of wrapped, so each action takes one row.
+fn line_row_starts(line: &TLine, width: u16) -> Vec<usize> {
+    if line.kind == LineKind::ToolFold {
+        vec![0]
+    } else {
+        wrap::row_starts(&line.text, width)
+    }
 }
 
 impl ChatView {
@@ -643,20 +651,7 @@ impl ChatView {
         for (call, info) in &self.running {
             let detail = gakode_core::sanitize(&info.detail).replace('\n', " ");
             let line = format!("⏵ {} {detail}", info.name);
-            transcript::push_text_line(
-                &mut self.tlines,
-                &mut self.joined_text,
-                TLine {
-                    text: line,
-                    call: Some(call.clone()),
-                    path: None,
-                    agent_chat: None,
-                    message_start: true,
-                    kind: LineKind::ToolFold,
-                    image: None,
-                    paint: Paint::Plain,
-                },
-            );
+            transcript::append_running_line(&mut self.tlines, &mut self.joined_text, call, line);
         }
 
         if use_tail && self.committed_text_boundary != 0 {
@@ -1190,9 +1185,9 @@ impl ChatView {
 
     fn toggle_fold(&mut self) {
         let line = self.transcript.cursor().line;
-        if let Some(call) = self.tlines.get(line).and_then(|l| l.call.clone()) {
-            if !self.expanded.remove(&call) {
-                self.expanded.insert(call);
+        if let Some(fold) = self.tlines.get(line).and_then(|l| l.fold.clone()) {
+            if !self.expanded.remove(&fold) {
+                self.expanded.insert(fold);
             }
             self.rebuild_transcript();
         }
@@ -1631,7 +1626,7 @@ impl ChatView {
                 break;
             }
             let symbols: Vec<&str> = graphemes(&line.text).collect();
-            let starts = wrap::row_starts(&line.text, area.width);
+            let starts = line_row_starts(line, area.width);
             let styles = wrap::styles(&line.text, &paint::styled_line(line, theme));
             let first = if index == top.line { top.row } else { 0 };
             for (row, start) in starts.iter().copied().enumerate().skip(first) {
@@ -1644,7 +1639,12 @@ impl ChatView {
                     let image = self.image_row_line(key, image_row, area.width, color_ok, theme);
                     buf.set_line(area.x, y, &image, area.width);
                 }
+                if matches!(line.kind, LineKind::UserHeader | LineKind::User) {
+                    let row = Rect::new(area.x, y, area.width, 1);
+                    buf.set_style(row, Style::default().bg(theme.line));
+                }
                 let mut x = 0;
+                let mut cut = false;
                 // An empty line still has one cell for the cursor and the selection.
                 for i in start..end.max(start + 1) {
                     let symbol = symbols.get(i).copied().unwrap_or(" ");
@@ -1658,6 +1658,7 @@ impl ChatView {
                         cursor_cell = Some((at, y));
                     }
                     if x + cells > width {
+                        cut = true;
                         continue;
                     }
                     if selection.is_some_and(|(from, to)| {
@@ -1676,6 +1677,10 @@ impl ChatView {
                         }
                     }
                     x += cells;
+                }
+                if line.kind == LineKind::ToolFold && cut && width > 0 {
+                    let style = Style::default().fg(theme.muted);
+                    buf.set_string(area.right() - 1, y, "…", style);
                 }
                 y += 1;
             }
@@ -2731,6 +2736,7 @@ impl View for ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown::Paint;
     use gakode_contracts::testing::chat_summary;
     use gakode_contracts::{Message, Overview, Role, ToolCall, ToolResult};
 
@@ -2979,20 +2985,7 @@ mod tests {
             let mut text = built.text;
             for (call, info) in &view.running {
                 let line = format!("⏵ {} {}", info.name, gakode_core::sanitize(&info.detail));
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&line);
-                tlines.push(TLine {
-                    text: line,
-                    call: Some(call.clone()),
-                    path: None,
-                    agent_chat: None,
-                    message_start: true,
-                    kind: LineKind::ToolFold,
-                    image: None,
-                    paint: Paint::Plain,
-                });
+                transcript::append_running_line(&mut tlines, &mut text, call, line);
             }
             view.tlines = tlines;
             let old_cursor = view.transcript.cursor();
@@ -3058,8 +3051,9 @@ mod tests {
         }
 
         fn toggle_fold(&mut self, call: &CallId) {
-            if !self.view.expanded.remove(call) {
-                self.view.expanded.insert(call.clone());
+            let fold = FoldId::Call(call.clone());
+            if !self.view.expanded.remove(&fold) {
+                self.view.expanded.insert(fold);
             }
             self.rebuild();
         }
@@ -3255,7 +3249,7 @@ mod tests {
         let fold_line = view
             .tlines
             .iter()
-            .position(|line| line.call.as_ref() == Some(&tool_call_id))
+            .position(|line| line.fold == Some(FoldId::Call(tool_call_id.clone())))
             .expect("expected a tool fold line");
         view.transcript.set_cursor(Pos {
             line: fold_line,
@@ -3703,6 +3697,12 @@ mod tests {
         let user_row = find_row(&buf, area, "> check code too");
         assert_eq!(cell_at(&buf, area, user_row, "code").fg, theme.cyan);
         assert_ne!(cell_at(&buf, area, user_row, "check").fg, theme.cyan);
+
+        for row in [user_row - 1, user_row] {
+            assert_eq!(buf[(0, row)].bg, theme.line);
+            assert_eq!(buf[(area.width - 1, row)].bg, theme.line);
+        }
+        assert_ne!(buf[(0, assistant_row)].bg, theme.line);
     }
 
     #[test]
@@ -3771,7 +3771,7 @@ mod tests {
     fn plain_tline(text: &str, paint: Paint) -> TLine {
         TLine {
             text: text.to_string(),
-            call: None,
+            fold: None,
             path: None,
             agent_chat: None,
             message_start: true,
@@ -3875,7 +3875,7 @@ mod tests {
             args: serde_json::json!({}),
         };
         let mut expanded = HashSet::new();
-        expanded.insert(call.id.clone());
+        expanded.insert(FoldId::Call(call.id.clone()));
         view.expanded = expanded;
         view.snapshot = Some(snapshot(
             &chat,
@@ -3941,7 +3941,7 @@ mod tests {
             args: serde_json::json!({}),
         };
         let mut expanded = HashSet::new();
-        expanded.insert(call.id.clone());
+        expanded.insert(FoldId::Call(call.id.clone()));
         view.expanded = expanded;
         view.snapshot = Some(snapshot(
             &chat,
@@ -4012,7 +4012,7 @@ mod tests {
             args: serde_json::json!({}),
         };
         let mut expanded = HashSet::new();
-        expanded.insert(call.id.clone());
+        expanded.insert(FoldId::Call(call.id.clone()));
         view.expanded = expanded;
         let unified = format!("+{}\n", "x".repeat(40));
         view.snapshot = Some(snapshot(
@@ -4440,7 +4440,7 @@ mod tests {
         view.more_before = initial.more_before;
         view.snapshot = Some(initial);
         view.rebuild_transcript();
-        assert_eq!(view.transcript.cursor().line, 0);
+        assert_eq!(view.tlines[view.transcript.cursor().line].text, "> page0");
 
         view.apply_history(vec![message_record(
             20,
@@ -4462,11 +4462,12 @@ mod tests {
             .map(|r| r.seq)
             .collect();
         assert_eq!(seqs, vec![20, 30]);
-        // The previously visible line (page0, at line 0 before this page loaded) keeps its
-        // cursor position, shifted down by the one newly prepended line, instead of the
-        // viewport jumping to show the new top; with only two lines total the viewport (far
+        // The previously visible line (page0) keeps its cursor position, shifted down by
+        // the newly prepended lines, instead of the
+        // viewport jumping to show the new top; with only five lines total the viewport (far
         // taller here) shows everything, so the top stays at 0.
-        assert_eq!(view.transcript.cursor().line, 1);
+        assert_eq!(view.transcript.cursor().line, 4);
+        assert_eq!(view.tlines[4].text, "> page0");
         assert_eq!(view.transcript_top, 0);
     }
 
@@ -4492,8 +4493,9 @@ mod tests {
             text_message(Role::User, "older"),
         )]);
 
-        assert_eq!(view.transcript.cursor().line, 1);
-        assert_eq!(view.transcript_top, 1);
+        // The older prompt adds its header, its text and a blank line.
+        assert_eq!(view.transcript.cursor().line, 3);
+        assert_eq!(view.transcript_top, 3);
         assert!(view.transcript_top <= view.tlines.len() - view.transcript_rows as usize);
     }
 
@@ -4651,9 +4653,9 @@ mod tests {
             },
         );
         view.snapshot = Some(snapshot(&chat, vec![output]));
-        view.expanded.insert(call.id.clone());
+        view.expanded.insert(FoldId::Call(call.id.clone()));
         view.rebuild_transcript();
-        assert!(view.tlines.iter().all(|l| l.call.is_none()));
+        assert!(view.tlines.iter().all(|l| l.fold.is_none()));
 
         let call_record = message_record(
             1,
@@ -4668,7 +4670,7 @@ mod tests {
         let fold_lines: Vec<&TLine> = view
             .tlines
             .iter()
-            .filter(|l| l.call.as_ref() == Some(&call.id))
+            .filter(|l| l.fold == Some(FoldId::Call(call.id.clone())))
             .collect();
         assert!(fold_lines.iter().any(|l| l.text.contains("status: Ok")));
         assert!(!view.joined_text.contains("(running)"));

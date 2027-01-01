@@ -225,7 +225,7 @@ Known limits: the first build may be slow depending on what is already in `targe
 | --- | --- |
 | `SPC o` | Overview (`j`/`k` move, `RET` open, `a` approve, `d` deny, `A` answer; on a row without a pending approval `d` marks or unmarks it for deletion and `x` deletes everything marked). Deleting a project removes its chats, terminals and worker from gakode, never its files on disk; it asks for confirmation only when something is running |
 | `SPC q` | Detach client (daemon stays running) |
-| `SPC p p`, `p r`, `p d`, `p c` | Switch project; add directory (`TAB` completes the path); discover projects; clean missing |
+| `SPC p p`, `p r`, `p d`, `p c` | Switch project (type to fuzzy find); add directory (`TAB` completes the path); discover projects; clean missing |
 | `SPC p b`, `SPC TAB` | Chats and terminals of current project |
 | `SPC p f`, `p w`, `SPC SPC`, `SPC f f`, `f g` | Find file in Neovim (current / split); search text |
 | `SPC e E`, `e R`, `e S` | Open project unjailed; restart project worker; global status (`p` filter current project, `i` diagnostics, `RET` open target in split, `q`/`Esc` close) |
@@ -250,7 +250,7 @@ Known limits: the first build may be slow depending on what is already in `targe
 | Chat scrolling: mouse wheel, `j`/`k`, `Down`/`Up`, `C-d`/`C-u`, `PageDown`/`PageUp`, `gg`/`G` | Scroll by screen rows; the wheel and page keys also work while writing. At the bottom the chat follows new text |
 | Chat copy: mouse drag, or `v`/`V` and `y` | Copy to the system clipboard (the terminal must support OSC 52) |
 | Chat paste: your terminal's paste key | Paste into the prompt, which opens if needed and grows with its text up to half the pane |
-| Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Fold tool call; next/prev message; open file; enlarge image (`q`/`Esc` restores) |
+| Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Open or close a tool call or thought; next/prev message; open file; enlarge image (`q`/`Esc` restores). Your prompts are tinted under a `You` header; each action is one line (`✕` if it did not succeed) until opened |
 | `SPC t t`, `t n`, `t o`, `t p`, `t v` | Terminal: toggle, new, split, floating, Neovim |
 | `SPC t l`, `t f`, `t b`, `t r`, `t k` | Terminal: list, next, previous, rename, send interrupt (`C-c`) |
 
@@ -267,7 +267,7 @@ Known limits: the first build may be slow depending on what is already in `targe
 
 ### Status bars
 
-A top bar spans the full width and shows `PROJECT │ AGENT │ PROVIDER/MODEL` (with `(VARIANT)` appended when one is set) for the focused chat, or the project's most recently updated chat from other panes of that project; without a project it shows only `gakode`. A bottom bar shows `total TIME` and, once the chat has a prompt, `working TIME` while it runs or `last TIME` once it finishes. Both times in the bottom bar tick once per second while the shown chat is working. Durations are written as `14s`, `2m 04s`, or `1h 02m 03s`.
+A top bar spans the full width and shows `PROJECT │ AGENT │ PROVIDER/MODEL` (with `(VARIANT)` appended when one is set) for the focused chat, or the project's most recently updated chat from other panes of that project; without a project it shows only `gakode`. A bottom bar shows `total TIME` and, once the chat has a prompt, `working TIME` while it runs or `last TIME` once it finishes. Both times in the bottom bar tick once per second while the shown chat is working. The right end of the bottom bar shows a red `❄ ALLOW ALL` while allow all is on for that chat, `❄ UNJAILED` while the project runs unjailed, or `❄ ALLOW ALL │ UNJAILED` for both; on a narrow terminal the times are cut first. Durations are written as `14s`, `2m 04s`, or `1h 02m 03s`.
 
 ### Built-in slash commands
 

@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, HashSet};
 
 use gakode_contracts::{
     FinishKind, LogBody, LogRecord, Message, Part, Role, ToolCall, ToolContent, ToolDisplay,
-    ToolResult, describe,
+    ToolResult, ToolStatus, describe,
 };
 use gakode_core::{CallId, ChatId, sanitize};
 use gakode_highlight::unified_rows;
+use serde_json::Value;
 
 use crate::markdown::{Paint, flatten, flatten_lines, shift_paint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
+    UserHeader,
     User,
     Assistant,
     ToolFold,
@@ -29,10 +31,17 @@ pub(crate) struct ImageKey {
     pub content: Option<usize>,
 }
 
+/// A part of the transcript that `TAB` opens and closes.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum FoldId {
+    Call(CallId),
+    Thought { seq: u64, part: usize },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TLine {
     pub text: String,
-    pub call: Option<CallId>,
+    pub fold: Option<FoldId>,
     pub path: Option<String>,
     /// Set when this fold line's call produced a `ToolDisplay::Agent { chat }` result, so the
     /// transcript can offer to open the sub-agent's chat.
@@ -54,7 +63,7 @@ pub fn build(
     records: &[LogRecord],
     live_text: &str,
     live_reasoning: &str,
-    expanded: &HashSet<CallId>,
+    expanded: &HashSet<FoldId>,
 ) -> Built {
     let mut lines = committed_lines(records, expanded);
     push_live_lines(&mut lines, live_text, live_reasoning);
@@ -101,7 +110,45 @@ pub(crate) fn image_at(records: &[LogRecord], key: ImageKey) -> Option<(&str, &s
     }
 }
 
-fn committed_lines(records: &[LogRecord], expanded: &HashSet<CallId>) -> Vec<TLine> {
+#[derive(PartialEq)]
+enum Block {
+    User,
+    Answer,
+    Actions,
+    Notice,
+}
+
+fn block_of(kind: LineKind) -> Block {
+    match kind {
+        LineKind::UserHeader | LineKind::User => Block::User,
+        LineKind::Assistant => Block::Answer,
+        LineKind::ToolFold | LineKind::ToolBody => Block::Actions,
+        LineKind::Notice | LineKind::Divider => Block::Notice,
+    }
+}
+
+/// Separates what comes next from the line above it; actions stack, and so do notices.
+fn push_gap(lines: &mut Vec<TLine>, next: LineKind) {
+    let Some(last) = lines.last() else {
+        return;
+    };
+    let next = block_of(next);
+    let stacks = matches!(next, Block::Actions | Block::Notice) && block_of(last.kind) == next;
+    let blank = last.text.is_empty() && last.image.is_none();
+    if !stacks && !blank {
+        push_line(
+            lines,
+            String::new(),
+            None,
+            None,
+            false,
+            LineKind::Assistant,
+            Paint::Plain,
+        );
+    }
+}
+
+fn committed_lines(records: &[LogRecord], expanded: &HashSet<FoldId>) -> Vec<TLine> {
     let outputs = tool_outputs(records);
 
     let mut lines = Vec::new();
@@ -148,10 +195,14 @@ fn push_live_lines(lines: &mut Vec<TLine>, live_text: &str, live_reasoning: &str
         push_plain(
             lines,
             format!("… {}", sanitize(live_reasoning)),
-            LineKind::Assistant,
+            LineKind::ToolBody,
         );
     }
-    for flat in flatten_lines(live_text) {
+    let flat_lines = flatten_lines(live_text);
+    if !flat_lines.is_empty() {
+        push_gap(lines, LineKind::Assistant);
+    }
+    for flat in flat_lines {
         push_line(
             lines,
             flat.text,
@@ -172,6 +223,10 @@ pub(crate) fn append_live_lines(
 ) {
     let start = lines.len();
     push_live_lines(lines, live_text, live_reasoning);
+    append_text(lines, text, start);
+}
+
+fn append_text(lines: &[TLine], text: &mut String, start: usize) {
     for (index, line) in lines.iter().enumerate().skip(start) {
         if index != 0 {
             text.push('\n');
@@ -180,12 +235,24 @@ pub(crate) fn append_live_lines(
     }
 }
 
-pub(crate) fn push_text_line(lines: &mut Vec<TLine>, text: &mut String, line: TLine) {
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(&line.text);
-    lines.push(line);
+pub(crate) fn append_running_line(
+    lines: &mut Vec<TLine>,
+    text: &mut String,
+    call: &CallId,
+    line: String,
+) {
+    let start = lines.len();
+    push_gap(lines, LineKind::ToolFold);
+    push_line(
+        lines,
+        line,
+        Some(FoldId::Call(call.clone())),
+        None,
+        true,
+        LineKind::ToolFold,
+        Paint::Plain,
+    );
+    append_text(lines, text, start);
 }
 
 fn push_message(
@@ -193,9 +260,28 @@ fn push_message(
     record_seq: u64,
     message: &Message,
     outputs: &BTreeMap<CallId, (u64, usize, &ToolResult)>,
-    expanded: &HashSet<CallId>,
+    expanded: &HashSet<FoldId>,
 ) {
     let mut first = true;
+    if message.role == Role::User
+        && message.parts.iter().any(|part| match part {
+            Part::Text { text } => !text.trim().is_empty(),
+            Part::Image { .. } => true,
+            _ => false,
+        })
+    {
+        push_gap(lines, LineKind::UserHeader);
+        push_line(
+            lines,
+            "You".to_string(),
+            None,
+            None,
+            first,
+            LineKind::UserHeader,
+            Paint::Plain,
+        );
+        first = false;
+    }
     for (part_index, part) in message.parts.iter().enumerate() {
         match part {
             Part::Text { text } => {
@@ -209,7 +295,11 @@ fn push_message(
                 } else {
                     ("", 0)
                 };
-                for flat in flatten_lines(text) {
+                let flat_lines = flatten_lines(text);
+                if kind == LineKind::Assistant && !flat_lines.is_empty() {
+                    push_gap(lines, kind);
+                }
+                for flat in flat_lines {
                     let paint = shift_paint(flat.paint, shift);
                     push_line(
                         lines,
@@ -224,17 +314,38 @@ fn push_message(
                 }
             }
             Part::Reasoning { text, .. } => {
-                for line in flatten(text).lines() {
-                    push_line(
-                        lines,
-                        format!("… {line}"),
-                        None,
-                        None,
-                        first,
-                        LineKind::Assistant,
-                        Paint::Plain,
-                    );
-                    first = false;
+                let text = flatten(text);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let fold = FoldId::Thought {
+                    seq: record_seq,
+                    part: part_index,
+                };
+                let open = expanded.contains(&fold);
+                push_gap(lines, LineKind::ToolFold);
+                push_line(
+                    lines,
+                    format!("{} Thought", fold_arrow(open)),
+                    Some(fold.clone()),
+                    None,
+                    first,
+                    LineKind::ToolFold,
+                    Paint::Plain,
+                );
+                first = false;
+                if open {
+                    for line in text.lines() {
+                        push_line(
+                            lines,
+                            format!("  {line}"),
+                            Some(fold.clone()),
+                            None,
+                            false,
+                            LineKind::ToolBody,
+                            Paint::Plain,
+                        );
+                    }
                 }
             }
             Part::Image { .. } => {
@@ -248,6 +359,9 @@ fn push_message(
                     part: part_index,
                     content: None,
                 };
+                if kind == LineKind::Assistant {
+                    push_gap(lines, kind);
+                }
                 push_image_lines(lines, key, None, None, first, kind, "[image]");
                 first = false;
             }
@@ -255,12 +369,13 @@ fn push_message(
                 let output = outputs.get(&call.id);
                 let output_loc = output.map(|&(seq, part, _)| (seq, part));
                 let result = output.map(|&(_, _, result)| result);
+                push_gap(lines, LineKind::ToolFold);
                 push_tool(
                     lines,
                     call,
                     result,
                     output_loc,
-                    expanded.contains(&call.id),
+                    expanded.contains(&FoldId::Call(call.id.clone())),
                     first,
                 );
                 first = false;
@@ -294,6 +409,45 @@ fn tool_agent_chat(result: Option<&ToolResult>) -> Option<ChatId> {
     }
 }
 
+fn fold_arrow(open: bool) -> &'static str {
+    if open { "▼" } else { "▶" }
+}
+
+/// One line however long the call is; the whole of it is in the opened fold.
+fn fold_header(call: &ToolCall, result: Option<&ToolResult>, open: bool) -> String {
+    let description = describe(call);
+    let description = sanitize(&description);
+    let mut lines = description.lines();
+    let first = lines.next().unwrap_or_default();
+    let more = if lines.next().is_some() { " …" } else { "" };
+    let failed = if result.is_some_and(|r| r.status != ToolStatus::Ok) {
+        "✕ "
+    } else {
+        ""
+    };
+    format!("{} {failed}{first}{more}", fold_arrow(open))
+}
+
+fn arg_lines(args: &Value) -> Vec<String> {
+    let Some(args) = args.as_object().filter(|args| !args.is_empty()) else {
+        return vec![format!("  args: {}", sanitize(&args.to_string()))];
+    };
+    let mut lines = vec!["  args:".to_string()];
+    for (key, value) in args {
+        let value = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string);
+        let (key, value) = (sanitize(key), sanitize(&value));
+        if value.contains('\n') {
+            lines.push(format!("    {key}:"));
+            lines.extend(value.lines().map(|line| format!("      {line}")));
+        } else {
+            lines.push(format!("    {key}: {value}"));
+        }
+    }
+    lines
+}
+
 fn push_tool(
     lines: &mut Vec<TLine>,
     call: &ToolCall,
@@ -303,11 +457,11 @@ fn push_tool(
     message_start: bool,
 ) {
     let path = tool_path(call, result);
-    let arrow = if expanded { "▼" } else { "▶" };
+    let fold = FoldId::Call(call.id.clone());
     push_line(
         lines,
-        format!("{arrow} {}", describe(call)),
-        Some(call.id.clone()),
+        fold_header(call, result, expanded),
+        Some(fold.clone()),
         path.clone(),
         message_start,
         LineKind::ToolFold,
@@ -321,20 +475,22 @@ fn push_tool(
     if !expanded {
         return;
     }
-    push_line(
-        lines,
-        format!("  args: {}", sanitize(&call.args.to_string())),
-        Some(call.id.clone()),
-        path.clone(),
-        false,
-        LineKind::ToolBody,
-        Paint::Plain,
-    );
+    for line in arg_lines(&call.args) {
+        push_line(
+            lines,
+            line,
+            Some(fold.clone()),
+            path.clone(),
+            false,
+            LineKind::ToolBody,
+            Paint::Plain,
+        );
+    }
     match result {
         None => push_line(
             lines,
             "  (running)".into(),
-            Some(call.id.clone()),
+            Some(fold.clone()),
             path,
             false,
             LineKind::ToolBody,
@@ -344,7 +500,7 @@ fn push_tool(
             push_line(
                 lines,
                 format!("  status: {:?}", result.status),
-                Some(call.id.clone()),
+                Some(fold.clone()),
                 path.clone(),
                 false,
                 LineKind::ToolBody,
@@ -357,7 +513,7 @@ fn push_tool(
                             push_line(
                                 lines,
                                 format!("  {line}"),
-                                Some(call.id.clone()),
+                                Some(fold.clone()),
                                 path.clone(),
                                 false,
                                 LineKind::ToolBody,
@@ -375,7 +531,7 @@ fn push_tool(
                             push_image_lines(
                                 lines,
                                 key,
-                                Some(call.id.clone()),
+                                Some(fold.clone()),
                                 path.clone(),
                                 false,
                                 LineKind::ToolBody,
@@ -393,7 +549,7 @@ fn push_tool(
                 push_line(
                     lines,
                     format!("  diff: {}", sanitize(diff_path)),
-                    Some(call.id.clone()),
+                    Some(fold.clone()),
                     path.clone(),
                     false,
                     LineKind::ToolBody,
@@ -405,7 +561,7 @@ fn push_tool(
                     push_line(
                         lines,
                         format!("  {line}"),
-                        Some(call.id.clone()),
+                        Some(fold.clone()),
                         path.clone(),
                         false,
                         LineKind::ToolBody,
@@ -418,13 +574,14 @@ fn push_tool(
 }
 
 fn push_plain(lines: &mut Vec<TLine>, text: String, kind: LineKind) {
+    push_gap(lines, kind);
     push_line(lines, text, None, None, true, kind, Paint::Plain);
 }
 
 fn push_line(
     lines: &mut Vec<TLine>,
     text: String,
-    call: Option<CallId>,
+    fold: Option<FoldId>,
     path: Option<String>,
     message_start: bool,
     kind: LineKind,
@@ -432,7 +589,7 @@ fn push_line(
 ) {
     lines.push(TLine {
         text,
-        call,
+        fold,
         path,
         agent_chat: None,
         message_start,
@@ -448,7 +605,7 @@ const IMAGE_ROWS: u8 = 6;
 fn push_image_lines(
     lines: &mut Vec<TLine>,
     key: ImageKey,
-    call: Option<CallId>,
+    fold: Option<FoldId>,
     path: Option<String>,
     message_start: bool,
     kind: LineKind,
@@ -456,7 +613,7 @@ fn push_image_lines(
 ) {
     lines.push(TLine {
         text: caption.to_string(),
-        call: call.clone(),
+        fold: fold.clone(),
         path: path.clone(),
         agent_chat: None,
         message_start,
@@ -467,7 +624,7 @@ fn push_image_lines(
     for row in 1..=IMAGE_ROWS {
         lines.push(TLine {
             text: String::new(),
-            call: call.clone(),
+            fold: fold.clone(),
             path: path.clone(),
             agent_chat: None,
             message_start: false,
@@ -485,7 +642,6 @@ pub fn diff_lines(unified: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gakode_contracts::ToolStatus;
 
     fn record(body: LogBody) -> LogRecord {
         LogRecord {
@@ -576,6 +732,101 @@ mod tests {
         (call.id, assistant, output)
     }
 
+    fn assistant(parts: Vec<Part>) -> LogRecord {
+        message_record(
+            9,
+            Message {
+                role: Role::Assistant,
+                parts,
+            },
+        )
+    }
+
+    fn text_part(text: &str) -> Part {
+        Part::Text { text: text.into() }
+    }
+
+    fn shell_call(command: &str) -> ToolCall {
+        ToolCall {
+            id: CallId::new(),
+            provider_id: "1".into(),
+            name: "shell_command".into(),
+            args: serde_json::json!({ "command": command, "timeout": 5 }),
+        }
+    }
+
+    #[test]
+    fn prompts_get_a_header_and_actions_stack_between_answers() {
+        let records = vec![
+            message_record(1, user("fix it")),
+            assistant(vec![
+                Part::Reasoning {
+                    text: "secret plan".into(),
+                    opaque: None,
+                },
+                text_part("looking"),
+                Part::ToolCall {
+                    call: shell_call("ls"),
+                },
+                Part::ToolCall {
+                    call: shell_call("pwd"),
+                },
+                text_part("done"),
+            ]),
+        ];
+        let built = build(&records, "", "", &HashSet::new());
+        assert_eq!(
+            built.text,
+            "You\n> fix it\n\n▶ Thought\n\nlooking\n\n\
+             ▶ shell_command ls\n▶ shell_command pwd\n\ndone"
+        );
+    }
+
+    #[test]
+    fn a_tool_result_message_gets_no_prompt_header() {
+        let (_, call, output) = tool_pair(1, 2, "a.png", image_result(Vec::new(), None));
+        let built = build(&[call, output], "", "", &HashSet::new());
+        assert_eq!(built.text, "▶ view_image a.png");
+    }
+
+    #[test]
+    fn a_thought_opens_on_its_own() {
+        let records = vec![assistant(vec![Part::Reasoning {
+            text: "secret plan".into(),
+            opaque: None,
+        }])];
+        let expanded = HashSet::from([FoldId::Thought { seq: 9, part: 0 }]);
+        let built = build(&records, "", "", &expanded);
+        assert_eq!(built.text, "▼ Thought\n  secret plan");
+    }
+
+    #[test]
+    fn a_multi_line_command_keeps_a_one_line_header_and_opens_readably() {
+        let call = shell_call("cat <<E\nhi\nE");
+        let id = FoldId::Call(call.id.clone());
+        let records = vec![assistant(vec![Part::ToolCall { call }])];
+        let folded = build(&records, "", "", &HashSet::new());
+        assert_eq!(folded.text, "▶ shell_command cat <<E …");
+
+        let opened = build(&records, "", "", &HashSet::from([id]));
+        assert!(
+            opened.text.contains(
+                "  args:\n    command:\n      cat <<E\n      hi\n      E\n    timeout: 5"
+            ),
+            "got: {}",
+            opened.text
+        );
+    }
+
+    #[test]
+    fn a_failed_call_is_marked_while_folded() {
+        let mut result = image_result(Vec::new(), Some("no such file"));
+        result.status = ToolStatus::Error;
+        let (_, call, output) = tool_pair(1, 2, "a.png", result);
+        let built = build(&[call, output], "", "", &HashSet::new());
+        assert_eq!(built.text, "▶ ✕ view_image a.png");
+    }
+
     #[test]
     fn live_text_shows_while_streaming_then_disappears_once_committed() {
         let expanded = HashSet::new();
@@ -619,7 +870,7 @@ mod tests {
         assert!(!folded.text.contains("args:"));
 
         let mut expanded = HashSet::new();
-        expanded.insert(call.id.clone());
+        expanded.insert(FoldId::Call(call.id.clone()));
         let unfolded = build(&records, "", "", &expanded);
         assert!(unfolded.text.contains("▼ "));
         assert!(unfolded.text.contains("args:"));
@@ -711,7 +962,7 @@ mod tests {
         assert!(folded.lines.iter().all(|line| line.image.is_none()));
 
         let mut expanded = HashSet::new();
-        expanded.insert(call_id);
+        expanded.insert(FoldId::Call(call_id));
         let opened = build(&records, "", "", &expanded);
         assert!(opened.text.contains("caption text"));
 
@@ -749,7 +1000,7 @@ mod tests {
             image_result(vec![("image/png", "AAA")], None),
         );
         let mut expanded = HashSet::new();
-        expanded.insert(call_id);
+        expanded.insert(FoldId::Call(call_id));
 
         let only_output = vec![output.clone()];
         let before = build(&only_output, "", "", &expanded);
@@ -790,8 +1041,8 @@ mod tests {
         let records = vec![assistant_a, output_a, assistant_b, output_b];
 
         let mut expanded = HashSet::new();
-        expanded.insert(call_a);
-        expanded.insert(call_b);
+        expanded.insert(FoldId::Call(call_a));
+        expanded.insert(FoldId::Call(call_b));
 
         let built = build(&records, "", "", &expanded);
         assert_eq!(built.text.matches("view_image shot.png").count(), 2);
@@ -939,7 +1190,7 @@ mod tests {
         let fold_line = built
             .lines
             .iter()
-            .find(|line| line.call.as_ref() == Some(&call.id))
+            .find(|line| line.fold == Some(FoldId::Call(call.id.clone())))
             .expect("fold line for the call exists");
         assert_eq!(fold_line.agent_chat, Some(sub_chat));
     }
@@ -993,7 +1244,7 @@ mod tests {
             },
         );
         let mut expanded = HashSet::new();
-        expanded.insert(call.id.clone());
+        expanded.insert(FoldId::Call(call.id.clone()));
         let built = build(&[assistant, output], "", "", &expanded);
         let plus_line = built
             .lines
@@ -1037,7 +1288,7 @@ mod tests {
             },
         );
         let mut expanded = HashSet::new();
-        expanded.insert(call.id.clone());
+        expanded.insert(FoldId::Call(call.id.clone()));
         let built = build(&[assistant, output], "", "", &expanded);
 
         let expected = unified_rows("a.rs", &["+added".to_string(), "-removed".to_string()]);

@@ -13,6 +13,7 @@ use gakode_core::{ChatId, InputEvent, Key, Mods, MouseButton, MouseKind, Project
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Direction, Rect};
 use ratatui::style::{Color, Style};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -1264,6 +1265,12 @@ impl App {
         let style = Style::default().fg(self.theme.fg).bg(self.theme.bg_alt);
         let top = bars::top_bar_text(&spec, &self.overview);
         let bottom = bars::bottom_bar_text(&spec, &self.overview, now);
+        let warning = Line::raw(bars::bottom_bar_warning(&spec, &self.overview));
+        let warning_width = (warning.width() as u16).min(area.width);
+        let text_width = match warning_width {
+            0 => area.width,
+            width => area.width.saturating_sub(width + 1),
+        };
         Paragraph::new(top).style(style).render(
             Rect {
                 x: area.x,
@@ -1273,15 +1280,30 @@ impl App {
             },
             buf,
         );
-        Paragraph::new(bottom).style(style).render(
+        let bottom_row = Rect {
+            x: area.x,
+            y: area.y + area.height - 1,
+            width: area.width,
+            height: 1,
+        };
+        buf.set_style(bottom_row, style);
+        Paragraph::new(bottom).render(
             Rect {
-                x: area.x,
-                y: area.y + area.height - 1,
-                width: area.width,
-                height: 1,
+                width: text_width,
+                ..bottom_row
             },
             buf,
         );
+        Paragraph::new(warning)
+            .style(Style::default().fg(self.theme.red))
+            .render(
+                Rect {
+                    x: area.x + area.width - warning_width,
+                    width: warning_width,
+                    ..bottom_row
+                },
+                buf,
+            );
     }
 }
 
@@ -2488,6 +2510,35 @@ mod tests {
             screen[5].starts_with("total 0s"),
             "bottom bar missing: {screen:?}"
         );
+    }
+
+    #[test]
+    fn the_bottom_bar_warning_is_red_at_the_right_edge_and_cuts_the_times_first() {
+        let mut project = project_summary("PROJ", ProjectState::Ready);
+        project.jailed = false;
+        let mut app = app_with_project_pane(project.id.as_str(), 40, 6);
+        let mut chat = chat_summary("c-1", ChatState::Idle);
+        chat.project = project.id.clone();
+        chat.allow_all = true;
+        app.overview(Overview {
+            projects: vec![project],
+            chats: vec![chat],
+            ..Overview::default()
+        });
+
+        assert_eq!(
+            app.screen(40, 6)[5],
+            format!("total 0s{:>32}", "❄ ALLOW ALL │ UNJAILED")
+        );
+        assert_eq!(app.screen(28, 6)[5], "total ❄ ALLOW ALL │ UNJAILED");
+        assert_eq!(app.screen(11, 6)[5], "❄ ALLOW ALL");
+
+        let area = Rect::new(0, 0, 40, 6);
+        let mut buf = Buffer::empty(area);
+        app.render_into(area, &mut buf);
+        assert_eq!(buf[(39, 5)].fg, app.theme.red);
+        assert_eq!(buf[(39, 5)].bg, app.theme.bg_alt);
+        assert_eq!(buf[(0, 5)].fg, app.theme.fg);
     }
 
     #[test]

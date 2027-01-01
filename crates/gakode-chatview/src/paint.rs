@@ -1,6 +1,6 @@
 use gakode_highlight::{code_spans, unified_line};
 use gakode_tui::Theme;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::markdown::Paint;
@@ -8,13 +8,17 @@ use crate::transcript::{LineKind, TLine};
 
 pub(crate) fn styled_line(line: &TLine, theme: &Theme) -> Line<'static> {
     let color = match line.kind {
+        LineKind::UserHeader => theme.light_blue,
         LineKind::User => theme.white,
         LineKind::Assistant => theme.fg,
         LineKind::ToolFold | LineKind::ToolBody => theme.muted,
         LineKind::Notice => theme.yellow,
         LineKind::Divider => theme.blue,
     };
-    let base = Style::default().fg(color);
+    let mut base = Style::default().fg(color);
+    if line.kind == LineKind::UserHeader {
+        base = base.add_modifier(Modifier::BOLD);
+    }
     match &line.paint {
         Paint::Plain => Line::from(Span::styled(line.text.clone(), base)),
         Paint::Code { start, line: code } => match line.text.get(*start..) {
@@ -72,7 +76,7 @@ mod tests {
     fn plain_tline(text: &str, paint: Paint) -> TLine {
         TLine {
             text: text.to_string(),
-            call: None,
+            fold: None,
             path: None,
             agent_chat: None,
             message_start: true,
