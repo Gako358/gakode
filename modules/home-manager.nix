@@ -466,12 +466,14 @@ in
 
     claude.package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
-      default = null;
+      default = pkgs.claude-code;
+      defaultText = lib.literalExpression "pkgs.claude-code";
       description = ''
         Claude package whose `bin/claude` is compiled in as the program for
         the `claude` provider, `gakode login claude` and `gakode doctor`.
-        The package is also added to `home.packages`; for example
-        `pkgs.claude-code` (unfree). This is applied to `package` via
+        The package is also added to `home.packages`. The default is unfree,
+        so it needs `allowUnfree` or a matching `allowUnfreePredicate`;
+        otherwise set this to `null`. This is applied to `package` via
         `overrideAttrs` setting `GAKODE_BUNDLED_CLAUDE`, so an explicitly set
         `package` is rebuilt the same way and must honour that variable at
         build time like the flake's `gakode`. `null` leaves `package`

@@ -87,6 +87,7 @@ let
   baseManaged = {
     enable = true;
     package = gakodeStub;
+    claude.package = null;
     nixMcp = {
       enable = true;
       roots = [ "/tmp/gakode-hm-test-root" ];
@@ -100,8 +101,9 @@ let
     agentBus.package = agentBusStub;
   };
 
-  mkEval =
-    overrides:
+  mkEval = mkEvalWith pkgs;
+  mkEvalWith =
+    pkgs: overrides:
     lib.evalModules {
       specialArgs = { inherit pkgs; };
       modules = [
@@ -118,6 +120,9 @@ let
     }
   );
   claudeEval = mkEval (lib.recursiveUpdate baseManaged { claude.package = claudeStub; });
+  claudeDefaultEval = mkEvalWith (pkgs // { claude-code = claudeStub; }) (
+    removeAttrs baseManaged [ "claude" ]
+  );
   offEval = mkEval (lib.recursiveUpdate baseManaged { jail.enable = false; });
   dockerOnEval = mkEval (
     lib.recursiveUpdate baseManaged {
@@ -291,6 +296,9 @@ assert
 assert
   claudeEval.config.systemd.user.services.gakode.Service.ExecStart
   != onEval.config.systemd.user.services.gakode.Service.ExecStart;
+
+# claude-code is bundled by default.
+assert claudeDefaultEval.config.home.packages == claudeEval.config.home.packages;
 
 assert onEval.config.home.packages == [ gakodeStub ];
 assert !(gakodeStub ? GAKODE_BUNDLED_CLAUDE);

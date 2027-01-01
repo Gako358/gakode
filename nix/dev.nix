@@ -35,6 +35,7 @@
             programs.gakode = {
               enable = true;
               package = devPackageStub;
+              claude.package = null;
               nixMcp = {
                 enable = true;
                 slice = null;
