@@ -5,8 +5,9 @@ use gakode_contracts::{
     ToolResult, describe,
 };
 use gakode_core::{CallId, ChatId, sanitize};
+use gakode_highlight::unified_rows;
 
-use crate::markdown::flatten;
+use crate::markdown::{Paint, flatten, flatten_lines, shift_paint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
@@ -41,6 +42,7 @@ pub struct TLine {
     /// Row within the image block: 0 is the `[image]` caption, 1..=6 are the reserved rows
     /// painted in place over the original text.
     pub(crate) image: Option<(ImageKey, u8)>,
+    pub(crate) paint: Paint,
 }
 
 pub struct Built {
@@ -149,8 +151,16 @@ fn push_live_lines(lines: &mut Vec<TLine>, live_text: &str, live_reasoning: &str
             LineKind::Assistant,
         );
     }
-    for line in flatten(live_text).lines() {
-        push_plain(lines, line.to_string(), LineKind::Assistant);
+    for flat in flatten_lines(live_text) {
+        push_line(
+            lines,
+            flat.text,
+            None,
+            None,
+            true,
+            LineKind::Assistant,
+            flat.paint,
+        );
     }
 }
 
@@ -194,9 +204,22 @@ fn push_message(
                 } else {
                     LineKind::Assistant
                 };
-                let prefix = if message.role == Role::User { "> " } else { "" };
-                for line in flatten(text).lines() {
-                    push_line(lines, format!("{prefix}{line}"), None, None, first, kind);
+                let (prefix, shift) = if message.role == Role::User {
+                    ("> ", 2)
+                } else {
+                    ("", 0)
+                };
+                for flat in flatten_lines(text) {
+                    let paint = shift_paint(flat.paint, shift);
+                    push_line(
+                        lines,
+                        format!("{prefix}{}", flat.text),
+                        None,
+                        None,
+                        first,
+                        kind,
+                        paint,
+                    );
                     first = false;
                 }
             }
@@ -209,6 +232,7 @@ fn push_message(
                         None,
                         first,
                         LineKind::Assistant,
+                        Paint::Plain,
                     );
                     first = false;
                 }
@@ -287,6 +311,7 @@ fn push_tool(
         path.clone(),
         message_start,
         LineKind::ToolFold,
+        Paint::Plain,
     );
     if let Some(chat) = tool_agent_chat(result)
         && let Some(last) = lines.last_mut()
@@ -303,6 +328,7 @@ fn push_tool(
         path.clone(),
         false,
         LineKind::ToolBody,
+        Paint::Plain,
     );
     match result {
         None => push_line(
@@ -312,6 +338,7 @@ fn push_tool(
             path,
             false,
             LineKind::ToolBody,
+            Paint::Plain,
         ),
         Some(result) => {
             push_line(
@@ -321,6 +348,7 @@ fn push_tool(
                 path.clone(),
                 false,
                 LineKind::ToolBody,
+                Paint::Plain,
             );
             for (content_index, content) in result.content.iter().enumerate() {
                 match content {
@@ -333,6 +361,7 @@ fn push_tool(
                                 path.clone(),
                                 false,
                                 LineKind::ToolBody,
+                                Paint::Plain,
                             );
                         }
                     }
@@ -368,8 +397,11 @@ fn push_tool(
                     path.clone(),
                     false,
                     LineKind::ToolBody,
+                    Paint::Plain,
                 );
-                for line in diff_lines(unified) {
+                let diff = diff_lines(unified);
+                let rows = unified_rows(diff_path, &diff);
+                for (line, row) in diff.into_iter().zip(rows) {
                     push_line(
                         lines,
                         format!("  {line}"),
@@ -377,6 +409,7 @@ fn push_tool(
                         path.clone(),
                         false,
                         LineKind::ToolBody,
+                        Paint::Diff(row),
                     );
                 }
             }
@@ -385,7 +418,7 @@ fn push_tool(
 }
 
 fn push_plain(lines: &mut Vec<TLine>, text: String, kind: LineKind) {
-    push_line(lines, text, None, None, true, kind);
+    push_line(lines, text, None, None, true, kind, Paint::Plain);
 }
 
 fn push_line(
@@ -395,6 +428,7 @@ fn push_line(
     path: Option<String>,
     message_start: bool,
     kind: LineKind,
+    paint: Paint,
 ) {
     lines.push(TLine {
         text,
@@ -404,6 +438,7 @@ fn push_line(
         message_start,
         kind,
         image: None,
+        paint,
     });
 }
 
@@ -427,6 +462,7 @@ fn push_image_lines(
         message_start,
         kind,
         image: Some((key, 0)),
+        paint: Paint::Plain,
     });
     for row in 1..=IMAGE_ROWS {
         lines.push(TLine {
@@ -437,6 +473,7 @@ fn push_image_lines(
             message_start: false,
             kind,
             image: Some((key, row)),
+            paint: Paint::Plain,
         });
     }
 }
@@ -905,5 +942,117 @@ mod tests {
             .find(|line| line.call.as_ref() == Some(&call.id))
             .expect("fold line for the call exists");
         assert_eq!(fold_line.agent_chat, Some(sub_chat));
+    }
+
+    #[test]
+    fn highlight_chat_user_prefix_shifts_inline_paint() {
+        let records = vec![record(LogBody::Message {
+            turn: gakode_core::TurnId::new(),
+            message: user("see `code` here"),
+        })];
+        let built = build(&records, "", "", &HashSet::new());
+        let line = built
+            .lines
+            .iter()
+            .find(|line| line.text.contains("code"))
+            .expect("expected the user line");
+        assert_eq!(line.text, "> see code here");
+        match &line.paint {
+            Paint::Inline(ranges) => {
+                assert_eq!(ranges.len(), 1);
+                assert_eq!(&line.text[ranges[0].clone()], "code");
+            }
+            other => panic!("expected inline paint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn highlight_chat_non_diff_tool_output_stays_plain() {
+        let call = ToolCall {
+            id: CallId::new(),
+            provider_id: "1".into(),
+            name: "shell_command".into(),
+            args: serde_json::json!({}),
+        };
+        let assistant = message_record(
+            1,
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::ToolCall { call: call.clone() }],
+            },
+        );
+        let output = message_record(
+            2,
+            Message {
+                role: Role::User,
+                parts: vec![Part::ToolOutput {
+                    call_id: call.id.clone(),
+                    provider_id: "1".into(),
+                    result: ToolResult::text("+not a diff\n-still not a diff"),
+                }],
+            },
+        );
+        let mut expanded = HashSet::new();
+        expanded.insert(call.id.clone());
+        let built = build(&[assistant, output], "", "", &expanded);
+        let plus_line = built
+            .lines
+            .iter()
+            .find(|line| line.text.contains("+not a diff"))
+            .expect("expected the non-diff tool output line");
+        assert_eq!(plus_line.paint, Paint::Plain);
+    }
+
+    #[test]
+    fn highlight_chat_expanded_diff_pairs_rows_with_lines() {
+        let call = ToolCall {
+            id: CallId::new(),
+            provider_id: "1".into(),
+            name: "edit_file".into(),
+            args: serde_json::json!({}),
+        };
+        let assistant = message_record(
+            1,
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::ToolCall { call: call.clone() }],
+            },
+        );
+        let output = message_record(
+            2,
+            Message {
+                role: Role::User,
+                parts: vec![Part::ToolOutput {
+                    call_id: call.id.clone(),
+                    provider_id: "1".into(),
+                    result: ToolResult {
+                        status: ToolStatus::Ok,
+                        content: Vec::new(),
+                        display: Some(ToolDisplay::Diff {
+                            path: "a.rs".into(),
+                            unified: "+added\n-removed\n".into(),
+                        }),
+                    },
+                }],
+            },
+        );
+        let mut expanded = HashSet::new();
+        expanded.insert(call.id.clone());
+        let built = build(&[assistant, output], "", "", &expanded);
+
+        let expected = unified_rows("a.rs", &["+added".to_string(), "-removed".to_string()]);
+        let added = built
+            .lines
+            .iter()
+            .find(|line| line.text == "  +added")
+            .expect("expected the added diff line");
+        let removed = built
+            .lines
+            .iter()
+            .find(|line| line.text == "  -removed")
+            .expect("expected the removed diff line");
+        assert_eq!(added.paint, Paint::Diff(expected[0].clone()));
+        assert_eq!(removed.paint, Paint::Diff(expected[1].clone()));
+        assert_ne!(expected[0].kind, expected[1].kind);
     }
 }

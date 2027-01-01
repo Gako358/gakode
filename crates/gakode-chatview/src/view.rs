@@ -17,6 +17,7 @@ use gakode_contracts::{
     ToolContent, ToolDisplay, ToolStatus,
 };
 use gakode_core::{AttentionId, CallId, ChatId, InputEvent, Key, KeyCode, Mods, ProjectId, TermId};
+use gakode_highlight::{UnifiedRow, code_spans, extend_tint, unified_line, unified_rows};
 use gakode_tui::{
     Action, Capture, Cx, Handled, PickItem, Place, RenderCx, Theme, Then, View, ViewSpec,
 };
@@ -25,6 +26,7 @@ use gakode_vim::{Access, Pos, TextBuffer, VimEvent, VimMode};
 use crate::attachment::{PendingImageState, Prepared, Raster, Source, prepare};
 use crate::attention::{AttentionState, QuestionState};
 use crate::keys::{ctrl_only, no_ctrl_alt_logo, no_mods};
+use crate::markdown::Paint;
 use crate::prompt::Prompt;
 use crate::transcript::{self, ImageKey, LineKind, TLine};
 
@@ -144,6 +146,7 @@ pub struct ChatView {
     raster_cache_order: VecDeque<ImageKey>,
     enlarged: Option<ImageKey>,
     pending_send: Option<PendingSend>,
+    approval_diff: Vec<UnifiedRow>,
     #[cfg(test)]
     committed_rebuilds: usize,
 }
@@ -194,6 +197,7 @@ impl ChatView {
             raster_cache_order: VecDeque::new(),
             enlarged: None,
             pending_send: None,
+            approval_diff: Vec::new(),
             #[cfg(test)]
             committed_rebuilds: 0,
         }
@@ -557,20 +561,27 @@ impl ChatView {
         self.committed_line_count = built.lines.len();
         self.joined_text = built.text;
         self.committed_text_boundary = self.joined_text.len();
-        self.tlines = built.lines;
+        // Held until the live suffix below has been rebuilt on top of the new committed
+        // lines: dropping the old `CodeLine` handles first would make `code()` miss its
+        // live-growth cache for text it is still highlighting, so it would restart plain.
+        let stale = std::mem::replace(&mut self.tlines, built.lines);
         #[cfg(test)]
         {
             self.committed_rebuilds += 1;
         }
         self.finish_transcript_refresh(was_at_bottom, old_cursor);
+        drop(stale);
     }
 
     fn refresh_live_suffix(&mut self) {
         let old_cursor = self.transcript.cursor();
         let was_at_bottom = old_cursor.line + 1 >= self.tlines.len().max(1);
-        self.tlines.truncate(self.committed_line_count);
+        // See `rebuild_transcript`: the truncated live suffix must stay alive until
+        // `finish_transcript_refresh` has rebuilt it, or its code handles are lost.
+        let stale = self.tlines.split_off(self.committed_line_count);
         self.joined_text.truncate(self.committed_text_boundary);
         self.finish_transcript_refresh(was_at_bottom, old_cursor);
+        drop(stale);
     }
 
     fn finish_transcript_refresh(&mut self, was_at_bottom: bool, old_cursor: Pos) {
@@ -593,6 +604,7 @@ impl ChatView {
                     message_start: true,
                     kind: LineKind::ToolFold,
                     image: None,
+                    paint: Paint::Plain,
                 },
             );
         }
@@ -755,6 +767,13 @@ impl ChatView {
             return;
         }
         self.attention_state_for = Some(item.id.clone());
+        self.approval_diff = match &item.body {
+            AttentionBody::Approval {
+                preview: Some(ToolDisplay::Diff { path, unified }),
+                ..
+            } => unified_rows(path, &transcript::diff_lines(unified)),
+            _ => Vec::new(),
+        };
         match &item.body {
             AttentionBody::Question {
                 options,
@@ -1538,14 +1557,53 @@ impl ChatView {
                     LineKind::Notice => theme.yellow,
                     LineKind::Divider => theme.blue,
                 };
-                let color = if line.text.starts_with("  +") && !line.text.starts_with("  +++") {
-                    theme.green
-                } else if line.text.starts_with("  -") && !line.text.starts_with("  ---") {
-                    theme.red
-                } else {
-                    color
-                };
-                Line::from(Span::styled(line.text.clone(), Style::default().fg(color)))
+                let base = Style::default().fg(color);
+                match &line.paint {
+                    Paint::Plain => Line::from(Span::styled(line.text.clone(), base)),
+                    Paint::Code { start, line: code } => match line.text.get(*start..) {
+                        Some(rest) => {
+                            let mut spans = Vec::new();
+                            if *start > 0 {
+                                spans.push(Span::styled(line.text[..*start].to_string(), base));
+                            }
+                            spans.extend(code_spans(rest, Some(code), base, theme));
+                            Line::from(spans)
+                        }
+                        None => Line::from(Span::styled(line.text.clone(), base)),
+                    },
+                    Paint::Inline(ranges) => {
+                        let accent = Style::default().fg(theme.cyan);
+                        let mut spans = Vec::new();
+                        let mut pos = 0usize;
+                        let mut valid = true;
+                        for r in ranges {
+                            let (Some(gap), Some(piece)) =
+                                (line.text.get(pos..r.start), line.text.get(r.start..r.end))
+                            else {
+                                valid = false;
+                                break;
+                            };
+                            if !gap.is_empty() {
+                                spans.push(Span::styled(gap.to_string(), base));
+                            }
+                            spans.push(Span::styled(piece.to_string(), accent));
+                            pos = r.end;
+                        }
+                        match (valid, line.text.get(pos..)) {
+                            (true, Some(rest)) => {
+                                if !rest.is_empty() {
+                                    spans.push(Span::styled(rest.to_string(), base));
+                                }
+                                Line::from(spans)
+                            }
+                            _ => Line::from(Span::styled(line.text.clone(), base)),
+                        }
+                    }
+                    Paint::Diff(row) => {
+                        let raw = line.text.strip_prefix("  ").unwrap_or(&line.text);
+                        unified_line("  ", raw, row, theme)
+                    }
+                }
             })
             .collect();
         Widget::render(
@@ -1555,6 +1613,7 @@ impl ChatView {
             area,
             buf,
         );
+        extend_tint(area, buf, theme);
     }
 
     /// Paints one of the six reserved image rows as upper-half blocks, two RGB pixels per
@@ -1715,18 +1774,11 @@ impl ChatView {
                         format!("diff: {}", gakode_core::sanitize(path)),
                         Style::default().fg(theme.muted),
                     ));
-                    for diff_line in transcript::diff_lines(unified) {
-                        let color = if diff_line.starts_with('+') && !diff_line.starts_with("+++") {
-                            theme.green
-                        } else if diff_line.starts_with('-') && !diff_line.starts_with("---") {
-                            theme.red
-                        } else {
-                            theme.fg
-                        };
-                        lines.push(Line::from(Span::styled(
-                            diff_line,
-                            Style::default().fg(color),
-                        )));
+                    for (raw, row) in transcript::diff_lines(unified)
+                        .iter()
+                        .zip(&self.approval_diff)
+                    {
+                        lines.push(unified_line("", raw, row, theme));
                     }
                 }
                 lines.push(Line::styled(
@@ -2541,6 +2593,7 @@ impl View for ChatView {
                 attention_area,
                 buf,
             );
+            extend_tint(attention_area, buf, cx.theme);
         }
         let question_free_text = matches!(
             &attention_item,
@@ -2820,6 +2873,7 @@ mod tests {
                     message_start: true,
                     kind: LineKind::ToolFold,
                     image: None,
+                    paint: Paint::Plain,
                 });
             }
             view.tlines = tlines;
@@ -3107,8 +3161,19 @@ mod tests {
         reference.apply_record(cancelled);
         reference.assert_matches(&view);
 
-        let failed = record(
+        let fenced = record(
             7,
+            LogBody::Message {
+                turn: turn.clone(),
+                message: text_message(Role::Assistant, "see\n\n```rust,ignore\nfn main() {}\n```"),
+            },
+        );
+        view.apply_record_push(&fenced);
+        reference.apply_record(fenced);
+        reference.assert_matches(&view);
+
+        let failed = record(
+            8,
             LogBody::TurnFinished {
                 turn,
                 outcome: gakode_contracts::FinishKind::Failed,
@@ -3120,7 +3185,7 @@ mod tests {
         reference.assert_matches(&view);
 
         let reset_records = vec![record(
-            8,
+            9,
             LogBody::Notice {
                 text: "after reset".into(),
             },
@@ -3257,6 +3322,565 @@ mod tests {
 
         assert_eq!(view.transcript.cursor().line, 0);
         assert!(view.transcript.text().contains("first"));
+    }
+
+    /// Finds the first row whose rendered text contains `needle`.
+    fn find_row(buf: &Buffer, area: Rect, needle: &str) -> u16 {
+        (area.y..area.y + area.height)
+            .find(|&y| buf_text_row(buf, area, y).contains(needle))
+            .unwrap_or_else(|| panic!("expected a rendered row containing {needle:?}"))
+    }
+
+    /// The cell at the first occurrence of `substr` within row `y`.
+    fn cell_at<'a>(buf: &'a Buffer, area: Rect, y: u16, substr: &str) -> &'a ratatui::buffer::Cell {
+        let row = buf_text_row(buf, area, y);
+        let x = row
+            .find(substr)
+            .unwrap_or_else(|| panic!("expected {substr:?} on row {row:?}")) as u16;
+        buf.cell((area.x + x, y)).unwrap()
+    }
+
+    fn last_column_bg(buf: &Buffer, area: Rect, y: u16) -> Color {
+        buf.cell((area.x + area.width - 1, y)).unwrap().bg
+    }
+
+    #[test]
+    fn highlight_chat_fence_with_a_blank_first_line_keeps_each_lines_own_colour() {
+        let mut view = ChatView::new(ChatId::new());
+        view.apply_live_push(&LiveEvent::TextDelta {
+            text: "```rust\n\n// c\nfn main() {}\n```".into(),
+        });
+        gakode_highlight::settle();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        // On the buggy index-by-counter code, the blank first line is skipped by the
+        // overlap test and every later line is coloured as the line before it: the
+        // comment renders with no colour at all, and the keyword renders as a comment.
+        let comment_row = find_row(&buf, area, "// c");
+        assert_eq!(cell_at(&buf, area, comment_row, "/").fg, theme.muted);
+
+        let keyword_row = find_row(&buf, area, "fn main");
+        assert_eq!(cell_at(&buf, area, keyword_row, "fn").fg, theme.purple);
+    }
+
+    #[test]
+    fn highlight_chat_fence_with_a_blank_middle_line_keeps_each_lines_own_colour() {
+        let mut view = ChatView::new(ChatId::new());
+        view.apply_live_push(&LiveEvent::TextDelta {
+            text: "```rust\nlet a = 1;\n\nfn main() {}\n```".into(),
+        });
+        gakode_highlight::settle();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        let keyword_row = find_row(&buf, area, "fn main");
+        assert_eq!(cell_at(&buf, area, keyword_row, "fn").fg, theme.purple);
+    }
+
+    #[test]
+    fn highlight_chat_live_delta_keeps_earlier_code_colours_without_settling_again() {
+        let mut view = ChatView::new(ChatId::new());
+        view.apply_live_push(&LiveEvent::TextDelta {
+            text: "```rust\nfn one() {}\nfn two() {}\n".into(),
+        });
+        gakode_highlight::settle();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+        let row_one = find_row(&buf, area, "fn one");
+        assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.purple);
+        let row_two = find_row(&buf, area, "fn two");
+        assert_eq!(cell_at(&buf, area, row_two, "fn").fg, theme.purple);
+
+        view.apply_live_push(&LiveEvent::TextDelta {
+            text: "fn three() {}\n```".into(),
+        });
+        // No settle() here: the first line is already past the worker's completion point
+        // (the last line of a growing block is never marked complete and may legitimately
+        // be recomputed once the worker resumes, but the first line can never be rewound
+        // and so must still show its colour without waiting for the worker again).
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+        let row_one = find_row(&buf, area, "fn one");
+        assert_eq!(cell_at(&buf, area, row_one, "fn").fg, theme.purple);
+    }
+
+    #[test]
+    fn highlight_chat_live_block_keeps_its_colour_once_committed() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat.clone());
+        let text = "```rust\nfn one() {}\n```";
+        view.apply_live_push(&LiveEvent::TextDelta { text: text.into() });
+        gakode_highlight::settle();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+        let row = find_row(&buf, area, "fn one");
+        assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.purple);
+
+        view.snapshot = Some(snapshot(&chat, Vec::new()));
+        view.apply_record_push(&record(
+            1,
+            LogBody::Message {
+                turn: gakode_core::TurnId::new(),
+                message: Message {
+                    role: Role::Assistant,
+                    parts: vec![Part::Text {
+                        text: text.to_string(),
+                    }],
+                },
+            },
+        ));
+        // No `settle()`: committing the exact same text must hit the cache synchronously
+        // and reuse the already-parsed document (see `rebuild_transcript`'s keep-alive).
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+        let row = find_row(&buf, area, "fn one");
+        assert_eq!(cell_at(&buf, area, row, "fn").fg, theme.purple);
+    }
+
+    #[test]
+    fn highlight_chat_inline_code_is_cyan_for_assistant_and_user_text() {
+        let chat = ChatId::from("c-highlight-inline");
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![
+                record(
+                    1,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::Text {
+                                text: "see `code` here".into(),
+                            }],
+                        },
+                    },
+                ),
+                record(
+                    2,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::User,
+                            parts: vec![Part::Text {
+                                text: "check `code` too".into(),
+                            }],
+                        },
+                    },
+                ),
+            ],
+        ));
+        view.rebuild_transcript();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        let assistant_row = find_row(&buf, area, "see code here");
+        assert_eq!(cell_at(&buf, area, assistant_row, "code").fg, theme.cyan);
+        assert_ne!(cell_at(&buf, area, assistant_row, "see").fg, theme.cyan);
+
+        let user_row = find_row(&buf, area, "> check code too");
+        assert_eq!(cell_at(&buf, area, user_row, "code").fg, theme.cyan);
+        assert_ne!(cell_at(&buf, area, user_row, "check").fg, theme.cyan);
+    }
+
+    #[test]
+    fn highlight_chat_fence_label_controls_keyword_colour() {
+        let chat = ChatId::from("c-highlight-label");
+        let mut view = ChatView::new(chat.clone());
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![
+                record(
+                    1,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::Text {
+                                text: "```rust,ignore\nfn main() {}\n```".into(),
+                            }],
+                        },
+                    },
+                ),
+                record(
+                    2,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::Text {
+                                text: "```\nfn plain() {}\n```".into(),
+                            }],
+                        },
+                    },
+                ),
+                record(
+                    3,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::Text {
+                                text: "```notalanguage\nfn unknown() {}\n```".into(),
+                            }],
+                        },
+                    },
+                ),
+            ],
+        ));
+        view.rebuild_transcript();
+        gakode_highlight::settle();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 14);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        let labelled_row = find_row(&buf, area, "fn main");
+        assert_eq!(cell_at(&buf, area, labelled_row, "fn").fg, theme.purple);
+
+        let unlabelled_row = find_row(&buf, area, "fn plain");
+        assert_eq!(cell_at(&buf, area, unlabelled_row, "fn").fg, theme.fg);
+
+        let unknown_row = find_row(&buf, area, "fn unknown");
+        assert_eq!(cell_at(&buf, area, unknown_row, "fn").fg, theme.fg);
+    }
+
+    fn plain_tline(text: &str, paint: Paint) -> TLine {
+        TLine {
+            text: text.to_string(),
+            call: None,
+            path: None,
+            agent_chat: None,
+            message_start: true,
+            kind: LineKind::Assistant,
+            image: None,
+            paint,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn highlight_chat_render_transcript_falls_back_to_plain_on_an_invalid_range() {
+        let mut view = ChatView::new(ChatId::new());
+        view.apply_live_push(&LiveEvent::TextDelta {
+            text: "```rust\nfn f() {}\n```".into(),
+        });
+        let code_line = view
+            .tlines
+            .iter()
+            .find_map(|l| match &l.paint {
+                Paint::Code { line, .. } => Some(line.clone()),
+                _ => None,
+            })
+            .expect("expected a code-painted line");
+        view.tlines = vec![
+            plain_tline(
+                "short",
+                Paint::Code {
+                    start: 50,
+                    line: code_line,
+                },
+            ),
+            plain_tline("hi", Paint::Inline(vec![10..12])),
+        ];
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 20, 4);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        assert!(buf_text_row(&buf, area, 0).contains("short"));
+        assert!(buf_text_row(&buf, area, 1).contains("hi"));
+    }
+
+    #[test]
+    fn highlight_chat_non_diff_tool_output_is_not_tinted_in_the_transcript() {
+        let chat = ChatId::from("c-highlight-plain");
+        let mut view = ChatView::new(chat.clone());
+        let call = ToolCall {
+            id: CallId::new(),
+            provider_id: "1".into(),
+            name: "shell_command".into(),
+            args: serde_json::json!({}),
+        };
+        let mut expanded = HashSet::new();
+        expanded.insert(call.id.clone());
+        view.expanded = expanded;
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![
+                record(
+                    1,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::ToolCall { call: call.clone() }],
+                        },
+                    },
+                ),
+                record(
+                    2,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::User,
+                            parts: vec![Part::ToolOutput {
+                                call_id: call.id,
+                                provider_id: "1".into(),
+                                result: ToolResult::text("+not a diff"),
+                            }],
+                        },
+                    },
+                ),
+            ],
+        ));
+        view.rebuild_transcript();
+        let line = view
+            .tlines
+            .iter()
+            .find(|line| line.text.contains("+not a diff"))
+            .expect("expected the tool output line");
+        assert_eq!(line.paint, Paint::Plain);
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+        let rendered_y = (area.y..area.y + area.height)
+            .find(|&y| buf_text_row(&buf, area, y).contains("+not a diff"))
+            .expect("expected the non-diff output line to render");
+        // The old heuristic coloured any "  +"/"  -" line green/red regardless of whether it
+        // was an actual diff; the sign of a non-diff tool line must now keep the body colour.
+        let sign_x = buf_text_row(&buf, area, rendered_y)
+            .find('+')
+            .expect("expected the sign character on the rendered row") as u16;
+        let cell = buf.cell((area.x + sign_x, rendered_y)).unwrap();
+        assert_ne!(cell.fg, theme.green);
+    }
+
+    #[test]
+    fn highlight_chat_expanded_tool_diff_is_tinted() {
+        let chat = ChatId::from("c-highlight-tool-diff");
+        let mut view = ChatView::new(chat.clone());
+        let call = ToolCall {
+            id: CallId::new(),
+            provider_id: "1".into(),
+            name: "edit_file".into(),
+            args: serde_json::json!({}),
+        };
+        let mut expanded = HashSet::new();
+        expanded.insert(call.id.clone());
+        view.expanded = expanded;
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![
+                record(
+                    1,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::ToolCall { call: call.clone() }],
+                        },
+                    },
+                ),
+                record(
+                    2,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::User,
+                            parts: vec![Part::ToolOutput {
+                                call_id: call.id,
+                                provider_id: "1".into(),
+                                result: ToolResult {
+                                    status: ToolStatus::Ok,
+                                    content: Vec::new(),
+                                    display: Some(ToolDisplay::Diff {
+                                        path: "a.rs".into(),
+                                        unified: "+fn main() {}\n-let x = 1;\n".into(),
+                                    }),
+                                },
+                            }],
+                        },
+                    },
+                ),
+            ],
+        ));
+        view.rebuild_transcript();
+        gakode_highlight::settle();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        let added_row = find_row(&buf, area, "+fn main");
+        assert_eq!(cell_at(&buf, area, added_row, "+").fg, theme.green);
+        assert_eq!(cell_at(&buf, area, added_row, "fn").fg, theme.purple);
+        assert_eq!(last_column_bg(&buf, area, added_row), theme.diff_added_bg);
+
+        let removed_row = find_row(&buf, area, "-let x");
+        assert_eq!(cell_at(&buf, area, removed_row, "-").fg, theme.red);
+        assert_eq!(cell_at(&buf, area, removed_row, "let").fg, theme.purple);
+        assert_eq!(
+            last_column_bg(&buf, area, removed_row),
+            theme.diff_removed_bg
+        );
+    }
+
+    #[test]
+    fn highlight_chat_expanded_tool_diff_wrapped_row_tints_every_row_to_the_last_column() {
+        let chat = ChatId::from("c-highlight-wrap-diff");
+        let mut view = ChatView::new(chat.clone());
+        let call = ToolCall {
+            id: CallId::new(),
+            provider_id: "1".into(),
+            name: "edit_file".into(),
+            args: serde_json::json!({}),
+        };
+        let mut expanded = HashSet::new();
+        expanded.insert(call.id.clone());
+        view.expanded = expanded;
+        let unified = format!("+{}\n", "x".repeat(40));
+        view.snapshot = Some(snapshot(
+            &chat,
+            vec![
+                record(
+                    1,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::Assistant,
+                            parts: vec![Part::ToolCall { call: call.clone() }],
+                        },
+                    },
+                ),
+                record(
+                    2,
+                    LogBody::Message {
+                        turn: gakode_core::TurnId::new(),
+                        message: Message {
+                            role: Role::User,
+                            parts: vec![Part::ToolOutput {
+                                call_id: call.id,
+                                provider_id: "1".into(),
+                                result: ToolResult {
+                                    status: ToolStatus::Ok,
+                                    content: Vec::new(),
+                                    display: Some(ToolDisplay::Diff {
+                                        path: "a.rs".into(),
+                                        unified,
+                                    }),
+                                },
+                            }],
+                        },
+                    },
+                ),
+            ],
+        ));
+        view.rebuild_transcript();
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 10, 20);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &theme);
+
+        // "  +" (3) + 40 'x's = 43 cells, wrapped at width 10 into several rows; walk every
+        // row that still carries the added line's content and check each is tinted to the
+        // last column, rather than assuming an exact row count.
+        let first_row = find_row(&buf, area, "+xxxxxxx");
+        let mut wrapped_rows = 0;
+        for row in first_row..area.y + area.height {
+            if !buf_text_row(&buf, area, row).contains('x') {
+                break;
+            }
+            assert_eq!(
+                last_column_bg(&buf, area, row),
+                theme.diff_added_bg,
+                "row {row} must be tinted to the last column"
+            );
+            wrapped_rows += 1;
+        }
+        assert!(
+            wrapped_rows > 1,
+            "expected the added line to wrap across multiple rows, got {wrapped_rows}"
+        );
+    }
+
+    #[test]
+    fn highlight_chat_approval_preview_diff_is_tinted() {
+        let chat = ChatId::from("c-highlight-approval-diff");
+        let mut view = ChatView::new(chat.clone());
+        let item = AttentionItem {
+            id: AttentionId::new(),
+            project: ProjectId::from("p-test"),
+            chat: chat.clone(),
+            root_chat: chat,
+            agent: "lead".into(),
+            call: CallId::new(),
+            at: 1,
+            body: AttentionBody::Approval {
+                tool: "edit_file".into(),
+                args: serde_json::json!({}),
+                preview: Some(ToolDisplay::Diff {
+                    path: "a.rs".into(),
+                    unified: "+fn main() {}\n-let x = 1;\n".into(),
+                }),
+                reason: None,
+            },
+        };
+        let theme = Theme::default();
+        let overview = Overview {
+            attention: vec![item],
+            ..Default::default()
+        };
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 60, 20);
+        let mut buf = Buffer::empty(area);
+        // Builds `approval_diff` (queuing the background parse); settle, then render again
+        // to see the populated colours.
+        view.render(area, &mut buf, &cx);
+        gakode_highlight::settle();
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+
+        let added_row = find_row(&buf, area, "+fn main");
+        assert_eq!(cell_at(&buf, area, added_row, "+").fg, theme.green);
+        assert_eq!(cell_at(&buf, area, added_row, "fn").fg, theme.purple);
+        assert_eq!(last_column_bg(&buf, area, added_row), theme.diff_added_bg);
+
+        let removed_row = find_row(&buf, area, "-let x");
+        assert_eq!(cell_at(&buf, area, removed_row, "-").fg, theme.red);
+        assert_eq!(cell_at(&buf, area, removed_row, "let").fg, theme.purple);
+        assert_eq!(
+            last_column_bg(&buf, area, removed_row),
+            theme.diff_removed_bg
+        );
+    }
+
+    fn buf_text_row(buf: &Buffer, area: Rect, y: u16) -> String {
+        (area.x..area.x + area.width)
+            .map(|x| buf.cell((x, y)).unwrap().symbol())
+            .collect()
     }
 
     fn render_cx<'a>(theme: &'a Theme, overview: &'a Overview, focused: bool) -> RenderCx<'a> {

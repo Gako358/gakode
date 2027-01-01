@@ -1,0 +1,24 @@
+[package]
+name = "gakode-highlight"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+gakode-core = { workspace = true }
+gakode-git = { workspace = true }
+gakode-tui = { workspace = true }
+ratatui = { workspace = true }
+syntect = { workspace = true }
+two-face = { workspace = true }
+
+[dev-dependencies]
+gakode-highlight = { path = ".", features = ["testing"] }

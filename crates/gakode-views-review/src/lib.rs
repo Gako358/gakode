@@ -5,6 +5,7 @@ use gakode_contracts::{
 };
 use gakode_core::{InputEvent, KeyCode, ProjectId, sanitize};
 use gakode_git::{self as git, LineKind};
+use gakode_highlight::{CodeLine, DiffHighlight, diff_line, extend_tint};
 use gakode_tui::{Action, Capture, Cx, Handled, RenderCx, View, ViewSpec};
 use ratatui::{
     buffer::Buffer,
@@ -93,7 +94,9 @@ enum RowKind {
 #[derive(Clone, Debug)]
 struct DiffRow {
     kind: RowKind,
+    prefix: String,
     text: String,
+    code: Option<CodeLine>,
 }
 
 #[derive(Clone, Debug)]
@@ -831,19 +834,19 @@ impl View for ReviewView {
             return None;
         }
 
-        let mut lines = Vec::new();
-        lines.push(Line::styled(
+        let mut header_lines = Vec::new();
+        header_lines.push(Line::styled(
             format!("{} #{}", sanitize(&self.repo), self.number),
             Style::default()
                 .fg(cx.theme.white)
                 .add_modifier(Modifier::BOLD),
         ));
         let head = self.shown_head.as_deref().unwrap_or("(unknown)");
-        lines.push(Line::styled(
+        header_lines.push(Line::styled(
             format!("shown head: {}", sanitize(head)),
             Style::default().fg(cx.theme.cyan),
         ));
-        lines.push(Line::styled(
+        header_lines.push(Line::styled(
             format!("drafts: {}", self.drafts.get(head).map_or(0, Vec::len)),
             Style::default().fg(cx.theme.yellow),
         ));
@@ -851,50 +854,47 @@ impl View for ReviewView {
             .current_hunk_index()
             .and_then(|idx| self.hunks.get(idx))
         {
-            lines.push(Line::styled(
+            header_lines.push(Line::styled(
                 format!("selected: {}", sanitize(&current_hunk.header)),
                 Style::default().fg(cx.theme.light_blue),
             ));
         }
         if !self.status.is_empty() {
-            lines.push(Line::styled(
+            header_lines.push(Line::styled(
                 sanitize(&self.status).into_owned(),
                 Style::default().fg(cx.theme.muted),
             ));
         }
-        lines.push(Line::raw(""));
-        let diff_offset = lines.len();
+        header_lines.push(Line::raw(""));
+        let diff_offset = header_lines.len();
+        let scroll = scroll_offset(area, diff_offset, &self.targets, self.selected_target);
+        let virtual_len = self.rows.len().max(1);
+        let (start, header_end, row_start, row_end) =
+            visible_window(scroll, area.height, diff_offset, virtual_len);
+
+        let mut window: Vec<Line<'static>> = if start < header_end {
+            header_lines.drain(start..header_end).collect()
+        } else {
+            Vec::new()
+        };
 
         if self.rows.is_empty() {
-            lines.push(Line::styled(
-                "no diff hunks loaded",
-                Style::default().fg(cx.theme.muted),
-            ));
+            if row_start < row_end {
+                window.push(Line::styled(
+                    "no diff hunks loaded",
+                    Style::default().fg(cx.theme.muted),
+                ));
+            }
         } else {
             let selected_row = self.targets.get(self.selected_target).map(|t| t.row);
-            for (idx, row) in self.rows.iter().enumerate() {
+            for (idx, row) in self.rows.iter().enumerate().take(row_end).skip(row_start) {
                 let selected = selected_row == Some(idx);
-                let marker = if selected { ">" } else { " " };
-                let mut style = match row.kind {
-                    RowKind::File => Style::default().fg(cx.theme.white),
-                    RowKind::Hunk => Style::default().fg(cx.theme.blue),
-                    RowKind::Context => Style::default().fg(cx.theme.fg),
-                    RowKind::Added => Style::default().fg(cx.theme.green),
-                    RowKind::Removed => Style::default().fg(cx.theme.red),
-                    RowKind::Meta => Style::default().fg(cx.theme.muted),
-                };
-                if selected {
-                    style = style.bg(cx.theme.line).add_modifier(Modifier::BOLD);
-                }
-                lines.push(Line::styled(
-                    format!("{marker} {}", sanitize(&row.text)),
-                    style,
-                ));
+                window.push(render_diff_row(row, selected, cx.theme));
             }
         }
 
-        let scroll = scroll_offset(area, diff_offset, &self.targets, self.selected_target);
-        Paragraph::new(lines).scroll((scroll, 0)).render(area, buf);
+        Paragraph::new(window).render(area, buf);
+        extend_tint(area, buf, cx.theme);
         None
     }
 }
@@ -972,11 +972,12 @@ fn parse_loaded_diff(text: &str) -> Result<LoadedDiff, String> {
 
 fn build_loaded_diff(diff_text: &str) -> Result<LoadedDiff, String> {
     let files = git::parse_diff(diff_text).map_err(|err| err.to_string())?;
+    let highlight = DiffHighlight::new(&files);
     let mut hunks = Vec::new();
     let mut rows = Vec::new();
     let mut targets = Vec::new();
 
-    for file in files {
+    for (file_idx, file) in files.into_iter().enumerate() {
         let path = file
             .new_path
             .clone()
@@ -984,38 +985,46 @@ fn build_loaded_diff(diff_text: &str) -> Result<LoadedDiff, String> {
             .unwrap_or_else(|| "/dev/null".to_string());
         rows.push(DiffRow {
             kind: RowKind::File,
+            prefix: String::new(),
             text: format!("file: {path}"),
+            code: None,
         });
 
         if file.binary {
             rows.push(DiffRow {
                 kind: RowKind::Meta,
+                prefix: String::new(),
                 text: "  [binary diff]".into(),
+                code: None,
             });
             continue;
         }
 
-        for hunk in file.hunks {
+        for (hunk_idx, hunk) in file.hunks.into_iter().enumerate() {
             let hunk_index = hunks.len();
             hunks.push(Hunk {
                 header: format!("{path} {}", hunk.header),
             });
             rows.push(DiffRow {
                 kind: RowKind::Hunk,
+                prefix: String::new(),
                 text: format!("  {}", hunk.header),
+                code: None,
             });
 
-            for line in hunk.lines {
+            for (line_idx, line) in hunk.lines.into_iter().enumerate() {
+                let code = highlight.line(file_idx, hunk_idx, line_idx).cloned();
                 match line.kind {
                     LineKind::Context => {
                         rows.push(DiffRow {
                             kind: RowKind::Context,
-                            text: format!(
-                                "    {:>5} {:>5}  {}",
+                            prefix: format!(
+                                "    {:>5} {:>5} ",
                                 line.old.unwrap_or_default(),
-                                line.new.unwrap_or_default(),
-                                line.text
+                                line.new.unwrap_or_default()
                             ),
+                            text: sanitize(&line.text).into_owned(),
+                            code,
                         });
                     }
                     LineKind::Added => {
@@ -1023,12 +1032,9 @@ fn build_loaded_diff(diff_text: &str) -> Result<LoadedDiff, String> {
                         let line_no = line.new.unwrap_or_default();
                         rows.push(DiffRow {
                             kind: RowKind::Added,
-                            text: format!(
-                                "    {} {:>5} +{}",
-                                Side::Right.marker(),
-                                line_no,
-                                line.text
-                            ),
+                            prefix: format!("    {} {:>5} ", Side::Right.marker(), line_no),
+                            text: sanitize(&line.text).into_owned(),
+                            code,
                         });
                         if line_no > 0 {
                             targets.push(TargetRef {
@@ -1047,12 +1053,9 @@ fn build_loaded_diff(diff_text: &str) -> Result<LoadedDiff, String> {
                         let line_no = line.old.unwrap_or_default();
                         rows.push(DiffRow {
                             kind: RowKind::Removed,
-                            text: format!(
-                                "    {} {:>5} -{}",
-                                Side::Left.marker(),
-                                line_no,
-                                line.text
-                            ),
+                            prefix: format!("    {} {:>5} ", Side::Left.marker(), line_no),
+                            text: sanitize(&line.text).into_owned(),
+                            code,
                         });
                         if line_no > 0 {
                             targets.push(TargetRef {
@@ -1069,7 +1072,9 @@ fn build_loaded_diff(diff_text: &str) -> Result<LoadedDiff, String> {
                     LineKind::NoNewline => {
                         rows.push(DiffRow {
                             kind: RowKind::Meta,
+                            prefix: String::new(),
                             text: format!("    {}", line.text),
+                            code: None,
                         });
                     }
                 }
@@ -1089,7 +1094,7 @@ fn scroll_offset(
     diff_offset: usize,
     targets: &[TargetRef],
     selected_target: usize,
-) -> u16 {
+) -> usize {
     if area.height == 0 {
         return 0;
     }
@@ -1102,8 +1107,64 @@ fn scroll_offset(
         return 0;
     }
     let margin = viewport / 3;
-    let desired = selected_line.saturating_sub(margin);
-    u16::try_from(desired).unwrap_or(u16::MAX)
+    selected_line.saturating_sub(margin)
+}
+
+fn render_diff_row(row: &DiffRow, selected: bool, theme: &gakode_tui::Theme) -> Line<'static> {
+    let marker = if selected { ">" } else { " " };
+    let line_kind = match row.kind {
+        RowKind::Added => Some(LineKind::Added),
+        RowKind::Removed => Some(LineKind::Removed),
+        RowKind::Context => Some(LineKind::Context),
+        RowKind::File | RowKind::Hunk | RowKind::Meta => None,
+    };
+
+    let Some(line_kind) = line_kind else {
+        let mut style = match row.kind {
+            RowKind::File => Style::default().fg(theme.white),
+            RowKind::Hunk => Style::default().fg(theme.blue),
+            _ => Style::default().fg(theme.muted),
+        };
+        if selected {
+            style = style.bg(theme.line).add_modifier(Modifier::BOLD);
+        }
+        return Line::styled(format!("{marker} {}", sanitize(&row.text)), style);
+    };
+
+    let prefix = format!("{marker} {}", row.prefix);
+    let mut line = diff_line(&prefix, line_kind, &row.text, row.code.as_ref(), theme);
+    if selected {
+        line.spans = line
+            .spans
+            .into_iter()
+            .map(|span| {
+                Span::styled(
+                    span.content,
+                    span.style.bg(theme.line).add_modifier(Modifier::BOLD),
+                )
+            })
+            .collect();
+    }
+    line
+}
+
+/// Returns `(start, header_end, row_start, row_end)`: the absolute logical line to start
+/// drawing at, how far into `header_len` that window still covers, and which row indices
+/// (of up to `virtual_len`) fall in the rest of the window.
+fn visible_window(
+    viewport: usize,
+    height: u16,
+    header_len: usize,
+    virtual_len: usize,
+) -> (usize, usize, usize, usize) {
+    let visible = usize::from(height);
+    let total = header_len + virtual_len;
+    let start = viewport.min(total.saturating_sub(1));
+    let end = (start + visible).min(total);
+    let header_end = header_len.min(end);
+    let row_start = start.saturating_sub(header_len).min(virtual_len);
+    let row_end = end.saturating_sub(header_len).min(virtual_len);
+    (start, header_end, row_start, row_end)
 }
 
 fn wrap_draft_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
@@ -1187,5 +1248,259 @@ trait ProjectStateExt {
 impl ProjectStateExt for gakode_contracts::ProjectState {
     fn is_ready(&self) -> bool {
         matches!(self, Self::Ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gakode_contracts::Overview;
+    use gakode_highlight::settle;
+    use gakode_tui::{RenderCx, Theme};
+    use ratatui::buffer::Buffer;
+
+    fn render_cx<'a>(theme: &'a Theme, overview: &'a Overview) -> RenderCx<'a> {
+        RenderCx {
+            theme,
+            focused: true,
+            overview,
+            now: 0,
+        }
+    }
+
+    #[test]
+    fn highlight_git_review_unselected_added_and_removed_rows_are_tinted_with_signed_colours() {
+        let mut view = ReviewView::new(None, "o/r".to_string(), 1);
+        let removed_prefix = "    L     1 ".to_string();
+        let added_prefix = "    R     2 ".to_string();
+        view.rows = vec![
+            DiffRow {
+                kind: RowKind::Removed,
+                prefix: removed_prefix.clone(),
+                text: "old".to_string(),
+                code: None,
+            },
+            DiffRow {
+                kind: RowKind::Added,
+                prefix: added_prefix.clone(),
+                text: "new".to_string(),
+                code: None,
+            },
+            DiffRow {
+                kind: RowKind::Context,
+                prefix: "    2 2 ".to_string(),
+                text: "keep".to_string(),
+                code: None,
+            },
+        ];
+        view.targets = vec![TargetRef {
+            row: 2,
+            hunk_index: 0,
+            target: HunkTarget {
+                path: "f".to_string(),
+                line: 2,
+                side: Side::Right,
+            },
+        }];
+        view.selected_target = 0;
+
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview);
+        let area = Rect::new(0, 0, 20, 10);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+
+        let marker = " ";
+        let removed_sign_col = format!("{marker} {removed_prefix}").chars().count() as u16;
+        let removed_sign = buf.cell((removed_sign_col, 4)).expect("cell exists");
+        assert_eq!(removed_sign.symbol(), "-");
+        assert_eq!(removed_sign.fg, theme.red);
+        assert_eq!(
+            buf.cell((19, 4)).expect("cell exists").bg,
+            theme.diff_removed_bg
+        );
+
+        let added_sign_col = format!("{marker} {added_prefix}").chars().count() as u16;
+        let added_sign = buf.cell((added_sign_col, 5)).expect("cell exists");
+        assert_eq!(added_sign.symbol(), "+");
+        assert_eq!(added_sign.fg, theme.green);
+        assert_eq!(
+            buf.cell((19, 5)).expect("cell exists").bg,
+            theme.diff_added_bg
+        );
+    }
+
+    #[test]
+    fn highlight_git_review_real_diff_colours_rows_and_selection_beats_the_tint() {
+        let diff_text = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-old\n",
+            "+fn main() {}\n",
+            " let x = 1;\n",
+        );
+        let loaded = build_loaded_diff(diff_text).expect("valid diff");
+        settle();
+
+        let mut view = ReviewView::new(None, "o/r".to_string(), 1);
+        view.hunks = loaded.hunks;
+        view.rows = loaded.rows;
+        let added_row = view
+            .rows
+            .iter()
+            .position(|row| row.kind == RowKind::Added)
+            .expect("added row");
+        view.targets = loaded.targets;
+        view.selected_target = view
+            .targets
+            .iter()
+            .position(|t| t.row == added_row)
+            .expect("added row has a target");
+
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview);
+        let area = Rect::new(0, 0, 40, 20);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+
+        let find_cell = |needle: &str| {
+            for y in 0..area.height {
+                for x in 0..area.width.saturating_sub(needle.len() as u16) {
+                    let text: String = (0..needle.len() as u16)
+                        .filter_map(|o| buf.cell((x + o, y)).map(|c| c.symbol().to_string()))
+                        .collect();
+                    if text == needle {
+                        return Some((x, y));
+                    }
+                }
+            }
+            None
+        };
+
+        let (fx, fy) = find_cell("fn").expect("the added line's fn keyword must be rendered");
+        let fn_cell = buf.cell((fx, fy)).expect("cell exists");
+        assert_eq!(
+            fn_cell.fg, theme.purple,
+            "keyword colour on the selected row"
+        );
+        assert_eq!(
+            fn_cell.bg, theme.line,
+            "selection background beats the tint"
+        );
+        assert!(fn_cell.modifier.contains(Modifier::BOLD));
+        for x in 0..area.width {
+            let cell = buf.cell((x, fy)).expect("cell exists");
+            assert_ne!(cell.bg, theme.diff_added_bg, "selected row is never tinted");
+            assert_ne!(
+                cell.bg, theme.diff_removed_bg,
+                "selected row is never tinted"
+            );
+        }
+
+        let (lx, ly) = find_cell("let").expect("the unselected context line's let keyword");
+        assert_ne!((lx, ly), (fx, fy));
+        let let_cell = buf.cell((lx, ly)).expect("cell exists");
+        assert_eq!(
+            let_cell.fg, theme.purple,
+            "an unselected row keeps its syntax colour too"
+        );
+    }
+
+    #[test]
+    fn highlight_git_review_viewport_starting_inside_header_lines_still_renders() {
+        let mut view = ReviewView::new(None, "o/r".to_string(), 1);
+        view.rows = vec![DiffRow {
+            kind: RowKind::Context,
+            prefix: "    1 1 ".to_string(),
+            text: "only-row".to_string(),
+            code: None,
+        }];
+        view.targets = vec![TargetRef {
+            row: 0,
+            hunk_index: 0,
+            target: HunkTarget {
+                path: "f".to_string(),
+                line: 1,
+                side: Side::Right,
+            },
+        }];
+        view.selected_target = 0;
+
+        // Header is 4 lines (repo#, shown head, drafts, blank): no hunks/status set, so
+        // neither optional line is pushed. With height 4 the margin-based scroll lands
+        // inside that header range rather than at its start or past it.
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview);
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+
+        let screen: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol().to_string()))
+                    .collect()
+            })
+            .collect();
+        let joined = screen.join("\n");
+        assert!(
+            !joined.contains("o/r #1"),
+            "earlier header lines must have scrolled out:\n{joined}"
+        );
+        assert!(
+            joined.contains("only-row"),
+            "the single row must still be visible:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn highlight_git_review_diff_over_65535_rows_still_shows_selected_row() {
+        let total = 65_537usize;
+        let mut view = ReviewView::new(None, "o/r".to_string(), 1);
+        view.rows = (0..total)
+            .map(|i| DiffRow {
+                kind: RowKind::Context,
+                prefix: format!("    {i:>5} {i:>5} "),
+                text: format!("line-{i}"),
+                code: None,
+            })
+            .collect();
+        let target_row = total - 1;
+        view.targets = vec![TargetRef {
+            row: target_row,
+            hunk_index: 0,
+            target: HunkTarget {
+                path: "f".to_string(),
+                line: 1,
+                side: Side::Right,
+            },
+        }];
+        view.selected_target = 0;
+
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = RenderCx {
+            theme: &theme,
+            focused: true,
+            overview: &overview,
+            now: 0,
+        };
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+
+        let needle = format!("line-{target_row}");
+        let shown = (0..area.height).any(|row| {
+            let text: String = (0..area.width)
+                .filter_map(|x| buf.cell((x, area.y + row)).map(|c| c.symbol().to_string()))
+                .collect();
+            text.contains(&needle)
+        });
+        assert!(shown, "selected row {needle} must still be shown");
     }
 }

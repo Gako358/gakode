@@ -19,6 +19,8 @@ pub struct Theme {
     pub yellow: Color,
     pub green: Color,
     pub purple: Color,
+    pub diff_added_bg: Color,
+    pub diff_removed_bg: Color,
 }
 
 impl Default for Theme {
@@ -40,6 +42,8 @@ impl Default for Theme {
             yellow: Color::Rgb(0xf1, 0xe1, 0x70),
             green: Color::Rgb(0xb6, 0xd1, 0x62),
             purple: Color::Rgb(0xbc, 0x9a, 0xfa),
+            diff_added_bg: Color::Rgb(0x12, 0x26, 0x1e),
+            diff_removed_bg: Color::Rgb(0x30, 0x1b, 0x1f),
         }
     }
 }

@@ -7,6 +7,7 @@ use gakode_git::{
     DiffLine, Direction, FileDiff, FileEntry, FileState, Status, apply_argv, diff_argv, parse_diff,
     parse_status, patch, status_argv,
 };
+use gakode_highlight::{CodeLine, DiffHighlight, diff_line, extend_tint};
 use gakode_tui::{
     Action, Binding, Capture, Cx, Handled, Place, Registry, RenderCx, View, ViewSpec,
 };
@@ -67,6 +68,8 @@ pub fn create(arg: &Value) -> Box<dyn View> {
 struct DiffState {
     staged: Vec<FileDiff>,
     unstaged: Vec<FileDiff>,
+    staged_highlight: DiffHighlight,
+    unstaged_highlight: DiffHighlight,
     loaded_staged: bool,
     loaded_unstaged: bool,
 }
@@ -210,6 +213,34 @@ impl GitStatusView {
             RowRef::File { file } | RowRef::Hunk { file, .. } | RowRef::Line { file, .. } => file,
         };
         status.files.get(file_idx)
+    }
+
+    fn diff_detail(&self, row: RowRef) -> Option<(gakode_git::LineKind, Option<CodeLine>, String)> {
+        let RowRef::Line {
+            file,
+            staged,
+            diff,
+            hunk,
+            line,
+        } = row
+        else {
+            return None;
+        };
+        let path = &self.status.as_ref()?.files.get(file)?.path;
+        let diff_state = self.diffs.get(path)?;
+        let file_diff = if staged {
+            diff_state.staged.get(diff)
+        } else {
+            diff_state.unstaged.get(diff)
+        }?;
+        let dl = file_diff.hunks.get(hunk)?.lines.get(line)?;
+        let highlight = if staged {
+            &diff_state.staged_highlight
+        } else {
+            &diff_state.unstaged_highlight
+        };
+        let code = highlight.line(diff, hunk, line).cloned();
+        Some((dl.kind, code, sanitize(&dl.text).into_owned()))
     }
 
     fn queue_exec(
@@ -680,35 +711,55 @@ impl GitStatusView {
             return;
         }
         if output.truncated {
-            if let Some(slot) = self.diffs.get_mut(&path) {
-                if staged {
-                    slot.staged.clear();
-                    slot.loaded_staged = false;
-                } else {
-                    slot.unstaged.clear();
-                    slot.loaded_unstaged = false;
-                }
-            }
+            self.reset_diff_slot(&path, staged);
             cx.act(Action::Notice {
                 level: NoticeLevel::Error,
                 text: "Refusing truncated git diff output".into(),
             });
             return;
         }
-        match parse_diff(&output.stdout) {
-            Ok(diff) => {
-                let slot = self.diffs.entry(path).or_default();
-                if staged {
-                    slot.staged = diff;
-                } else {
-                    slot.unstaged = diff;
-                }
-            }
-            Err(err) => cx.act(Action::Notice {
+        if let Err(err) = self.apply_diff_output(path, staged, &output.stdout) {
+            cx.act(Action::Notice {
                 level: NoticeLevel::Error,
                 text: format!("Could not parse git diff output: {err}"),
-            }),
+            });
         }
+    }
+
+    /// Clears a diff slot and its highlight, used when the output was truncated.
+    fn reset_diff_slot(&mut self, path: &str, staged: bool) {
+        if let Some(slot) = self.diffs.get_mut(path) {
+            if staged {
+                slot.staged.clear();
+                slot.staged_highlight = DiffHighlight::default();
+                slot.loaded_staged = false;
+            } else {
+                slot.unstaged.clear();
+                slot.unstaged_highlight = DiffHighlight::default();
+                slot.loaded_unstaged = false;
+            }
+        }
+    }
+
+    /// Parses a `git diff` output and, on success, stores it with its highlight. Split
+    /// out of `handle_diff_output` so tests can exercise the real parse and highlight
+    /// construction without a `Cx`.
+    fn apply_diff_output(
+        &mut self,
+        path: String,
+        staged: bool,
+        stdout: &str,
+    ) -> Result<(), gakode_git::ParseError> {
+        let diff = parse_diff(stdout)?;
+        let slot = self.diffs.entry(path).or_default();
+        if staged {
+            slot.staged_highlight = DiffHighlight::new(&diff);
+            slot.staged = diff;
+        } else {
+            slot.unstaged_highlight = DiffHighlight::new(&diff);
+            slot.unstaged = diff;
+        }
+        Ok(())
     }
 
     fn handle_apply_output(&mut self, output: &ExecOutput, cx: &mut Cx) {
@@ -1020,7 +1071,26 @@ impl View for GitStatusView {
                 } else {
                     " "
                 };
-                lines.push(Line::styled(format!("{marker}{text}"), style));
+                let rendered = if let Some((kind, code, raw_text)) = self.diff_detail(*row) {
+                    let prefix = format!("{marker}      ");
+                    let mut built = diff_line(&prefix, kind, &raw_text, code.as_ref(), cx.theme);
+                    if selected {
+                        built.spans = built
+                            .spans
+                            .into_iter()
+                            .map(|span| {
+                                Span::styled(
+                                    span.content,
+                                    Style::default().fg(cx.theme.bg).bg(cx.theme.blue),
+                                )
+                            })
+                            .collect();
+                    }
+                    built
+                } else {
+                    Line::styled(format!("{marker}{text}"), style)
+                };
+                lines.push(rendered);
             }
         }
 
@@ -1031,6 +1101,7 @@ impl View for GitStatusView {
         ));
 
         Paragraph::new(lines).render(area, buf);
+        extend_tint(area, buf, cx.theme);
         None
     }
 }
@@ -1233,7 +1304,9 @@ mod tests {
     use super::*;
 
     use gakode_contracts::{ClientResult, Overview, ProjectState};
-    use gakode_tui::Harness;
+    use gakode_git::{Hunk, LineKind};
+    use gakode_highlight::settle;
+    use gakode_tui::{Harness, Theme};
 
     fn ok(stdout: &str) -> ClientResult {
         ClientResult::Ok {
@@ -1541,5 +1614,222 @@ mod tests {
         h.key("g");
         let top_again = h.screen().join("\n");
         assert!(top_again.contains("stdout line 1"));
+    }
+
+    fn unfolded_view(path: &str, file_diff: FileDiff, cursor: usize) -> GitStatusView {
+        let mut view = GitStatusView::new(ProjectId::from("p-1"));
+        view.status = Some(Status {
+            branch: Some("main".into()),
+            oid: None,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            files: vec![FileEntry {
+                path: path.to_string(),
+                staged: None,
+                unstaged: Some(FileState::Modified),
+            }],
+        });
+        view.unfolded.insert(path.to_string(), true);
+        let diff_state = DiffState {
+            unstaged_highlight: DiffHighlight::new(std::slice::from_ref(&file_diff)),
+            unstaged: vec![file_diff],
+            loaded_unstaged: true,
+            loaded_staged: true,
+            ..DiffState::default()
+        };
+        view.diffs.insert(path.to_string(), diff_state);
+        view.cursor = cursor;
+        view
+    }
+
+    fn render_to_buffer(view: &mut GitStatusView, area: Rect) -> Buffer {
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = RenderCx {
+            theme: &theme,
+            focused: true,
+            overview: &overview,
+            now: 0,
+        };
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &cx);
+        buf
+    }
+
+    #[test]
+    fn highlight_git_status_unselected_added_and_removed_rows_are_tinted_with_signed_colours() {
+        let file_diff = FileDiff {
+            old_path: Some("f".into()),
+            new_path: Some("f".into()),
+            header: vec![],
+            binary: false,
+            hunks: vec![Hunk {
+                header: "@@ -1,3 +1,3 @@".into(),
+                lines: vec![
+                    DiffLine {
+                        kind: LineKind::Removed,
+                        old: Some(1),
+                        new: None,
+                        text: "old".into(),
+                    },
+                    DiffLine {
+                        kind: LineKind::Added,
+                        old: None,
+                        new: Some(1),
+                        text: "new".into(),
+                    },
+                    DiffLine {
+                        kind: LineKind::Context,
+                        old: Some(2),
+                        new: Some(2),
+                        text: "keep".into(),
+                    },
+                ],
+            }],
+        };
+        // rows: 0 file, 1 "unstaged", 2 "@@ ...", 3 removed, 4 added, 5 context (selected);
+        // the screen also has a 2-line header (branch info + a blank line) above them.
+        let mut view = unfolded_view("f", file_diff, 5);
+        let theme = Theme::default();
+        let buf = render_to_buffer(&mut view, Rect::new(0, 0, 40, 20));
+
+        let removed_sign = buf.cell((7, 5)).expect("cell exists");
+        assert_eq!(removed_sign.symbol(), "-");
+        assert_eq!(removed_sign.fg, theme.red);
+        assert_eq!(
+            buf.cell((39, 5)).expect("cell exists").bg,
+            theme.diff_removed_bg
+        );
+
+        let added_sign = buf.cell((7, 6)).expect("cell exists");
+        assert_eq!(added_sign.symbol(), "+");
+        assert_eq!(added_sign.fg, theme.green);
+        assert_eq!(
+            buf.cell((39, 6)).expect("cell exists").bg,
+            theme.diff_added_bg
+        );
+    }
+
+    #[test]
+    fn highlight_git_status_selected_added_row_has_no_diff_tint_in_any_cell() {
+        let file_diff = FileDiff {
+            old_path: Some("f".into()),
+            new_path: Some("f".into()),
+            header: vec![],
+            binary: false,
+            hunks: vec![Hunk {
+                header: "@@ -1,2 +1,2 @@".into(),
+                lines: vec![
+                    DiffLine {
+                        kind: LineKind::Removed,
+                        old: Some(1),
+                        new: None,
+                        text: "old".into(),
+                    },
+                    DiffLine {
+                        kind: LineKind::Added,
+                        old: None,
+                        new: Some(1),
+                        text: "new".into(),
+                    },
+                ],
+            }],
+        };
+        // rows: 0 file, 1 "unstaged", 2 "@@ ...", 3 removed, 4 added (selected)
+        let mut view = unfolded_view("f", file_diff, 4);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 20);
+        let buf = render_to_buffer(&mut view, area);
+
+        for x in 0..area.width {
+            let cell = buf.cell((x, 6)).expect("cell exists");
+            assert_ne!(cell.bg, theme.diff_added_bg, "selected row is never tinted");
+            assert_ne!(
+                cell.bg, theme.diff_removed_bg,
+                "selected row is never tinted"
+            );
+        }
+        let selected_first = buf.cell((0, 6)).expect("cell exists");
+        assert_eq!(selected_first.bg, theme.blue);
+        assert_eq!(selected_first.fg, theme.bg);
+    }
+
+    #[test]
+    fn highlight_git_status_unselected_row_is_syntax_coloured_through_the_real_diff_handler_and_truncation_resets_it()
+     {
+        let mut view = GitStatusView::new(ProjectId::from("p-1"));
+        view.status = Some(Status {
+            branch: Some("main".into()),
+            oid: None,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            files: vec![FileEntry {
+                path: "src/lib.rs".into(),
+                staged: None,
+                unstaged: Some(FileState::Modified),
+            }],
+        });
+        view.unfolded.insert("src/lib.rs".into(), true);
+        // cursor stays on the file row, so the added line with `fn` is unselected.
+        view.cursor = 0;
+
+        let raw_diff = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+fn main() {}\n",
+        );
+        view.apply_diff_output("src/lib.rs".to_string(), false, raw_diff)
+            .expect("valid diff");
+        settle();
+
+        assert!(
+            view.diffs
+                .get("src/lib.rs")
+                .expect("diff state")
+                .unstaged_highlight
+                .line(0, 0, 1)
+                .is_some(),
+            "the added line must be highlighted before truncation"
+        );
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 20);
+        let buf = render_to_buffer(&mut view, area);
+
+        let mut found = false;
+        for y in 0..area.height {
+            for x in 0..area.width.saturating_sub(1) {
+                let a = buf.cell((x, y)).map(|c| c.symbol().to_string());
+                let b = buf.cell((x + 1, y)).map(|c| c.symbol().to_string());
+                if a.as_deref() == Some("f") && b.as_deref() == Some("n") {
+                    let cell = buf.cell((x, y)).expect("cell exists");
+                    assert_eq!(
+                        cell.fg, theme.purple,
+                        "unselected row keeps its syntax colour"
+                    );
+                    found = true;
+                }
+            }
+        }
+        assert!(
+            found,
+            "expected the highlighted 'fn' keyword on an unselected row"
+        );
+
+        view.reset_diff_slot("src/lib.rs", false);
+        assert!(
+            view.diffs
+                .get("src/lib.rs")
+                .expect("diff state")
+                .unstaged_highlight
+                .line(0, 0, 1)
+                .is_none(),
+            "truncation must reset the stored highlight"
+        );
     }
 }

@@ -35,6 +35,7 @@ gakode-chats = { path = "crates/gakode-chats" }
 gakode-projects = { path = "crates/gakode-projects" }
 gakode-daemon = { path = "crates/gakode-daemon" }
 gakode-tui = { path = "crates/gakode-tui" }
+gakode-highlight = { path = "crates/gakode-highlight" }
 gakode-views = { path = "crates/gakode-views" }
 gakode-chatview = { path = "crates/gakode-chatview" }
 gakode-git = { path = "crates/gakode-git" }
@@ -74,3 +75,20 @@ crossterm = { version = "0.28", features = ["event-stream"] }
 pulldown-cmark = "0.12"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy", "dump-load"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+
+[profile.dev.package.syntect]
+opt-level = 2
+[profile.dev.package.two-face]
+opt-level = 2
+[profile.dev.package.fancy-regex]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.aho-corasick]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
