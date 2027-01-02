@@ -975,8 +975,8 @@ fn completion_builtin_add_file_with_without_argument_and_without_a_project() {
 
 #[tokio::test]
 async fn completion_builtin_attach_image_with_without_argument_project_and_slot_rules() {
-    // Wide enough that the prompt's border title (which the pending-image chip is appended
-    // to) is not clipped before the joined project-root path ends.
+    // Wide enough that the rule (which the pending-image chip is appended to) is not
+    // clipped before the joined project-root path ends.
     let chat = ChatId::from("c-attach-image-builtin");
     let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 200, 24);
     let summary = chat_summary("c-attach-image-builtin", ChatState::Idle);

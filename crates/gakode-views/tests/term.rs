@@ -1,6 +1,15 @@
-use gakode_contracts::{ClientRequest, Cursor, CursorShape, Push, Row, Run, Style, TermFrame};
-use gakode_core::TermId;
-use gakode_tui::{Action, Harness};
+use std::str::FromStr;
+
+use gakode_contracts::{
+    ClientRequest, ClientResult, Cursor, CursorShape, Push, Row, Run, Style, TermFrame,
+};
+use gakode_core::{InputEvent, Key, KeyCode, Mods, TermId};
+use gakode_tui::{
+    Action, Capture, Cx, Handled, Harness, Place, Registry, RenderCx, View, ViewSpec,
+};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use serde_json::Value;
 
 fn row(y: u32, text: &str) -> Row {
     Row {
@@ -238,4 +247,140 @@ fn term_scroll_freezes_the_pane_into_a_readonly_buffer_and_q_returns_to_live() {
             .iter()
             .any(|(_, r)| matches!(r, ClientRequest::TermInput { .. }))
     );
+}
+
+/// A plain pane that opens `ViewSpec::popup(id)` as a float on `p`, where `id` is the
+/// `popup_term` argument given to `spec()` at creation (the registry's factory is a plain
+/// `fn`, so it cannot capture the id itself).
+struct HostFixture {
+    popup: TermId,
+}
+
+impl View for HostFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "host".to_string(),
+            arg: serde_json::json!({ "popup_term": self.popup.as_str() }),
+        }
+    }
+    fn title(&self) -> String {
+        "host".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('p')
+        {
+            cx.act(Action::Open {
+                spec: ViewSpec::popup(&self.popup),
+                place: Place::Float,
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+fn host_create(arg: &Value) -> Box<dyn View> {
+    let popup = arg
+        .get("popup_term")
+        .and_then(Value::as_str)
+        .map(TermId::from)
+        .unwrap_or_default();
+    Box::new(HostFixture { popup })
+}
+
+fn app_with_an_open_popup(id: &TermId) -> gakode_tui::App {
+    let mut r = Registry::new();
+    r.view("host", host_create);
+    r.view("term", gakode_views::term::create);
+    let mut app = gakode_tui::App::new(
+        r,
+        ViewSpec {
+            kind: "host".to_string(),
+            arg: serde_json::json!({ "popup_term": id.as_str() }),
+        },
+        40,
+        10,
+        Key::from_str("C-SPC").unwrap(),
+    )
+    .expect("views registered");
+    app.handle_input(InputEvent::Key {
+        key: Key {
+            code: KeyCode::Char('p'),
+            mods: Mods::default(),
+        },
+    });
+    assert!(app.has_float(), "the popup opened as a float");
+    app
+}
+
+#[test]
+fn a_popup_closes_itself_on_exit_zero_and_sends_term_close_once() {
+    let id = TermId::from("m-1");
+    let mut app = app_with_an_open_popup(&id);
+    app.take_outbox();
+
+    app.push(Push::TermExited {
+        term: id.clone(),
+        code: Some(0),
+    });
+
+    assert!(!app.has_float(), "a clean exit closes the popup itself");
+    let closes = app
+        .take_outbox()
+        .into_iter()
+        .filter(|(_, r)| matches!(r, ClientRequest::TermClose { term } if term == &id))
+        .count();
+    assert_eq!(closes, 1, "TermClose is sent exactly once, by close()");
+}
+
+#[test]
+fn a_popup_keeps_the_message_on_a_failed_or_signalled_exit() {
+    for code in [Some(1), None] {
+        let id = TermId::from("m-1");
+        let mut app = app_with_an_open_popup(&id);
+
+        app.push(Push::TermExited {
+            term: id.clone(),
+            code,
+        });
+        assert!(
+            app.has_float(),
+            "a failed or signalled exit ({code:?}) keeps today's message, not auto-close"
+        );
+        let screen = app.screen(40, 10);
+        assert!(
+            screen.iter().any(|l| l.contains("exited")),
+            "the exit message is shown: {screen:?}"
+        );
+
+        app.take_outbox();
+        app.handle_input(InputEvent::Key {
+            key: Key::from_str("RET").unwrap(),
+        });
+        assert!(!app.has_float(), "RET closes the popup");
+        let closes = app
+            .take_outbox()
+            .into_iter()
+            .filter(|(_, r)| matches!(r, ClientRequest::TermClose { term } if term == &id))
+            .count();
+        assert_eq!(
+            closes, 1,
+            "RET must not send TermClose itself as well as close() (code {code:?})"
+        );
+    }
 }

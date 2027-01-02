@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -6,45 +6,39 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Widget, Wrap};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use gakode_contracts::{
-    AgentMode, AttentionBody, AttentionItem, ChatChange, ChatPush, ChatSnapshot, ChatState,
-    ChatSummary, ClientRequest, ClientResponse, ClientResult, Decision, LiveEvent, LogBody,
-    LogRecord, NewChat, NoticeLevel, Part, Push, QuestionOption, ServiceError, TermKind, TermOpen,
-    ToolContent, ToolDisplay, ToolStatus,
+    AgentMode, ChatChange, ChatPush, ChatSnapshot, ChatState, ChatSummary, ClientRequest,
+    ClientResponse, ClientResult, LiveEvent, LogBody, LogRecord, NewChat, NoticeLevel, Part, Push,
+    ServiceError, TermKind, TermOpen, ToolContent, ToolStatus,
 };
-use gakode_core::{
-    AttentionId, CallId, ChatId, InputEvent, Key, KeyCode, Mods, MouseKind, ProjectId, TermId,
-};
-use gakode_highlight::{UnifiedRow, extend_tint, unified_line, unified_rows};
+use gakode_core::{CallId, ChatId, InputEvent, Key, KeyCode, Mods, MouseKind, ProjectId, TermId};
+use gakode_highlight::extend_tint;
 use gakode_tui::{
     Action, Capture, Cx, Handled, PickItem, Place, RenderCx, Theme, Then, View, ViewSpec,
 };
 use gakode_vim::{Access, Pos, TextBuffer, VimEvent, VimMode, graphemes};
 
 use crate::attachment::{PendingImageState, Prepared, Raster, Source, prepare};
-use crate::attention::{AttentionState, QuestionState};
 use crate::keys::{ctrl_only, no_ctrl_alt_logo, no_mods};
 use crate::paint;
 use crate::prompt::Prompt;
-use crate::transcript::{self, FoldId, ImageKey, LineKind, TLine};
+use crate::transcript::{self, FoldId, ImageKey, TLine};
 use crate::wrap;
 
+mod activity;
 mod complete;
+mod footer;
+mod panel;
 mod scroll;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
     Bracket(char),
     G,
-}
-
-struct RunningInfo {
-    name: String,
-    detail: String,
 }
 
 /// At most two image jobs (compose or thumbnail decode) run at once across every open
@@ -117,7 +111,6 @@ pub struct ChatView {
     more_before: Option<u64>,
     live_text: String,
     live_reasoning: String,
-    running: BTreeMap<CallId, RunningInfo>,
     expanded: HashSet<FoldId>,
     transcript: TextBuffer,
     tlines: Vec<TLine>,
@@ -136,8 +129,6 @@ pub struct ChatView {
     pending: Option<Pending>,
     editing: bool,
     prompt: Prompt,
-    attention_state: AttentionState,
-    attention_state_for: Option<AttentionId>,
     pending_edit_path: Option<PathBuf>,
     pending_edit_tag: Option<u64>,
     pending_edit_term: Option<(TermId, PathBuf)>,
@@ -160,19 +151,22 @@ pub struct ChatView {
     raster_cache_order: VecDeque<ImageKey>,
     enlarged: Option<ImageKey>,
     pending_send: Option<PendingSend>,
-    approval_diff: Vec<UnifiedRow>,
     completion: Option<complete::Completion>,
     pending_files: Option<complete::PendingFiles>,
+    activity: activity::Activity,
+    footer: footer::Footer,
+    panel: panel::Panel,
     #[cfg(test)]
     committed_rebuilds: usize,
 }
 
-/// Fold headers are cut at the edge instead of wrapped, so each action takes one row.
+/// Fold headers are cut at the edge instead of wrapped, so each action takes one row. A
+/// body or child line's own text starts after its `indent`, on every wrapped row.
 fn line_row_starts(line: &TLine, width: u16) -> Vec<usize> {
-    if line.kind == LineKind::ToolFold {
+    if line.kind.is_fold() {
         vec![0]
     } else {
-        wrap::row_starts(&line.text, width)
+        wrap::row_starts(&line.text, width.saturating_sub(u16::from(line.indent)))
     }
 }
 
@@ -187,7 +181,6 @@ impl ChatView {
             more_before: None,
             live_text: String::new(),
             live_reasoning: String::new(),
-            running: BTreeMap::new(),
             expanded: HashSet::new(),
             transcript: TextBuffer::new(Access::ReadOnly),
             tlines: Vec::new(),
@@ -202,8 +195,6 @@ impl ChatView {
             pending: None,
             editing: false,
             prompt: Prompt::new(),
-            attention_state: AttentionState::new(),
-            attention_state_for: None,
             pending_edit_path: None,
             pending_edit_tag: None,
             pending_edit_term: None,
@@ -226,43 +217,21 @@ impl ChatView {
             raster_cache_order: VecDeque::new(),
             enlarged: None,
             pending_send: None,
-            approval_diff: Vec::new(),
             completion: None,
             pending_files: None,
+            activity: activity::Activity::default(),
+            footer: footer::Footer::default(),
+            panel: panel::Panel::default(),
             #[cfg(test)]
             committed_rebuilds: 0,
         }
     }
 
-    /// An attention item belongs here either directly, or because this is the root chat of the
-    /// sub-agent chat it was raised in (IF-07: approvals and questions surface in the root chat).
-    fn matches_chat(&self, item: &AttentionItem) -> bool {
-        item.chat == self.chat || item.root_chat == self.chat
-    }
-
-    fn current_attention<'a>(&self, cx: &'a Cx) -> Option<&'a AttentionItem> {
-        cx.overview()
-            .attention
-            .iter()
-            .filter(|item| self.matches_chat(item))
-            .min_by_key(|item| item.at)
-    }
-
-    fn current_attention_owned(&self, cx: &RenderCx) -> Option<AttentionItem> {
-        cx.overview
-            .attention
-            .iter()
-            .filter(|item| self.matches_chat(item))
-            .min_by_key(|item| item.at)
-            .cloned()
-    }
-
-    fn pending_count(&self, cx: &RenderCx) -> usize {
-        cx.overview
-            .attention
-            .iter()
-            .filter(|item| self.matches_chat(item))
-            .count()
+    /// How many times `rebuild_transcript` has run so far, for tests that need to tell a
+    /// live-only refresh from a committed rebuild.
+    #[cfg(test)]
+    pub(super) fn committed_rebuilds(&self) -> usize {
+        self.committed_rebuilds
     }
 
     fn project_root(&self, cx: &Cx) -> PathBuf {
@@ -569,13 +538,8 @@ impl ChatView {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = gakode_core::sanitize(&text);
         if !self.editing {
-            if let Some(item) = self.current_attention(cx).cloned() {
-                self.sync_attention_state(&item);
-                if let QuestionState::Freeform { text: answer } = &mut self.attention_state.question
-                {
-                    answer.push_str(&text);
-                    return;
-                }
+            if self.panel_paste(&text, cx) {
+                return;
             }
             self.editing = true;
             self.prompt.press(KeyCode::Char('a'));
@@ -606,7 +570,7 @@ impl ChatView {
             .as_ref()
             .map(|s| s.records.as_slice())
             .unwrap_or(&[]);
-        let built = transcript::build(records, "", "", &self.expanded);
+        let built = transcript::build(records, &self.expanded, self.activity.agents());
         self.committed_line_count = built.lines.len();
         self.joined_text = built.text;
         self.committed_text_boundary = self.joined_text.len();
@@ -642,17 +606,23 @@ impl ChatView {
     /// construction unchanged since the last `rebuild_transcript`; `rebuild_transcript`
     /// itself always rebuilds the whole buffer, since the committed text just changed.
     fn finish_transcript_refresh(&mut self, was_at_bottom: bool, old_cursor: Pos, use_tail: bool) {
-        transcript::append_live_lines(
+        let committed = &self.tlines[..self.committed_line_count];
+        let calls = self.activity.live_calls(|call| {
+            committed
+                .iter()
+                .any(|l| matches!(&l.fold, Some(FoldId::Call(c)) if c == call))
+        });
+        let live = transcript::Live {
+            text: &self.live_text,
+            reasoning: &self.live_reasoning,
+            calls: &calls,
+        };
+        transcript::append_live(
             &mut self.tlines,
             &mut self.joined_text,
-            &self.live_text,
-            &self.live_reasoning,
+            &live,
+            &self.expanded,
         );
-        for (call, info) in &self.running {
-            let detail = gakode_core::sanitize(&info.detail).replace('\n', " ");
-            let line = format!("⏵ {} {detail}", info.name);
-            transcript::append_running_line(&mut self.tlines, &mut self.joined_text, call, line);
-        }
 
         if use_tail && self.committed_text_boundary != 0 {
             let tail = self.joined_text.get(self.committed_text_boundary + 1..);
@@ -669,7 +639,8 @@ impl ChatView {
         self.sync_transcript_view();
     }
 
-    fn apply_history(&mut self, records: Vec<LogRecord>) {
+    /// `true`: a rebuild happened, so `sync_agents` is owed a run.
+    fn apply_history(&mut self, records: Vec<LogRecord>) -> bool {
         // Continuation and overlap are tracked by seq, not `at`: a page's own records are
         // dropped up to whatever seq this view already has, so a repeated or non-advancing
         // page (including an outright empty one) clears `more_before` instead of looping,
@@ -685,7 +656,7 @@ impl ChatView {
         }
         let Some(first) = incoming.first() else {
             self.more_before = None;
-            return;
+            return false;
         };
         self.more_before = Some(first.seq);
         if let Some(snapshot) = &mut self.snapshot {
@@ -718,19 +689,15 @@ impl ChatView {
             self.transcript_top = old_top + delta;
             self.sync_transcript_view();
         }
+        true
     }
 
-    fn apply_record_push(&mut self, record: &LogRecord) {
+    /// `true`: a rebuild happened, so `sync_agents` is owed a run.
+    fn apply_record_push(&mut self, record: &LogRecord) -> bool {
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.records.push(record.clone());
         }
-        if let LogBody::Message { message, .. } = &record.body {
-            for part in &message.parts {
-                if let Part::ToolOutput { call_id, .. } = part {
-                    self.running.remove(call_id);
-                }
-            }
-        }
+        self.activity.record(record);
         if matches!(record.body, LogBody::Message { .. }) {
             self.live_text.clear();
             self.live_reasoning.clear();
@@ -740,36 +707,73 @@ impl ChatView {
             LogBody::TurnStarted { .. } | LogBody::Changed { .. }
         ) {
             self.refresh_live_suffix();
+            false
         } else {
             self.rebuild_transcript();
+            true
         }
     }
 
-    fn apply_live_push(&mut self, event: &LiveEvent) {
+    /// `AgentStarted` is live, never committed, so a label line built before it arrived
+    /// keeps `agent_chat: None` until some unrelated record happens to trigger a rebuild:
+    /// RET would fold it instead of opening its chat, and TAB on an already-open line would
+    /// never watch the child. Patches the line directly; a full rebuild is needed only when
+    /// it is open, since only then does its body depend on the mapping to build the child's
+    /// own blocks. Returns `true` whenever a matching committed line was found, whether or
+    /// not that also rebuilt, since `sync_agents` needs the corrected `agent_chat` either way.
+    fn prime_agent_chat(&mut self, call: &CallId, chat: &ChatId) -> bool {
+        let Some(index) = self.tlines[..self.committed_line_count]
+            .iter()
+            .position(|line| line.fold == Some(FoldId::Call(call.clone())))
+        else {
+            return false;
+        };
+        if self.tlines[index].agent_chat.as_ref() == Some(chat) {
+            return false;
+        }
+        self.tlines[index].agent_chat = Some(chat.clone());
+        if self.tlines[index].level > 0 {
+            self.rebuild_transcript();
+        }
+        true
+    }
+
+    /// `true`: refresh the live suffix, combining `Activity::live`'s verdict with the cases
+    /// this view owns directly (the streamed text/reasoning themselves); also `true` when
+    /// `AgentStarted` primed an already-committed line, which `sync_agents` needs to see.
+    fn apply_live_push(&mut self, event: &LiveEvent) -> bool {
+        let mut refresh = false;
         match event {
-            LiveEvent::TextDelta { text } => self.live_text.push_str(text),
-            LiveEvent::ReasoningDelta { text } => self.live_reasoning.push_str(text),
+            LiveEvent::TextDelta { text } => {
+                self.live_text.push_str(text);
+                refresh = true;
+            }
+            LiveEvent::ReasoningDelta { text } => {
+                self.live_reasoning.push_str(text);
+                refresh = true;
+            }
             LiveEvent::StepReset => {
                 self.live_text.clear();
                 self.live_reasoning.clear();
-            }
-            LiveEvent::ToolRunning { call, name, detail } => {
-                self.running.insert(
-                    call.clone(),
-                    RunningInfo {
-                        name: name.clone(),
-                        detail: detail.clone(),
-                    },
-                );
-            }
-            LiveEvent::ToolProgress { call, text } => {
-                if let Some(info) = self.running.get_mut(call) {
-                    info.detail = text.clone();
-                }
+                refresh = true;
             }
             _ => {}
         }
-        self.refresh_live_suffix();
+        if self.activity.live(event) {
+            refresh = true;
+        }
+        // After `Activity::live` above, so that a rebuild this triggers for an open line
+        // already sees the mapping in `self.activity.agents()` too, not just on the line
+        // itself.
+        let primed = match event {
+            LiveEvent::AgentStarted { call, chat } => self.prime_agent_chat(call, chat),
+            _ => false,
+        };
+        self.footer_live(event);
+        if refresh {
+            self.refresh_live_suffix();
+        }
+        primed
     }
 
     /// A failed page is not retried merely because an unrelated key leaves the cursor pinned
@@ -786,62 +790,6 @@ impl ChatView {
             chat: self.chat.clone(),
             before,
         }));
-    }
-
-    fn decide(&mut self, cx: &mut Cx, id: &AttentionId, decision: Decision) {
-        cx.request(ClientRequest::Decide {
-            id: id.clone(),
-            decision,
-        });
-    }
-
-    fn approve_all(&mut self, cx: &mut Cx) {
-        let ids: Vec<AttentionId> = cx
-            .overview()
-            .attention
-            .iter()
-            .filter(|item| {
-                self.matches_chat(item) && matches!(item.body, AttentionBody::Approval { .. })
-            })
-            .map(|item| item.id.clone())
-            .collect();
-        for id in ids {
-            self.decide(cx, &id, Decision::Allow);
-        }
-    }
-
-    fn decide_first(&mut self, cx: &mut Cx, decision: Decision) {
-        if let Some(id) = self.current_attention(cx).map(|item| item.id.clone()) {
-            self.decide(cx, &id, decision);
-        }
-    }
-
-    /// Resets to match a newly-shown item; a free-text-only question (no options) starts
-    /// directly in Freeform, since there is nothing to select from.
-    fn sync_attention_state(&mut self, item: &AttentionItem) {
-        if self.attention_state_for.as_ref() == Some(&item.id) {
-            return;
-        }
-        self.attention_state_for = Some(item.id.clone());
-        self.approval_diff = match &item.body {
-            AttentionBody::Approval {
-                preview: Some(ToolDisplay::Diff { path, unified }),
-                ..
-            } => unified_rows(path, &transcript::diff_lines(unified)),
-            _ => Vec::new(),
-        };
-        match &item.body {
-            AttentionBody::Question {
-                options,
-                allow_freeform,
-                ..
-            } if options.is_empty() && *allow_freeform => {
-                self.attention_state.question = QuestionState::Freeform {
-                    text: String::new(),
-                };
-            }
-            _ => self.attention_state.reset(),
-        }
     }
 
     fn stop_turn(&mut self, cx: &mut Cx) {
@@ -1015,7 +963,7 @@ impl ChatView {
         });
     }
 
-    /// D-13: project text comes through the worker, never `std::fs` in the client.
+    /// Project text comes through the worker, never `std::fs` in the client.
     fn request_add_file(&mut self, cx: &mut Cx, path: String) {
         let Some(project) = self.project.clone() else {
             cx.act(Action::Notice {
@@ -1183,14 +1131,17 @@ impl ChatView {
         true
     }
 
-    fn toggle_fold(&mut self) {
+    /// `true`: a rebuild happened, so `sync_agents` is owed a run.
+    fn toggle_fold(&mut self) -> bool {
         let line = self.transcript.cursor().line;
-        if let Some(fold) = self.tlines.get(line).and_then(|l| l.fold.clone()) {
-            if !self.expanded.remove(&fold) {
-                self.expanded.insert(fold);
-            }
-            self.rebuild_transcript();
+        let Some(fold) = self.tlines.get(line).and_then(|l| l.fold.clone()) else {
+            return false;
+        };
+        if !self.expanded.remove(&fold) {
+            self.expanded.insert(fold);
         }
+        self.rebuild_transcript();
+        true
     }
 
     fn jump_message(&mut self, forward: bool) {
@@ -1285,7 +1236,9 @@ impl ChatView {
                 handled
             }
             KeyCode::Tab if normal => {
-                self.toggle_fold();
+                if self.toggle_fold() {
+                    self.sync_agents(cx);
+                }
                 Handled::Yes
             }
             KeyCode::Char(']') => {
@@ -1306,20 +1259,18 @@ impl ChatView {
                 Handled::Yes
             }
             KeyCode::Enter if normal => {
-                // Image rows take precedence over folds, diffs, subagent-open and the
-                // buffer; every other row keeps its existing RET behavior unchanged.
+                // Image rows keep their own RET (the overlay); a sub-agent line opens its
+                // chat; every other row just folds (or does nothing if it has none).
                 if let Some((img_key, _)) = self
                     .tlines
                     .get(self.transcript.cursor().line)
                     .and_then(|line| line.image)
                 {
                     self.enlarged = Some(img_key);
-                    Handled::Yes
-                } else if self.open_sub_agent_chat_under_cursor(cx) {
-                    Handled::Yes
-                } else {
-                    self.forward_to_buffer(key, cx)
+                } else if !self.open_sub_agent_chat_under_cursor(cx) && self.toggle_fold() {
+                    self.sync_agents(cx);
                 }
+                Handled::Yes
             }
             _ => self.forward_to_buffer(key, cx),
         }
@@ -1408,123 +1359,6 @@ impl ChatView {
         }
     }
 
-    fn handle_attention_key(
-        &mut self,
-        item: &AttentionItem,
-        key: &Key,
-        cx: &mut Cx,
-    ) -> Option<Handled> {
-        match &item.body {
-            // Uppercase letters already carry their case in KeyCode::Char, so only ctrl/alt/logo
-            // are rejected here; a terminal may or may not also report shift for them.
-            AttentionBody::Approval { .. } if no_ctrl_alt_logo(&key.mods) => match &key.code {
-                KeyCode::Char('y') => {
-                    self.decide(cx, &item.id, Decision::Allow);
-                    Some(Handled::Yes)
-                }
-                KeyCode::Char('Y') => {
-                    self.decide(cx, &item.id, Decision::AllowAndRemember);
-                    Some(Handled::Yes)
-                }
-                KeyCode::Char('A') => {
-                    self.approve_all(cx);
-                    Some(Handled::Yes)
-                }
-                KeyCode::Char('n') | KeyCode::Char('d') => {
-                    self.decide(cx, &item.id, Decision::Deny { reason: None });
-                    Some(Handled::Yes)
-                }
-                _ => None,
-            },
-            AttentionBody::Question {
-                options,
-                allow_freeform,
-                multiple,
-                ..
-            } => self.handle_question_key(&item.id, options, *allow_freeform, *multiple, key, cx),
-            _ => None,
-        }
-    }
-
-    fn handle_question_key(
-        &mut self,
-        id: &AttentionId,
-        options: &[QuestionOption],
-        allow_freeform: bool,
-        multiple: bool,
-        key: &Key,
-        cx: &mut Cx,
-    ) -> Option<Handled> {
-        match &mut self.attention_state.question {
-            QuestionState::Freeform { text } => match key.code {
-                KeyCode::Char(c) if no_ctrl_alt_logo(&key.mods) => {
-                    text.push(c);
-                    Some(Handled::Yes)
-                }
-                KeyCode::Backspace => {
-                    text.pop();
-                    Some(Handled::Yes)
-                }
-                KeyCode::Esc => {
-                    self.attention_state.question = QuestionState::Options { selected: 0 };
-                    Some(Handled::Yes)
-                }
-                KeyCode::Enter => {
-                    let text = std::mem::take(text);
-                    let mut parts = self.attention_state.checked_labels(options);
-                    if !text.is_empty() || parts.is_empty() {
-                        parts.push(text);
-                    }
-                    let answer = parts.join("\n");
-                    self.attention_state.reset();
-                    self.decide(cx, id, Decision::Answer { text: answer });
-                    Some(Handled::Yes)
-                }
-                _ => None,
-            },
-            QuestionState::Options { selected } if no_ctrl_alt_logo(&key.mods) => match &key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    *selected = (*selected + 1).min(options.len().saturating_sub(1));
-                    Some(Handled::Yes)
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    *selected = selected.saturating_sub(1);
-                    Some(Handled::Yes)
-                }
-                KeyCode::Tab if multiple && !options.is_empty() => {
-                    let checked = &mut self.attention_state.checked;
-                    if !checked.remove(selected) {
-                        checked.insert(*selected);
-                    }
-                    Some(Handled::Yes)
-                }
-                KeyCode::Char('/') | KeyCode::Char('i') if allow_freeform => {
-                    self.attention_state.question = QuestionState::Freeform {
-                        text: String::new(),
-                    };
-                    Some(Handled::Yes)
-                }
-                KeyCode::Enter if !options.is_empty() => {
-                    let selected = *selected;
-                    let checked = self.attention_state.checked_labels(options);
-                    let answer = if checked.is_empty() {
-                        options
-                            .get(selected)
-                            .map(|o| o.label.clone())
-                            .unwrap_or_default()
-                    } else {
-                        checked.join("\n")
-                    };
-                    self.attention_state.reset();
-                    self.decide(cx, id, Decision::Answer { text: answer });
-                    Some(Handled::Yes)
-                }
-                _ => None,
-            },
-            QuestionState::Options { .. } => None,
-        }
-    }
-
     fn handle_key(&mut self, key: Key, cx: &mut Cx) -> Handled {
         self.drain_image_jobs();
         if self.enlarged.is_some() {
@@ -1540,103 +1374,22 @@ impl ChatView {
         }
         // While text is being selected, `y` must copy it, not approve a tool call.
         if !self.transcript_busy()
-            && let Some(item) = self.current_attention(cx).cloned()
+            && let Some(handled) = self.panel_key(&key, cx)
         {
-            self.sync_attention_state(&item);
-            if let Some(handled) = self.handle_attention_key(&item, &key, cx) {
-                return handled;
-            }
+            return handled;
         }
         self.handle_transcript_key(key, cx)
     }
 
-    fn render_header(&self, area: Rect, buf: &mut Buffer, theme: &Theme) {
-        let mut spans = Vec::new();
-        if let Some(summary) = &self.summary {
-            spans.push(Span::styled(
-                format!(
-                    "{}  {}/{}  ",
-                    gakode_core::sanitize(&summary.title),
-                    summary.agent,
-                    summary.profile
-                ),
-                Style::default().fg(theme.fg),
-            ));
-            spans.push(Span::styled(
-                state_label(&summary.state),
-                Style::default().fg(state_color(&summary.state, theme)),
-            ));
-            if summary.auto_edit {
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled("EDITS", Style::default().fg(theme.cyan)));
-            }
-            if summary.allow_all {
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled("ALLOW ALL", Style::default().fg(theme.red)));
-            }
-            if summary.queued > 0 {
-                spans.push(Span::styled(
-                    format!("  queued {}", summary.queued),
-                    Style::default().fg(theme.muted),
-                ));
-            }
-            let tokens = summary.usage.input + summary.usage.output;
-            if tokens > 0 {
-                spans.push(Span::styled(
-                    format!("  {tokens}tok"),
-                    Style::default().fg(theme.muted),
-                ));
-            }
-            if let Some(pct) = summary.context_percent {
-                spans.push(Span::styled(
-                    format!("  ctx{pct}%"),
-                    Style::default().fg(theme.muted),
-                ));
-            }
-            let cost = match summary.cost_usd {
-                Some(usd) if summary.cost_estimated => format!("~${usd:.4}"),
-                Some(usd) => format!("${usd:.4}"),
-                None => "–".to_string(),
-            };
-            spans.push(Span::styled(
-                format!("  {cost}"),
-                Style::default().fg(theme.muted),
-            ));
-        } else {
-            spans.push(Span::styled(
-                self.chat.as_str().to_string(),
-                Style::default().fg(theme.fg),
-            ));
-        }
-        Widget::render(Paragraph::new(Line::from(spans)), area, buf);
-    }
-
-    fn is_running_line(&self, index: usize) -> bool {
-        index >= self.committed_line_count
-            && matches!(
-                self.tlines.get(index).and_then(|line| line.fold.as_ref()),
-                Some(FoldId::Call(call)) if self.running.contains_key(call)
-            )
-    }
-
-    /// What the model is doing right now, while it is doing something.
-    fn progress_line(&self, cx: &RenderCx) -> Option<Line<'static>> {
-        let state = &self.summary.as_ref()?.state;
-        is_working(state).then(|| {
-            Line::from(vec![
-                Span::styled(state_label(state), Style::default().fg(cx.theme.muted)),
-                Span::styled(spinner_dots(cx.now), Style::default().fg(cx.theme.cyan)),
-            ])
-        })
-    }
-
     /// Draws the visible part of the transcript and returns the cell its cursor is in.
+    ///
+    /// Painting order per row: background, then text, then the note, then `extend_tint`. A
+    /// fold header's note sits one space after the label text; only when the label does not
+    /// fit alongside it does the label get cut with `…` and the note move to the row's edge,
+    /// falling back to the mark alone (or nothing, under two cells) when even that does not
+    /// fit. A reply line that holds only `─` is filled to the pane width.
     fn render_transcript(&self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)> {
         let theme = cx.theme;
-        // Other calls can still be running while one waits for approval.
-        let tools_busy = self.summary.as_ref().is_some_and(|summary| {
-            is_working(&summary.state) || summary.state == ChatState::WaitingApproval
-        });
         let color_ok = color_capable();
         let width = area.width as usize;
         let top = self.top_row();
@@ -1649,7 +1402,12 @@ impl ChatView {
             if y >= area.bottom() {
                 break;
             }
+            let indent = line.indent as usize;
+            let avail = width.saturating_sub(indent);
+            let note = self.note(line, cx);
+            let note_width = note.as_ref().map_or(0, activity::note_width);
             let symbols: Vec<&str> = graphemes(&line.text).collect();
+            let dash_fill = !symbols.is_empty() && symbols.iter().all(|s| *s == "─");
             let starts = line_row_starts(line, area.width);
             let styles = wrap::styles(&line.text, &paint::styled_line(line, theme));
             let first = if index == top.line { top.row } else { 0 };
@@ -1657,15 +1415,30 @@ impl ChatView {
                 if y >= area.bottom() {
                     break;
                 }
+                let is_fold_row = row == 0 && line.kind.is_fold();
                 let end = starts.get(row + 1).copied().unwrap_or(symbols.len());
+                let label_cells: usize = symbols
+                    .get(start..end.min(symbols.len()))
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|s| wrap::cell_width(s))
+                    .sum();
+                let note_at_edge = is_fold_row
+                    && note_width > 0
+                    && indent + label_cells + note_width as usize > width;
+                let text_width = if note_at_edge {
+                    avail.saturating_sub(note_width as usize)
+                } else {
+                    avail
+                };
+                if line.level > 0 {
+                    let row_rect = Rect::new(area.x, y, area.width, 1);
+                    buf.set_style(row_rect, Style::default().bg(theme.raised(line.level)));
+                }
                 let image = line.image.filter(|(_, image_row)| *image_row >= 1);
                 if let Some((key, image_row)) = image {
                     let image = self.image_row_line(key, image_row, area.width, color_ok, theme);
                     buf.set_line(area.x, y, &image, area.width);
-                }
-                if matches!(line.kind, LineKind::UserHeader | LineKind::User) {
-                    let row = Rect::new(area.x, y, area.width, 1);
-                    buf.set_style(row, Style::default().bg(theme.line));
                 }
                 let mut x = 0;
                 let mut cut = false;
@@ -1673,7 +1446,7 @@ impl ChatView {
                 for i in start..end.max(start + 1) {
                     let symbol = symbols.get(i).copied().unwrap_or(" ");
                     let cells = wrap::cell_width(symbol);
-                    let at = area.x + x.min(width.saturating_sub(1)) as u16;
+                    let at = area.x + (indent + x).min(width.saturating_sub(1)) as u16;
                     let pos = Pos {
                         line: index,
                         col: i,
@@ -1681,7 +1454,7 @@ impl ChatView {
                     if pos == cursor {
                         cursor_cell = Some((at, y));
                     }
-                    if x + cells > width {
+                    if x + cells > text_width {
                         cut = true;
                         continue;
                     }
@@ -1702,20 +1475,63 @@ impl ChatView {
                     }
                     x += cells;
                 }
-                if line.kind == LineKind::ToolFold && cut && width > 0 {
-                    let style = Style::default().fg(theme.muted);
-                    buf.set_string(area.right() - 1, y, "…", style);
+                if dash_fill && !cut && image.is_none() {
+                    let fill_style = styles.first().copied().unwrap_or_default();
+                    while x < text_width {
+                        let at = area.x + (indent + x) as u16;
+                        buf.set_string(at, y, "─", fill_style);
+                        x += 1;
+                    }
                 }
-                if tools_busy && self.is_running_line(index) {
-                    let dots = spinner_dots(cx.now);
-                    let at = x.min(width.saturating_sub(dots.len()));
-                    let style = Style::default().fg(theme.cyan);
-                    buf.set_stringn(area.x + at as u16, y, dots, width - at, style);
+                if is_fold_row {
+                    if cut && text_width > 0 {
+                        // Stomps the text region's own last cell (not the note's), so the
+                        // note is never overwritten by it.
+                        let at = area.x + (indent + text_width - 1) as u16;
+                        buf.set_string(at, y, "…", Style::default().fg(theme.muted));
+                    }
+                    if let Some(note) = &note {
+                        if note_at_edge {
+                            if note_width as usize <= width {
+                                let at = area.x + (width - note_width as usize) as u16;
+                                activity::paint_note(note, at, y, note_width, buf, theme);
+                            } else if width >= 2 {
+                                let mark_only = activity::Note {
+                                    steps: None,
+                                    mark: note.mark,
+                                    time: None,
+                                };
+                                let mark_width = activity::note_width(&mark_only);
+                                if mark_width as usize <= width {
+                                    let at = area.x + (width - mark_width as usize) as u16;
+                                    activity::paint_note(&mark_only, at, y, mark_width, buf, theme);
+                                }
+                            }
+                        } else if note_width > 0 {
+                            let at = area.x + (indent + label_cells) as u16;
+                            activity::paint_note(note, at, y, note_width, buf, theme);
+                        }
+                    }
+                }
+                // `extend_tint` (gakode-highlight) always probes column 0 of the area, which
+                // is only the diff's own first painted cell for an unindented row; a body or
+                // child row's diff starts `indent` cells in, so the tint is carried to the
+                // pane edge from there instead.
+                let probe = area.x + indent.min(width.saturating_sub(1)) as u16;
+                if let Some(tint) = buf
+                    .cell((probe, y))
+                    .map(|c| c.bg)
+                    .filter(|bg| *bg == theme.diff_added_bg || *bg == theme.diff_removed_bg)
+                {
+                    for col in 0..area.width {
+                        if let Some(cell) = buf.cell_mut((area.x + col, y)) {
+                            cell.bg = tint;
+                        }
+                    }
                 }
                 y += 1;
             }
         }
-        extend_tint(area, buf, theme);
         for cells in selected {
             buf.set_style(cells, Style::default().bg(theme.gray));
         }
@@ -1839,215 +1655,68 @@ impl ChatView {
         );
     }
 
-    /// The panel's lines, and the index of the one that must stay visible.
-    fn attention_lines(
-        &self,
-        item: &AttentionItem,
-        theme: &Theme,
-        pending_count: usize,
-    ) -> (Vec<Line<'static>>, usize) {
-        let mut lines = Vec::new();
-        let mut focus = 0;
-        if pending_count > 1 {
-            lines.push(Line::styled(
-                format!("(1 of {pending_count} pending)"),
-                Style::default().fg(theme.muted),
-            ));
-        }
-        match &item.body {
-            AttentionBody::Approval {
-                tool,
-                args,
-                preview,
-                reason,
-            } => {
-                lines.push(Line::styled(
-                    format!(
-                        "approval: {} {}",
-                        gakode_core::sanitize(tool),
-                        gakode_core::sanitize(&args.to_string())
-                    ),
-                    Style::default().fg(theme.fg),
-                ));
-                if let Some(reason) = reason {
-                    lines.push(Line::styled(
-                        format!("reason: {}", gakode_core::sanitize(reason)),
-                        Style::default().fg(theme.muted),
-                    ));
-                }
-                if let Some(ToolDisplay::Diff { path, unified }) = preview {
-                    lines.push(Line::styled(
-                        format!("diff: {}", gakode_core::sanitize(path)),
-                        Style::default().fg(theme.muted),
-                    ));
-                    for (raw, row) in transcript::diff_lines(unified)
-                        .iter()
-                        .zip(&self.approval_diff)
-                    {
-                        lines.push(unified_line("", raw, row, theme));
-                    }
-                }
-                lines.push(Line::styled(
-                    "[y] approve  [Y] approve+remember  [A] approve all  [n] deny",
-                    Style::default().fg(theme.muted),
-                ));
-            }
-            AttentionBody::Question {
-                question,
-                options,
-                allow_freeform,
-                multiple,
-            } => {
-                lines.push(Line::styled(
-                    format!("question: {}", gakode_core::sanitize(question)),
-                    Style::default().fg(theme.fg),
-                ));
-                match &self.attention_state.question {
-                    QuestionState::Options { selected } => {
-                        for (i, option) in options.iter().enumerate() {
-                            let marker = if i == *selected { "> " } else { "  " };
-                            let checkbox =
-                                match (multiple, self.attention_state.checked.contains(&i)) {
-                                    (false, _) => "",
-                                    (true, true) => "[x] ",
-                                    (true, false) => "[ ] ",
-                                };
-                            if i == *selected {
-                                focus = lines.len();
-                            }
-                            let color = if i == *selected {
-                                theme.light_blue
-                            } else {
-                                theme.fg
-                            };
-                            let mut spans = vec![Span::styled(
-                                format!(
-                                    "{marker}{checkbox}{}",
-                                    gakode_core::sanitize(&option.label)
-                                ),
-                                Style::default().fg(color),
-                            )];
-                            if let Some(description) = &option.description {
-                                spans.push(Span::styled(
-                                    format!("  {}", gakode_core::sanitize(description)),
-                                    Style::default().fg(theme.muted),
-                                ));
-                            }
-                            lines.push(Line::from(spans));
-                        }
-                        let mut hints = Vec::new();
-                        if !options.is_empty() {
-                            hints.push("[j/k] move");
-                            if *multiple {
-                                hints.push("[TAB] select several");
-                            }
-                            hints.push("[RET] answer");
-                        }
-                        if *allow_freeform {
-                            hints.push("[/] free text");
-                        }
-                        lines.push(Line::styled(
-                            hints.join("  "),
-                            Style::default().fg(theme.muted),
-                        ));
-                    }
-                    QuestionState::Freeform { text } => {
-                        let checked = self.attention_state.checked_labels(options);
-                        if !checked.is_empty() {
-                            lines.push(Line::styled(
-                                format!("with: {}", gakode_core::sanitize(&checked.join(", "))),
-                                Style::default().fg(theme.muted),
-                            ));
-                        }
-                        for (i, row) in text.split('\n').enumerate() {
-                            let marker = if i == 0 { "> " } else { "  " };
-                            lines.push(Line::styled(
-                                format!("{marker}{row}"),
-                                Style::default().fg(theme.fg),
-                            ));
-                        }
-                        focus = lines.len() - 1;
-                    }
-                }
-            }
-        }
-        (lines, focus)
-    }
-
-    /// Title text by prompt state; a pending image is folded in here instead of taking its
-    /// own text row.
-    fn prompt_title(&self, question_free_text: bool) -> String {
-        let base = if self.editing {
-            match self.prompt.buffer.mode() {
-                VimMode::Insert => " INSERT  ESC RET: send  C-RET: send ",
-                VimMode::Normal => " NORMAL  RET: send  i: insert  ESC: transcript ",
-                _ => " ESC: back to normal mode ",
-            }
-        } else if self.transcript.visual_anchor().is_some() {
-            " VISUAL  y: copy  ESC: cancel "
-        } else if question_free_text {
-            " answer the question above "
-        } else {
-            " i: write a message "
-        };
-        match &self.prompt.pending_image {
-            // `chip_label` already sanitizes and flattens the path/error for display
-            // (titles render raw, unfiltered-for-control-characters text in ratatui 0.29);
-            // the stored path itself is untouched.
-            Some(image) => format!("{} [image: {}] ", base.trim_end(), image.chip_label()),
-            None => base.to_string(),
-        }
-    }
-
     fn wrapped_prompt(&self, width: u16) -> (Vec<String>, (usize, usize)) {
+        let text_width = width.saturating_sub(PROMPT_PREFIX.len() as u16);
         wrap_prompt_lines(
             self.prompt.buffer.lines(),
-            width,
+            text_width,
             self.prompt.buffer.cursor(),
         )
     }
 
-    /// Draws the bordered prompt and its wrapped text, returning the cursor: scrolled to
-    /// follow the cursor only while editing, otherwise always from the top, and only reported
-    /// when there is editable text area to put it in.
+    /// Draws the `>`/`Answer>` prefix and its wrapped text, returning the cursor: scrolled to
+    /// follow the cursor only while editable, otherwise always from the top, and only
+    /// reported when focused and editable. Further rows are indented as far as the prefix.
     fn render_prompt(
         &self,
         area: Rect,
         buf: &mut Buffer,
         cx: &RenderCx,
-        question_free_text: bool,
+        answering: bool,
         (rows, (cursor_row, cursor_col)): (Vec<String>, (usize, usize)),
     ) -> Option<(u16, u16)> {
         let theme = cx.theme;
-        let border_style = Style::default().fg(if self.editing { theme.blue } else { theme.gray });
-        let block = Block::default()
-            .borders(Borders::TOP)
-            .border_style(border_style)
-            .title(Span::styled(
-                self.prompt_title(question_free_text),
-                border_style,
-            ));
-        let inner = block.inner(area);
-        Widget::render(block, area, buf);
-
-        let scroll = if self.editing {
-            (cursor_row + 1).saturating_sub(inner.height as usize)
+        let prefix = if answering {
+            ANSWER_PREFIX
+        } else {
+            PROMPT_PREFIX
+        };
+        let prefix_width = prefix.len() as u16;
+        let editable = self.editing || answering;
+        let scroll = if editable {
+            (cursor_row + 1).saturating_sub(area.height as usize)
         } else {
             0
         };
+        let indent = " ".repeat(prefix_width as usize);
         let lines: Vec<Line> = rows
             .iter()
             .skip(scroll)
-            .take(inner.height as usize)
-            .map(|row| Line::styled(row.clone(), Style::default().fg(theme.fg)))
+            .take(area.height as usize)
+            .enumerate()
+            .map(|(i, row)| {
+                let first = scroll + i == 0;
+                let lead = if first { prefix } else { indent.as_str() };
+                let lead_style = if first {
+                    Style::default()
+                        .fg(PROMPT_PREFIX_COLOR)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::from(vec![
+                    Span::styled(lead.to_string(), lead_style),
+                    Span::styled(row.clone(), Style::default().fg(theme.fg)),
+                ])
+            })
             .collect();
-        Widget::render(Paragraph::new(lines), inner, buf);
+        Widget::render(Paragraph::new(lines), area, buf);
 
-        if self.editing && cx.focused && inner.width > 0 && inner.height > 0 {
-            // `cursor_row - scroll` is always below `inner.height` by construction of `scroll`.
+        if editable && cx.focused && area.width > 0 && area.height > 0 {
+            // `cursor_row - scroll` is always below `area.height` by construction of `scroll`.
             Some((
-                inner.x + cursor_col as u16,
-                inner.y + (cursor_row - scroll) as u16,
+                area.x + prefix_width + cursor_col as u16,
+                area.y + (cursor_row - scroll) as u16,
             ))
         } else {
             None
@@ -2061,65 +1730,73 @@ impl Default for ChatView {
     }
 }
 
-/// Row heights for the header, transcript, attention panel and the (bordered) prompt block,
-/// shared by `render()` and `message()`'s area update. Saturating so a pane shorter than the
-/// header and prompt never underflows or panics. The prompt grows with its text up to half the
-/// pane, without taking rows the attention panel needs.
+/// The prompt's prefix; `#32cd32` is a constant because ECA sets it without the theme.
+const PROMPT_PREFIX: &str = "> ";
+/// Shown instead of `PROMPT_PREFIX` while a free-text answer is typed.
+const ANSWER_PREFIX: &str = "Answer> ";
+const PROMPT_PREFIX_COLOR: Color = Color::Rgb(0x32, 0xcd, 0x32);
+
+/// Row heights for the header, transcript, panel, footer and prompt, shared by `render()` and
+/// `message()`'s area update. Saturating so a pane shorter than the header and prompt never
+/// underflows or panics. The prompt grows with its text up to half the pane, without taking
+/// rows the panel or footer need. The five heights always add up to `rows`.
 struct ChatLayout {
     header: u16,
     transcript: u16,
     attention: u16,
+    footer: u16,
     prompt: u16,
 }
 
-/// The prompt block's border and the three text rows it always has.
-const MIN_PROMPT_ROWS: u16 = 4;
+/// The prompt's three text rows (no border: the footer's rule separates it now).
+const MIN_PROMPT_ROWS: u16 = 3;
 
-fn chat_layout(rows: u16, attention_rows: u16, prompt_text_rows: usize) -> ChatLayout {
+fn chat_layout(rows: u16, attention: u16, footer: u16, prompt_text_rows: usize) -> ChatLayout {
     let header = rows.min(1);
     let remaining = rows.saturating_sub(header);
     let max_prompt = (rows / 2)
-        .min(remaining.saturating_sub(attention_rows))
+        .min(remaining.saturating_sub(attention.saturating_add(footer)))
         .max(MIN_PROMPT_ROWS);
-    let wanted = u16::try_from(prompt_text_rows.saturating_add(1)).unwrap_or(u16::MAX);
+    let wanted = u16::try_from(prompt_text_rows).unwrap_or(u16::MAX);
     let prompt = remaining.min(wanted.clamp(MIN_PROMPT_ROWS, max_prompt));
     let remaining = remaining.saturating_sub(prompt);
-    let attention = remaining.min(attention_rows);
-    let transcript = remaining.saturating_sub(attention);
+    let attention = remaining.min(attention);
+    let remaining = remaining.saturating_sub(attention);
+    let footer = remaining.min(footer);
+    let transcript = remaining.saturating_sub(footer);
     ChatLayout {
         header,
         transcript,
         attention,
+        footer,
         prompt,
     }
 }
 
-const ATTENTION_ROWS: u16 = 6;
-/// How far down the focused line of a question is looked for when scrolling to it.
-const FOCUS_SCAN_ROWS: u16 = 200;
-
-/// Rows `lines` take once wrapped to `width`, counted up to `max`. Measured by drawing them,
-/// because ratatui's own line count is not a stable API.
-fn wrapped_rows(lines: &[Line], width: u16, max: u16) -> u16 {
-    let area = Rect::new(0, 0, width, max);
-    let mut buf = Buffer::empty(area);
-    Widget::render(
-        Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false }),
-        area,
-        &mut buf,
-    );
-    (0..max)
-        .rev()
-        .find(|y| (0..width).any(|x| buf[(x, *y)].symbol() != " "))
-        .map_or(0, |y| y + 1)
+/// Draws `panel`'s lines, one per screen row, without re-wrapping them (each line is already
+/// a finished row), scrolling just far enough that the focused row stays inside `area`.
+fn render_panel(panel: panel::PanelView, area: Rect, buf: &mut Buffer, theme: &Theme) {
+    if panel.lines.is_empty() {
+        return;
+    }
+    let focus = panel.focus.min(panel.lines.len() - 1);
+    let scroll = (focus + 1).saturating_sub(area.height as usize);
+    let visible: Vec<Line> = panel
+        .lines
+        .into_iter()
+        .skip(scroll)
+        .take(area.height as usize)
+        .collect();
+    Widget::render(Paragraph::new(visible), area, buf);
+    extend_tint(area, buf, theme);
 }
 
-/// Heights `message()`'s area update reserves for the transcript and the prompt's inner text
-/// rows (the vim page size), minus the (unknown at that point) attention panel; a pending
-/// approval still gets its own space once the next `render()` actually draws it.
+/// Heights `message()`'s area update reserves for the transcript and the prompt's text rows
+/// (the vim page size), minus the (unknown at that point) panel and footer; a pending approval
+/// or a non-empty footer still get their own space once the next `render()` actually draws it.
 fn layout_heights_without_attention(rows: u16, prompt_text_rows: usize) -> (u16, u16) {
-    let layout = chat_layout(rows, 0, prompt_text_rows);
-    (layout.transcript, layout.prompt.saturating_sub(1))
+    let layout = chat_layout(rows, 0, 0, prompt_text_rows);
+    (layout.transcript, layout.prompt)
 }
 
 /// Terminal-row budget reserved for an image's pixel rows: `transcript.rs` reserves exactly
@@ -2177,8 +1854,9 @@ fn wrap_line(
     for grapheme in line.styled_graphemes(Style::default()) {
         let symbol = grapheme.symbol;
         let is_control = symbol.chars().next().is_some_and(char::is_control);
-        let draw = if is_control { " " } else { symbol };
-        let cell_width = Span::raw(draw).width();
+        // Matches `wrap::cell_width` so a tab takes the same width here as everywhere else
+        // that counts rows (e.g. `render_transcript`), not just one cell.
+        let cell_width = wrap::cell_width(symbol);
         if cell_width > 0 && row_width > 0 && row_width + cell_width > width {
             rows.push(String::new());
             row_width = 0;
@@ -2191,7 +1869,11 @@ fn wrap_line(
         }
         if cell_width > 0 {
             let last = rows.len() - 1;
-            rows[last].push_str(draw);
+            if is_control {
+                rows[last].push_str(&" ".repeat(cell_width));
+            } else {
+                rows[last].push_str(symbol);
+            }
             row_width += cell_width;
         }
         index += 1;
@@ -2231,35 +1913,16 @@ fn wrap_prompt_lines(lines: &[String], width: u16, cursor: Pos) -> (Vec<String>,
     (rows, cursor_pos)
 }
 
-fn state_label(state: &ChatState) -> String {
-    match state {
-        ChatState::Idle => "idle".to_string(),
-        ChatState::Starting => "starting".to_string(),
-        ChatState::Thinking => "thinking".to_string(),
-        ChatState::Responding => "responding".to_string(),
-        ChatState::Tool => "running a tool".to_string(),
-        ChatState::WaitingApproval => "waiting for approval".to_string(),
-        ChatState::WaitingQuestion => "waiting for an answer".to_string(),
-        ChatState::WaitingAgents => "waiting for sub-agents".to_string(),
-        ChatState::RateLimited { until: Some(ts) } => format!("rate limited until {ts}"),
-        ChatState::RateLimited { until: None } => "rate limited".to_string(),
-        ChatState::Compacting => "compacting".to_string(),
-        ChatState::Failed { message } => format!("failed: {}", gakode_core::sanitize(message)),
-        ChatState::Interrupted => "interrupted".to_string(),
-    }
-}
-
-/// Whether the model or its tools are busy, as opposed to done or waiting for the user.
-fn is_working(state: &ChatState) -> bool {
-    matches!(
-        state,
-        ChatState::Starting
-            | ChatState::Thinking
-            | ChatState::Responding
-            | ChatState::Tool
-            | ChatState::WaitingAgents
-            | ChatState::Compacting
-    )
+/// Wraps the free-text answer typed after `Answer>`, with the cursor always at its end: the
+/// panel only ever appends to or pops from this text, never moves within it. `wrap_line`
+/// treats embedded newlines (from a multi-line paste) as a plain character, not a row break,
+/// so the answer is split on them first, like the prompt's own buffer lines.
+fn wrap_answer(width: u16, answer: &str) -> (Vec<String>, (usize, usize)) {
+    let text_width = width.saturating_sub(ANSWER_PREFIX.len() as u16);
+    let lines: Vec<String> = answer.split('\n').map(str::to_string).collect();
+    let last = lines.len() - 1;
+    let col = graphemes(&lines[last]).count();
+    wrap_prompt_lines(&lines, text_width, Pos { line: last, col })
 }
 
 /// Padded to a fixed width so each frame paints over the previous one.
@@ -2268,19 +1931,8 @@ fn spinner_dots(now: u64) -> &'static str {
     [".  ", ".. ", "..."][(step % 3) as usize]
 }
 
-fn state_color(state: &ChatState, theme: &Theme) -> Color {
-    match state {
-        ChatState::Failed { .. } | ChatState::RateLimited { .. } => theme.red,
-        ChatState::WaitingApproval | ChatState::WaitingQuestion | ChatState::WaitingAgents => {
-            theme.yellow
-        }
-        ChatState::Interrupted => theme.coral,
-        _ => theme.fg,
-    }
-}
-
 /// Builds the fenced block inserted into the prompt; pure and sanitized so it is testable
-/// without a `Cx` even though the content now always arrives through the worker (D-13).
+/// without a `Cx` even though the content now always arrives through the worker.
 fn fenced_block(path: &str, content: &str) -> String {
     format!("\n```{path}\n{}\n```\n", gakode_core::sanitize(content))
 }
@@ -2400,10 +2052,7 @@ impl View for ChatView {
             } else {
                 Capture::Text
             }
-        } else if matches!(
-            self.attention_state.question,
-            QuestionState::Freeform { .. }
-        ) {
+        } else if self.answer().is_some() {
             Capture::Text
         } else {
             Capture::Normal
@@ -2422,6 +2071,7 @@ impl View for ChatView {
         });
         self.invalidate_preview_jobs();
         self.abort_compose_job();
+        self.close_agents(cx);
     }
 
     fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
@@ -2451,6 +2101,9 @@ impl View for ChatView {
 
     fn command(&mut self, id: &str, cx: &mut Cx) -> Handled {
         self.close_completion();
+        if self.panel_command(id, cx) {
+            return Handled::Yes;
+        }
         match id {
             "chat.stop" => self.stop_turn(cx),
             "chat.toggle-window" => cx.act(Action::CloseWindow),
@@ -2469,13 +2122,16 @@ impl View for ChatView {
             "chat.toggle-auto-edit" => self.toggle_auto_edit(cx),
             "chat.toggle-allow-all" => self.toggle_allow_all(cx),
             "chat.add-file" => self.add_file(cx),
-            "chat.approve-all" => self.approve_all(cx),
-            "chat.approve-and-remember" => self.decide_first(cx, Decision::AllowAndRemember),
-            "chat.reject-next" => self.decide_first(cx, Decision::Deny { reason: None }),
             "chat.attach-image" => self.attach_image_via_path(cx),
             "chat.paste-image" => self.paste_image_from_clipboard(cx),
             "chat.remove-image" => self.remove_image(),
-            _ => return Handled::No,
+            _ => {
+                return if self.footer_command(id, cx) {
+                    Handled::Yes
+                } else {
+                    Handled::No
+                };
+            }
         }
         Handled::Yes
     }
@@ -2497,35 +2153,51 @@ impl View for ChatView {
         }
         if let Some(profile) = value.get("set_profile").and_then(|v| v.as_str()) {
             self.set_profile(profile.to_string(), cx);
+            return;
         }
+        self.footer_message(&value, cx);
     }
 
-    fn push(&mut self, push: &Push, _cx: &mut Cx) {
+    fn push(&mut self, push: &Push, cx: &mut Cx) {
         match push {
-            Push::Chat { chat, item } if *chat == self.chat => match item {
-                ChatPush::Reset { snapshot } => {
-                    self.project = Some(snapshot.summary.project.clone());
-                    self.summary = Some(snapshot.summary.clone());
-                    self.live_text = snapshot.live_text.clone();
-                    self.live_reasoning = snapshot.live_reasoning.clone();
-                    self.more_before = snapshot.more_before;
-                    self.running.clear();
-                    self.snapshot = Some(snapshot.clone());
-                    // A reset drops any history request and invalidates cached transcript
-                    // previews, so a stale tag or a late decode from before this reset can
-                    // never surface against the new content. The compose job is left running:
-                    // it belongs to the draft, which a transcript reset does not touch.
-                    self.history_tag = None;
-                    self.history_failed = false;
-                    self.invalidate_preview_jobs();
-                    self.raster_cache.clear();
-                    self.raster_cache_order.clear();
-                    self.enlarged = None;
+            Push::Chat { chat, item } if *chat == self.chat => {
+                let rebuilt = match item {
+                    ChatPush::Reset { snapshot } => {
+                        self.project = Some(snapshot.summary.project.clone());
+                        self.summary = Some(snapshot.summary.clone());
+                        self.live_text = snapshot.live_text.clone();
+                        self.live_reasoning = snapshot.live_reasoning.clone();
+                        self.more_before = snapshot.more_before;
+                        // Live calls and the waiting-prompt queue are reset; folds, agent
+                        // chats, progress and finished calls survive.
+                        self.activity.reset();
+                        self.footer_reset();
+                        self.snapshot = Some(snapshot.clone());
+                        // A reset drops any history request and invalidates cached transcript
+                        // previews, so a stale tag or a late decode from before this reset can
+                        // never surface against the new content. The compose job is left running:
+                        // it belongs to the draft, which a transcript reset does not touch.
+                        self.history_tag = None;
+                        self.history_failed = false;
+                        self.invalidate_preview_jobs();
+                        self.raster_cache.clear();
+                        self.raster_cache_order.clear();
+                        self.enlarged = None;
+                        self.rebuild_transcript();
+                        true
+                    }
+                    ChatPush::Record { record } => self.apply_record_push(record),
+                    ChatPush::Live { event } => self.apply_live_push(event),
+                };
+                if rebuilt {
+                    self.sync_agents(cx);
+                }
+            }
+            Push::Chat { chat, item } => {
+                if self.child_push(chat, item) {
                     self.rebuild_transcript();
                 }
-                ChatPush::Record { record } => self.apply_record_push(record),
-                ChatPush::Live { event } => self.apply_live_push(event),
-            },
+            }
             Push::Overview { overview } => {
                 if let Some(summary) = overview.chats.iter().find(|s| s.id == self.chat) {
                     self.project = Some(summary.project.clone());
@@ -2637,7 +2309,9 @@ impl View for ChatView {
                 ClientResult::Ok {
                     value: ClientResponse::Records { records },
                 } => {
-                    self.apply_history(records.clone());
+                    if self.apply_history(records.clone()) {
+                        self.sync_agents(cx);
+                    }
                 }
                 ClientResult::Err { error } => {
                     // `more_before` stays as is, so the page can still be retried, but only
@@ -2681,58 +2355,60 @@ impl View for ChatView {
                     });
                 }
             }
+            return;
         }
+        self.footer_response(tag, result, cx);
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)> {
         // Drained on every draw, before anything else is laid out or painted; this only
         // reads an already-computed channel, no I/O.
         self.drain_image_jobs();
-        let attention_item = self.current_attention_owned(cx);
-        if let Some(item) = &attention_item {
-            self.sync_attention_state(item);
-        }
-        let (attention_lines, focus) = match &attention_item {
-            Some(item) => self.attention_lines(item, cx.theme, self.pending_count(cx)),
-            None => (Vec::new(), 0),
-        };
-        let attention_rows = match attention_item.as_ref().map(|item| &item.body) {
-            Some(AttentionBody::Question { .. }) => {
-                wrapped_rows(&attention_lines, area.width, area.height).max(ATTENTION_ROWS)
-            }
-            Some(AttentionBody::Approval { .. }) => ATTENTION_ROWS,
-            None => 0,
-        };
+        self.activity.tick(cx.now);
         if self.cols != area.width {
             self.set_cols(area.width);
         }
-        let wrapped_prompt = self.wrapped_prompt(area.width);
-        let layout = chat_layout(area.height, attention_rows, wrapped_prompt.0.len());
-        let progress = self.progress_line(cx).filter(|_| layout.transcript > 1);
-        let transcript_rows = layout.transcript - u16::from(progress.is_some());
+        let panel = self.panel_view(area, cx);
+        let panel_rows = panel.as_ref().map_or(0, |p| p.rows);
+        let answering = self.answer().is_some();
+        let wrapped_prompt = if let Some(answer) = self.answer() {
+            wrap_answer(area.width, answer)
+        } else {
+            self.wrapped_prompt(area.width)
+        };
+        let footer_lines = self.footer_lines(area.width, cx);
+        let footer_rows = u16::try_from(footer_lines.len()).unwrap_or(u16::MAX);
+        let layout = chat_layout(area.height, panel_rows, footer_rows, wrapped_prompt.0.len());
         let header_area = Rect::new(area.x, area.y, area.width, layout.header);
-        let transcript_area =
-            Rect::new(area.x, area.y + layout.header, area.width, transcript_rows);
-        if let Some(progress) = &progress {
-            buf.set_line(area.x, transcript_area.bottom(), progress, area.width);
-        }
-        let attention_area = Rect::new(
+        let transcript_area = Rect::new(
+            area.x,
+            area.y + layout.header,
+            area.width,
+            layout.transcript,
+        );
+        let panel_area = Rect::new(
             area.x,
             area.y + layout.header + layout.transcript,
             area.width,
             layout.attention,
         );
-        let prompt_area = Rect::new(
+        let footer_area = Rect::new(
             area.x,
             area.y + layout.header + layout.transcript + layout.attention,
             area.width,
+            layout.footer,
+        );
+        let prompt_area = Rect::new(
+            area.x,
+            area.y + layout.header + layout.transcript + layout.attention + layout.footer,
+            area.width,
             layout.prompt,
         );
-        self.transcript_rows = transcript_rows;
-        self.prompt_rows = layout.prompt.saturating_sub(1);
+        self.transcript_rows = layout.transcript;
+        self.prompt_rows = layout.prompt;
         self.sync_transcript_view();
         self.ensure_visible_images_decoding();
-        self.render_header(header_area, buf, cx.theme);
+        self.render_header(header_area, buf, cx);
         let transcript_cursor = self.render_transcript(transcript_area, buf, cx);
         if cx.focused
             && !self.editing
@@ -2740,23 +2416,17 @@ impl View for ChatView {
         {
             cell.modifier.insert(Modifier::REVERSED);
         }
-        if attention_item.is_some() {
-            let focus_end = wrapped_rows(&attention_lines[..=focus], area.width, FOCUS_SCAN_ROWS);
-            let scroll = focus_end.saturating_sub(attention_area.height);
-            Widget::render(
-                Paragraph::new(attention_lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((scroll, 0)),
-                attention_area,
-                buf,
-            );
-            extend_tint(attention_area, buf, cx.theme);
+        if let Some(panel) = panel {
+            render_panel(panel, panel_area, buf, cx.theme);
         }
-        let question_free_text = matches!(
-            &attention_item,
-            Some(item) if matches!(&item.body, AttentionBody::Question { allow_freeform: true, .. })
-        );
-        let cursor = self.render_prompt(prompt_area, buf, cx, question_free_text, wrapped_prompt);
+        if footer_area.height > 0 {
+            let visible: Vec<Line> = footer_lines
+                .into_iter()
+                .take(footer_area.height as usize)
+                .collect();
+            Widget::render(Paragraph::new(visible), footer_area, buf);
+        }
+        let cursor = self.render_prompt(prompt_area, buf, cx, answering, wrapped_prompt);
         if cx.focused {
             // `CompletionList::render` draws at the bottom of the rect it is given; when the
             // transcript itself has no rows, anchor to everything above the prompt instead
@@ -2787,8 +2457,12 @@ impl View for ChatView {
 mod tests {
     use super::*;
     use crate::markdown::Paint;
+    use crate::transcript::LineKind;
     use gakode_contracts::testing::chat_summary;
-    use gakode_contracts::{Message, Overview, Role, ToolCall, ToolResult};
+    use gakode_contracts::{
+        AttentionBody, AttentionItem, Message, Overview, Role, ToolCall, ToolDisplay, ToolResult,
+    };
+    use gakode_core::AttentionId;
 
     #[test]
     fn needs_unjailed_confirmation_only_when_turning_on_in_an_unjailed_project() {
@@ -2903,26 +2577,41 @@ mod tests {
     }
 
     #[test]
-    fn state_label_describes_rate_limited_and_failed_states() {
-        assert_eq!(
-            state_label(&ChatState::RateLimited { until: Some(42) }),
-            "rate limited until 42"
-        );
-        assert_eq!(
-            state_label(&ChatState::Failed {
-                message: "boom".into()
-            }),
-            "failed: boom"
-        );
-        assert_eq!(state_label(&ChatState::Interrupted), "interrupted");
-        assert_eq!(state_label(&ChatState::Idle), "idle");
+    fn layout_heights_reserve_the_header_and_prompt_rows() {
+        let (transcript, prompt) = layout_heights_without_attention(24, 1);
+        assert_eq!(prompt, 3);
+        assert_eq!(transcript, 20);
     }
 
     #[test]
-    fn layout_heights_reserve_the_header_and_bordered_prompt_rows() {
-        let (transcript, prompt) = layout_heights_without_attention(24, 1);
-        assert_eq!(prompt, 3);
-        assert_eq!(transcript, 19);
+    fn chat_layout_does_not_overflow_with_a_huge_attention_and_footer() {
+        let layout = chat_layout(24, u16::MAX, u16::MAX, 1);
+        assert_eq!(
+            layout.header + layout.transcript + layout.attention + layout.footer + layout.prompt,
+            24
+        );
+    }
+
+    #[test]
+    fn every_height_adds_up_with_a_footer() {
+        for rows in 0..=20u16 {
+            for attention in [0, 2, 6] {
+                for footer in [0, 1, 3, 5] {
+                    for prompt_text_rows in [0usize, 1, 5] {
+                        let layout = chat_layout(rows, attention, footer, prompt_text_rows);
+                        assert_eq!(
+                            layout.header
+                                + layout.transcript
+                                + layout.attention
+                                + layout.footer
+                                + layout.prompt,
+                            rows,
+                            "rows={rows} attention={attention} footer={footer} prompt_text_rows={prompt_text_rows}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2942,9 +2631,12 @@ mod tests {
     }
 
     #[test]
-    fn wrap_line_draws_a_tab_as_one_space() {
+    fn wrap_line_expands_a_tab_to_the_width_wrap_rs_counts() {
         let (rows, cursor) = wrap_line("a\tb", 10, Some(1));
-        assert_eq!(rows, vec!["a b".to_string()]);
+        assert_eq!(
+            rows,
+            vec![format!("a{}b", " ".repeat(wrap::cell_width("\t")))]
+        );
         assert_eq!(cursor, Some((0, 1)));
     }
 
@@ -3024,19 +2716,22 @@ mod tests {
                 .as_ref()
                 .map(|s| s.records.as_slice())
                 .unwrap_or(&[]);
-            let built = transcript::build(
-                records,
-                &view.live_text,
-                &view.live_reasoning,
-                &view.expanded,
-            );
+            let built = transcript::build(records, &view.expanded, view.activity.agents());
             let was_at_bottom = view.transcript.cursor().line + 1 >= view.tlines.len().max(1);
             let mut tlines = built.lines;
             let mut text = built.text;
-            for (call, info) in &view.running {
-                let line = format!("⏵ {} {}", info.name, gakode_core::sanitize(&info.detail));
-                transcript::append_running_line(&mut tlines, &mut text, call, line);
-            }
+            let committed_line_count = tlines.len();
+            let calls = view.activity.live_calls(|call| {
+                tlines[..committed_line_count]
+                    .iter()
+                    .any(|l| matches!(&l.fold, Some(FoldId::Call(c)) if c == call))
+            });
+            let live = transcript::Live {
+                text: &view.live_text,
+                reasoning: &view.live_reasoning,
+                calls: &calls,
+            };
+            transcript::append_live(&mut tlines, &mut text, &live, &view.expanded);
             view.tlines = tlines;
             let old_cursor = view.transcript.cursor();
             view.transcript.set_text(&text);
@@ -3058,13 +2753,7 @@ mod tests {
             if let Some(snapshot) = &mut view.snapshot {
                 snapshot.records.push(record.clone());
             }
-            if let LogBody::Message { message, .. } = &record.body {
-                for part in &message.parts {
-                    if let Part::ToolOutput { call_id, .. } = part {
-                        view.running.remove(call_id);
-                    }
-                }
-            }
+            view.activity.record(&record);
             if matches!(record.body, LogBody::Message { .. }) {
                 view.live_text.clear();
                 view.live_reasoning.clear();
@@ -3081,22 +2770,9 @@ mod tests {
                     view.live_text.clear();
                     view.live_reasoning.clear();
                 }
-                LiveEvent::ToolRunning { call, name, detail } => {
-                    view.running.insert(
-                        call.clone(),
-                        RunningInfo {
-                            name: name.clone(),
-                            detail: detail.clone(),
-                        },
-                    );
-                }
-                LiveEvent::ToolProgress { call, text } => {
-                    if let Some(info) = view.running.get_mut(call) {
-                        info.detail = text.clone();
-                    }
-                }
                 _ => {}
             }
+            view.activity.live(event);
             self.rebuild();
         }
 
@@ -3141,7 +2817,7 @@ mod tests {
         view.project = Some(initial_snapshot.summary.project.clone());
         view.summary = Some(initial_snapshot.summary.clone());
         view.more_before = initial_snapshot.more_before;
-        view.running.clear();
+        view.activity.reset();
         view.snapshot = Some(initial_snapshot);
         view.rebuild_transcript();
         let mut reference = ReferenceReplay::new(snapshot(&chat, seed));
@@ -3360,7 +3036,7 @@ mod tests {
         view.live_text = reset_snapshot.live_text.clone();
         view.live_reasoning = reset_snapshot.live_reasoning.clone();
         view.more_before = reset_snapshot.more_before;
-        view.running.clear();
+        view.activity.reset();
         view.snapshot = Some(reset_snapshot);
         view.rebuild_transcript();
         reference = ReferenceReplay::new(snapshot(&chat, reset_records));
@@ -3536,6 +3212,28 @@ mod tests {
         assert_eq!(view.transcript.text().matches(&reply).count(), 1);
         assert_eq!(view.snapshot.as_ref().unwrap().records.len(), 5);
         assert_eq!(view.committed_rebuilds - baseline, 2);
+    }
+
+    /// A text delta only ever calls `refresh_live_suffix`, never `rebuild_transcript`, so
+    /// `push`'s `if rebuilt { self.sync_agents(cx) }` is never reached for it either.
+    #[test]
+    fn a_parent_text_delta_never_rebuilds_or_asks_to_sync_agents() {
+        let chat = ChatId::new();
+        let mut view = ChatView::new(chat);
+        let baseline = view.committed_rebuilds();
+        let rebuilt = view.apply_live_push(&LiveEvent::TextDelta {
+            text: "hello".into(),
+        });
+        assert!(
+            !rebuilt,
+            "a text delta must not ask push() to call sync_agents"
+        );
+        assert_eq!(
+            view.committed_rebuilds(),
+            baseline,
+            "a text delta must not change the rebuild count"
+        );
+        assert!(view.transcript.text().ends_with("hello"));
     }
 
     #[test]
@@ -3744,15 +3442,13 @@ mod tests {
         assert_eq!(cell_at(&buf, area, assistant_row, "code").fg, theme.cyan);
         assert_ne!(cell_at(&buf, area, assistant_row, "see").fg, theme.cyan);
 
-        let user_row = find_row(&buf, area, "> check code too");
+        let user_row = find_row(&buf, area, "check code too");
         assert_eq!(cell_at(&buf, area, user_row, "code").fg, theme.cyan);
         assert_ne!(cell_at(&buf, area, user_row, "check").fg, theme.cyan);
 
-        for row in [user_row - 1, user_row] {
-            assert_eq!(buf[(0, row)].bg, theme.line);
-            assert_eq!(buf[(area.width - 1, row)].bg, theme.line);
-        }
-        assert_ne!(buf[(0, assistant_row)].bg, theme.line);
+        assert_eq!(buf[(0, user_row)].bg, theme.raised(1));
+        assert_eq!(buf[(area.width - 1, user_row)].bg, theme.raised(1));
+        assert_ne!(buf[(0, assistant_row)].bg, theme.raised(1));
     }
 
     #[test]
@@ -3828,6 +3524,280 @@ mod tests {
             kind: LineKind::Assistant,
             image: None,
             paint,
+            status: None,
+            level: 0,
+            indent: 0,
+            tones: Vec::new(),
+        }
+    }
+
+    fn fold_tline(text: &str, call: CallId, status: transcript::Status) -> TLine {
+        TLine {
+            text: text.to_string(),
+            fold: Some(FoldId::Call(call)),
+            path: None,
+            agent_chat: None,
+            message_start: true,
+            kind: LineKind::ToolFold,
+            image: None,
+            paint: Paint::Plain,
+            status: Some(status),
+            level: 1,
+            indent: 3,
+            tones: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn copied_text_has_no_status() {
+        let mut view = ChatView::new(ChatId::new());
+        let text = "⏵ Reading a.rs".to_string();
+        view.tlines = vec![fold_tline(
+            &text,
+            CallId::new(),
+            transcript::Status::Done(transcript::CallDone {
+                ok: true,
+                ms: Some(12),
+            }),
+        )];
+        view.transcript.set_text(&text);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buf = Buffer::empty(area);
+        draw_transcript(&view, area, &mut buf, &theme);
+
+        // Marks and times are painted, never appended to the copyable text.
+        assert_eq!(view.tlines[0].text, text);
+        assert!(!view.transcript.text().contains('✅'));
+        assert!(!view.transcript.text().contains('❌'));
+    }
+
+    #[test]
+    fn a_note_fits_a_cut_line_at_every_width() {
+        let mut view = ChatView::new(ChatId::new());
+        let text = format!("⏵ Reading {}", "x".repeat(200));
+        view.tlines = vec![fold_tline(
+            &text,
+            CallId::new(),
+            transcript::Status::Done(transcript::CallDone {
+                ok: true,
+                ms: Some(12),
+            }),
+        )];
+        view.transcript.set_text(&text);
+        let theme = Theme::default();
+        let full_note = activity::Note {
+            steps: None,
+            mark: Some("✅"),
+            time: Some("0s".to_string()),
+        };
+        let note_width = activity::note_width(&full_note) as usize;
+        let mark_width = activity::note_width(&activity::Note {
+            steps: None,
+            mark: full_note.mark,
+            time: None,
+        }) as usize;
+        // The label (210 cells) never fits next to its note at any of these widths, so
+        // `fold_tline`'s own indent (3) is all that is ever left to the note: down to zero
+        // and one cell of room for it, the note itself still cascades from the full note,
+        // to the mark alone, to nothing, and "…" shows only when there is room left over
+        // for the cut label too.
+        for width in 0..40u16 {
+            let area = Rect::new(0, 0, width, 3);
+            let mut buf = Buffer::empty(area);
+            draw_transcript(&view, area, &mut buf, &theme);
+            let row = buf_text_row(&buf, area, 0);
+            assert_eq!(row.chars().count(), width as usize, "row width at {width}");
+            let w = width as usize;
+            if w >= note_width {
+                assert!(
+                    row.contains('✅'),
+                    "the full note must fit at {width}: {row:?}"
+                );
+                assert!(
+                    row.contains("0s"),
+                    "the full note's time must show at {width}: {row:?}"
+                );
+            } else if w >= 2 && w >= mark_width {
+                assert!(
+                    row.contains('✅'),
+                    "the mark alone must fit at {width}: {row:?}"
+                );
+                assert!(
+                    !row.contains("0s"),
+                    "no time without the full note at {width}: {row:?}"
+                );
+            } else {
+                assert!(!row.contains('✅'), "no mark fits at {width}: {row:?}");
+            }
+            let avail = w.saturating_sub(usize::from(view.tlines[0].indent));
+            assert_eq!(
+                avail > note_width,
+                row.contains('…'),
+                "ellipsis only with room left for the cut label at {width}: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plan_s_open_sub_agent_example_is_painted_with_indent_raised_backgrounds_inline_notes_and_a_filled_rule()
+     {
+        fn sym(buf: &Buffer, area: Rect, x: u16, y: u16) -> &str {
+            buf.cell((area.x + x, y)).unwrap().symbol()
+        }
+        fn bg(buf: &Buffer, area: Rect, x: u16, y: u16) -> Color {
+            buf.cell((area.x + x, y)).unwrap().bg
+        }
+
+        let mut view = ChatView::new(ChatId::new());
+        let done = |ms| {
+            transcript::Status::Done(transcript::CallDone {
+                ok: true,
+                ms: Some(ms),
+            })
+        };
+
+        let mut top = fold_tline("⏷ explorer: mapping git code", CallId::new(), done(64_000));
+        top.kind = LineKind::AgentFold;
+        top.level = 1;
+        top.indent = 0;
+
+        let mut agent_line = plain_tline("Agent: explorer", Paint::Plain);
+        agent_line.kind = LineKind::ToolBody;
+        agent_line.indent = 3;
+        agent_line.level = 1;
+
+        let mut child = fold_tline("⏷ Searching for parse_diff", CallId::new(), done(1_000));
+        child.indent = 3;
+        child.level = 2;
+
+        let mut tool_line = plain_tline("Tool: grep", Paint::Plain);
+        tool_line.kind = LineKind::ToolBody;
+        tool_line.indent = 6;
+        tool_line.level = 2;
+
+        let mut closed = fold_tline("⏵ Reading lib.rs", CallId::new(), done(0));
+        closed.indent = 3;
+        closed.level = 0;
+
+        let dash = plain_tline("───", Paint::Plain);
+
+        let mut long = fold_tline(&format!("⏵ {}", "y".repeat(100)), CallId::new(), done(0));
+        long.level = 0;
+        long.indent = 0;
+
+        view.tlines = vec![top, agent_line, child, tool_line, closed, dash, long];
+        let joined: Vec<&str> = view.tlines.iter().map(|l| l.text.as_str()).collect();
+        view.transcript.set_text(&joined.join("\n"));
+
+        let theme = Theme::default();
+        let overview = Overview::default();
+        let cx = render_cx(&theme, &overview, true);
+        let area = Rect::new(0, 0, 45, 8);
+        let mut buf = Buffer::empty(area);
+        view.render_transcript(area, &mut buf, &cx);
+
+        // a: a body or child row's own text starts after its indent, not column 0.
+        assert_eq!(
+            sym(&buf, area, 0, 1),
+            " ",
+            "indent gap before the body text"
+        );
+        assert_eq!(
+            sym(&buf, area, 3, 1),
+            "A",
+            "\"Agent:\" starts right after it"
+        );
+        assert_eq!(
+            sym(&buf, area, 5, 3),
+            " ",
+            "indent gap before the child's body text"
+        );
+        assert_eq!(
+            sym(&buf, area, 6, 3),
+            "T",
+            "\"Tool:\" starts right after it"
+        );
+
+        // b: `theme.raised(level)` covers the whole row for every open block, including
+        // its indent gap, and a closed line gets the plain background instead.
+        assert_eq!(bg(&buf, area, 0, 0), theme.raised(1), "open top-level row");
+        assert_eq!(
+            bg(&buf, area, 44, 0),
+            theme.raised(1),
+            "...to its right edge"
+        );
+        assert_eq!(bg(&buf, area, 0, 1), theme.raised(1), "its body");
+        assert_eq!(bg(&buf, area, 0, 2), theme.raised(2), "open child row");
+        assert_eq!(
+            bg(&buf, area, 44, 2),
+            theme.raised(2),
+            "...to its right edge"
+        );
+        assert_eq!(bg(&buf, area, 0, 3), theme.raised(2), "its body");
+        assert_ne!(
+            bg(&buf, area, 0, 4),
+            theme.raised(1),
+            "closed line, not raised"
+        );
+        assert_ne!(
+            bg(&buf, area, 0, 4),
+            theme.raised(2),
+            "closed line, not raised"
+        );
+
+        // c: a note that fits sits one space after the label text, not at the row's edge.
+        let top_note = view
+            .note(&view.tlines[0], &cx)
+            .expect("a done call has a note");
+        let top_label_cells: u16 = graphemes(&view.tlines[0].text)
+            .map(wrap::cell_width)
+            .sum::<usize>() as u16;
+        assert!(
+            top_label_cells + activity::note_width(&top_note) < area.width,
+            "fixture must fit the note inline"
+        );
+        assert_eq!(
+            sym(&buf, area, top_label_cells, 0),
+            " ",
+            "one space after the label"
+        );
+        assert_eq!(
+            sym(&buf, area, top_label_cells + 1, 0),
+            top_note.mark.unwrap()
+        );
+
+        let child_note = view
+            .note(&view.tlines[2], &cx)
+            .expect("a done call has a note");
+        let child_label_cells: u16 = graphemes(&view.tlines[2].text)
+            .map(wrap::cell_width)
+            .sum::<usize>() as u16;
+        assert_eq!(sym(&buf, area, 3 + child_label_cells, 2), " ");
+        assert_eq!(
+            sym(&buf, area, 3 + child_label_cells + 1, 2),
+            child_note.mark.unwrap()
+        );
+
+        // c again: the long label cannot fit next to its note, so it is cut with "…" and
+        // the note moves to the row's edge instead.
+        let long_row = 6;
+        let long_note = view
+            .note(&view.tlines[6], &cx)
+            .expect("a done call has a note");
+        let long_note_width = activity::note_width(&long_note);
+        assert_eq!(
+            sym(&buf, area, area.width - long_note_width - 1, long_row),
+            "…"
+        );
+        assert_eq!(
+            sym(&buf, area, area.width - long_note_width + 1, long_row),
+            long_note.mark.unwrap()
+        );
+
+        // d: a reply line that holds only "─" is filled to the pane width.
+        for x in 0..area.width {
+            assert_eq!(sym(&buf, area, x, 5), "─", "column {x} of the filled rule");
         }
     }
 
@@ -3902,15 +3872,12 @@ mod tests {
         let code = cell_at(&buf, area, row, "code").fg;
         let plain = cell_at(&buf, area, row, "plain").fg;
 
-        assert_eq!(quoted, theme.quoted_string);
-        assert_eq!(path, theme.path);
+        // Paths and quoted strings default to `fg`, same as plain text; inline code keeps
+        // its own colour.
+        assert_eq!(quoted, theme.fg);
+        assert_eq!(path, theme.fg);
         assert_eq!(code, theme.inline_code);
         assert_eq!(plain, theme.fg);
-        assert_ne!(quoted, path);
-        assert_ne!(quoted, code);
-        assert_ne!(quoted, plain);
-        assert_ne!(path, code);
-        assert_ne!(path, plain);
         assert_ne!(code, plain);
     }
 
@@ -4108,10 +4075,10 @@ mod tests {
         let mut buf = Buffer::empty(area);
         draw_transcript(&view, area, &mut buf, &theme);
 
-        // "  +" (3) + 40 'x's = 43 cells, wrapped at width 10 into several rows; walk every
-        // row that still carries the added line's content and check each is tinted to the
-        // last column, rather than assuming an exact row count.
-        let first_row = find_row(&buf, area, "+xxxxxxx");
+        // Body indent 3 leaves 7 cells for "+" plus 40 'x's, wrapped at width 10 into
+        // several rows; walk every row that still carries the added line's content and
+        // check each is tinted to the last column, rather than assuming an exact row count.
+        let first_row = find_row(&buf, area, "+xxxxxx");
         let mut wrapped_rows = 0;
         for row in first_row..area.y + area.height {
             if !buf_text_row(&buf, area, row).contains('x') {
@@ -4132,6 +4099,10 @@ mod tests {
 
     #[test]
     fn highlight_chat_approval_preview_diff_is_tinted() {
+        // `gakode_highlight`'s queue is process-wide; draining it before this test enqueues
+        // its own diff keeps the one `settle()` below about this test's work only, whatever
+        // else is running concurrently in the same process.
+        gakode_highlight::settle();
         let chat = ChatId::from("c-highlight-approval-diff");
         let mut view = ChatView::new(chat.clone());
         let item = AttentionItem {
@@ -4160,8 +4131,8 @@ mod tests {
         let cx = render_cx(&theme, &overview, true);
         let area = Rect::new(0, 0, 60, 20);
         let mut buf = Buffer::empty(area);
-        // Builds `approval_diff` (queuing the background parse); settle, then render again
-        // to see the populated colours.
+        // The panel queues the diff's background parse on this first render; settle, then
+        // render again to see the populated colours.
         view.render(area, &mut buf, &cx);
         gakode_highlight::settle();
         let mut buf = Buffer::empty(area);
@@ -4200,83 +4171,25 @@ mod tests {
         view.render_transcript(area, buf, &render_cx(theme, &Overview::default(), true));
     }
 
-    fn rows_at(view: &mut ChatView, width: u16, now: u64) -> Vec<String> {
-        let (theme, overview) = (Theme::default(), Overview::default());
-        let cx = RenderCx {
-            now,
-            ..render_cx(&theme, &overview, true)
+    #[test]
+    fn the_focused_panel_row_is_never_split_or_scrolled_off_by_a_second_wrap() {
+        // One line per finished row, per the panel contract: no row is re-wrapped here, so a
+        // word-wrapping pass can no longer split the focused row (the approval choices) across
+        // several screen rows and scroll the start of it away.
+        let panel = panel::PanelView {
+            lines: vec![
+                Line::from("before"),
+                Line::from("0123456789ABCDEFGHIJ"),
+                Line::from("Accept (y)  Reject (n)"),
+            ],
+            focus: 2,
+            rows: 3,
         };
-        let area = Rect::new(0, 0, width, 12);
+        let area = Rect::new(0, 0, 10, 2);
         let mut buf = Buffer::empty(area);
-        view.render(area, &mut buf, &cx);
-        (0..area.height)
-            .map(|y| row_text(&buf, area, y).trim_end().to_string())
-            .collect()
-    }
+        render_panel(panel, area, &mut buf, &Theme::default());
 
-    fn view_running_a_tool(detail: &str) -> ChatView {
-        let mut view = ChatView::new(ChatId::from("c-spin"));
-        view.summary = Some(chat_summary("c-spin", ChatState::Tool));
-        view.apply_live_push(&LiveEvent::ToolRunning {
-            call: CallId::new(),
-            name: "shell_command".into(),
-            detail: detail.into(),
-        });
-        view
-    }
-
-    #[test]
-    fn moving_dots_follow_the_running_tool_and_the_status_line() {
-        let mut view = view_running_a_tool("npm test");
-        let text = view.transcript.text();
-        for (now, dots) in [(0, "."), (500, ".."), (1000, "..."), (1500, ".")] {
-            let rows = rows_at(&mut view, 60, now);
-            assert!(rows.contains(&format!("⏵ shell_command npm test{dots}")));
-            assert_eq!(rows[7], format!("running a tool{dots}"));
-        }
-        assert_eq!(view.transcript.text(), text, "dots must not be copyable");
-    }
-
-    #[test]
-    fn dots_stay_visible_on_a_tool_line_cut_at_the_edge() {
-        let mut view = view_running_a_tool(&"x".repeat(80));
-        let rows = rows_at(&mut view, 30, 1000);
-        assert!(
-            rows.iter()
-                .any(|row| row.starts_with('⏵') && row.ends_with("x..."))
-        );
-    }
-
-    #[test]
-    fn no_status_line_while_the_user_is_waited_for_or_nothing_runs() {
-        for state in [
-            ChatState::Idle,
-            ChatState::Interrupted,
-            ChatState::WaitingApproval,
-            ChatState::WaitingQuestion,
-        ] {
-            let mut view = ChatView::new(ChatId::from("c-spin"));
-            view.summary = Some(chat_summary("c-spin", state));
-            assert_eq!(rows_at(&mut view, 60, 1000)[7], "");
-        }
-    }
-
-    #[test]
-    fn the_last_transcript_line_stays_visible_above_the_status_line() {
-        let chat = ChatId::from("c-spin");
-        let text = (0..30).map(|i| format!("line {i}\n\n")).collect::<String>();
-        let message = text_message(Role::Assistant, &text);
-        let mut view = ChatView::new(chat.clone());
-        view.snapshot = Some(snapshot(&chat, vec![message_record(1, 1, message)]));
-        view.summary = Some(chat_summary("c-spin", ChatState::Idle));
-        view.rebuild_transcript();
-        view.move_to_bottom();
-        assert_eq!(rows_at(&mut view, 60, 0)[7], "line 29");
-
-        view.summary = Some(chat_summary("c-spin", ChatState::Thinking));
-        let rows = rows_at(&mut view, 60, 0);
-        assert_eq!(rows[6], "line 29");
-        assert_eq!(rows[7], "thinking.");
+        assert_eq!(buf_text_row(&buf, area, 1), "Accept (y)");
     }
 
     #[test]
@@ -4342,15 +4255,6 @@ mod tests {
         let cx = render_cx(&theme, &overview, true);
         let cx_with_attention = render_cx(&theme, &overview_with_attention, true);
         for rows in 1..=14u16 {
-            for attention_present in [false, true] {
-                let layout =
-                    chat_layout(rows, if attention_present { ATTENTION_ROWS } else { 0 }, 50);
-                assert_eq!(
-                    layout.header + layout.transcript + layout.attention + layout.prompt,
-                    rows
-                );
-            }
-
             let mut view = ChatView::new(chat.clone());
             view.editing = true;
             let area = Rect::new(0, 0, 40, rows);
@@ -4387,52 +4291,55 @@ mod tests {
             },
             3,
         );
-        view.prompt.buffer.insert(&"x".repeat(90));
+        view.prompt.buffer.insert(&"x".repeat(400));
         let theme = Theme::default();
         let overview = Overview::default();
         let cx = render_cx(&theme, &overview, true);
         let area = Rect::new(0, 0, 20, 24);
 
+        // 400 x's wrap to 23 rows of 18 text cells (width 20 minus the 2-cell "> " prefix);
+        // the prompt clamps to 12 rows and scrolls so the cursor (row 22, col 4) stays
+        // visible.
         let mut buf = Buffer::empty(area);
         let cursor = view.render(area, &mut buf, &cx);
-        assert_eq!(cursor, Some((10, 23)));
-        assert_eq!(row_text(&buf, area, 23).trim_end(), "x".repeat(10));
+        assert_eq!(cursor, Some((6, 23)));
+        assert_eq!(
+            row_text(&buf, area, 23).trim_end(),
+            format!("  {}", "x".repeat(4))
+        );
 
         view.editing = false;
         let mut buf = Buffer::empty(area);
         let cursor = view.render(area, &mut buf, &cx);
         assert_eq!(cursor, None);
-        assert_eq!(row_text(&buf, area, 21).trim_end(), "x".repeat(20));
+        assert_eq!(
+            row_text(&buf, area, 12).trim_end(),
+            format!("> {}", "x".repeat(18))
+        );
     }
 
     #[test]
-    fn pending_image_appears_in_the_title_without_taking_a_text_row() {
+    fn the_prompt_prefix_keeps_the_cursor_in_place() {
         let mut view = ChatView::new(ChatId::default());
-        view.prompt.buffer.set_text("hello");
-        view.prompt.pending_image = Some(crate::attachment::PendingImage {
-            path: "/tmp/shot.png".into(),
-            media_type: "image/png",
-            state: PendingImageState::Ready {
-                image: Part::Image {
-                    media_type: "image/png".into(),
-                    data: "AAAA".into(),
-                },
-                raster: Some(Raster {
-                    width: 1,
-                    height: 1,
-                    rgb: vec![0, 0, 0],
-                }),
+        view.editing = true;
+        view.prompt.buffer.handle(
+            Key {
+                code: KeyCode::Char('i'),
+                mods: Mods::default(),
             },
-        });
+            3,
+        );
+        view.prompt.buffer.insert("hello");
         let theme = Theme::default();
         let overview = Overview::default();
         let cx = render_cx(&theme, &overview, true);
-        let area = Rect::new(0, 0, 60, 24);
+        let area = Rect::new(0, 0, 40, 10);
         let mut buf = Buffer::empty(area);
-        view.render(area, &mut buf, &cx);
-
-        assert!(row_text(&buf, area, 20).contains("[image: /tmp/shot.png]"));
-        assert!(row_text(&buf, area, 21).trim_start().starts_with("hello"));
+        let cursor = view.render(area, &mut buf, &cx);
+        let (cursor_x, cursor_y) = cursor.expect("editing and focused has a cursor");
+        assert_eq!(row_text(&buf, area, cursor_y).trim_end(), "> hello");
+        // The cursor sits right after "hello", past the two-cell "> " prefix.
+        assert_eq!(cursor_x, area.x + PROMPT_PREFIX.len() as u16 + 5);
     }
 
     #[test]
@@ -4573,7 +4480,7 @@ mod tests {
         view.more_before = initial.more_before;
         view.snapshot = Some(initial);
         view.rebuild_transcript();
-        assert_eq!(view.tlines[view.transcript.cursor().line].text, "> page0");
+        assert_eq!(view.tlines[view.transcript.cursor().line].text, "page0");
 
         view.apply_history(vec![message_record(
             20,
@@ -4596,11 +4503,11 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![20, 30]);
         // The previously visible line (page0) keeps its cursor position, shifted down by
-        // the newly prepended lines, instead of the
-        // viewport jumping to show the new top; with only five lines total the viewport (far
-        // taller here) shows everything, so the top stays at 0.
-        assert_eq!(view.transcript.cursor().line, 4);
-        assert_eq!(view.tlines[4].text, "> page0");
+        // the newly prepended lines (its text and a blank line; no "You" header any more),
+        // instead of the viewport jumping to show the new top; with only three lines total
+        // the viewport (far taller here) shows everything, so the top stays at 0.
+        assert_eq!(view.transcript.cursor().line, 2);
+        assert_eq!(view.tlines[2].text, "page0");
         assert_eq!(view.transcript_top, 0);
     }
 
@@ -4626,9 +4533,9 @@ mod tests {
             text_message(Role::User, "older"),
         )]);
 
-        // The older prompt adds its header, its text and a blank line.
-        assert_eq!(view.transcript.cursor().line, 3);
-        assert_eq!(view.transcript_top, 3);
+        // The older prompt adds its text and a blank line (no "You" header any more).
+        assert_eq!(view.transcript.cursor().line, 2);
+        assert_eq!(view.transcript_top, 2);
         assert!(view.transcript_top <= view.tlines.len() - view.transcript_rows as usize);
     }
 
@@ -4805,7 +4712,7 @@ mod tests {
             .iter()
             .filter(|l| l.fold == Some(FoldId::Call(call.id.clone())))
             .collect();
-        assert!(fold_lines.iter().any(|l| l.text.contains("status: Ok")));
+        assert!(fold_lines.iter().any(|l| l.text.contains("Output:")));
         assert!(!view.joined_text.contains("(running)"));
     }
 
@@ -5352,6 +5259,39 @@ mod tests {
             assert_eq!(span.style.fg, Some(Color::Rgb(255, 0, 0)));
             assert_eq!(span.style.bg, Some(Color::Rgb(0, 0, 255)));
             assert_eq!(span.content.as_ref(), "▀");
+        }
+    }
+
+    #[test]
+    fn an_image_row_keeps_its_own_lower_pixel_inside_an_open_tool_block() {
+        let mut view = ChatView::new(ChatId::new());
+        let key = ImageKey {
+            seq: 1,
+            part: 0,
+            content: None,
+        };
+        let mut rgb = vec![0u8; 10 * 12 * 3];
+        for x in 0..10usize {
+            rgb[x * 3..x * 3 + 3].copy_from_slice(&[255, 0, 0]);
+            let row1 = (10 + x) * 3;
+            rgb[row1..row1 + 3].copy_from_slice(&[0, 0, 255]);
+        }
+        view.cache_raster(key, Some(raster(10, 12, rgb)), &[]);
+        let mut line = plain_tline("", Paint::Plain);
+        line.kind = LineKind::ToolBody;
+        line.level = 1;
+        line.image = Some((key, 1));
+        view.tlines = vec![line];
+        view.transcript.set_text("");
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 10, 3);
+        let mut buf = Buffer::empty(area);
+        draw_transcript(&view, area, &mut buf, &theme);
+
+        // The background paint for the open block's `raised(level)` must come before the
+        // image row, or it stomps the lower pixel every `▀` cell carries in its own bg.
+        for x in 0..10u16 {
+            assert_eq!(buf.cell((x, 0)).unwrap().bg, Color::Rgb(0, 0, 255));
         }
     }
 

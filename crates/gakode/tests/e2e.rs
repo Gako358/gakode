@@ -1014,10 +1014,13 @@ async fn screen_chat_message_and_approval() {
     support::send_keys(&service, &term, &["i"]).await;
     support::type_chars(&service, &term, "SCREEN_TEXT_TEST: say hello").await;
     support::send_keys(&service, &term, &["ESC", "RET"]).await;
-    // The reply's text streams in before the turn settles back to idle; wait for both; typing
-    // the next message while still "thinking" is unreliable.
+    // The reply's text streams in before the turn settles; wait for both the reply and the
+    // turn time to stop running (no trailing "s…"), since typing the next message while still
+    // "thinking" is unreliable.
     support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
-        s.contains("Hello from the fake model!") && s.contains("idle")
+        s.contains("Hello from the fake model!")
+            && s.contains('\u{23f1}')
+            && !s.contains("s\u{2026}")
     })
     .await;
 
@@ -1026,7 +1029,7 @@ async fn screen_chat_message_and_approval() {
     support::type_chars(&service, &term, "SCREEN_TOOL_TEST: run a command").await;
     support::send_keys(&service, &term, &["ESC", "RET"]).await;
     support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
-        s.contains("approval: gakode__shell_command")
+        s.contains('\u{1f6a7}')
     })
     .await;
     support::send_keys(&service, &term, &["SPC", "e", "y"]).await;
@@ -1451,8 +1454,8 @@ async fn deleting_a_busy_project_removes_it_with_its_chats_and_keeps_its_files()
     assert!(env.project_root().is_dir(), "project files must be kept");
 }
 
-/// Drives the real program through a pty to check the top and bottom bars show project,
-/// agent and model text, then that "SPC e s" returns to the overview with the project shown
+/// Drives the real program through a pty to check the top and bottom bars show the project
+/// and chat title text, then that "SPC e s" returns to the overview with the project shown
 /// as closed.
 #[tokio::test]
 async fn screen_status_bars_and_shutdown_key_close_the_project() {
@@ -1477,7 +1480,7 @@ async fn screen_status_bars_and_shutdown_key_close_the_project() {
     .await;
 
     support::wait_for_screen(&service, &term, Duration::from_secs(5), |s| {
-        s.contains("project \u{2502} test-lead \u{2502} test/test-model") && s.contains("total ")
+        s.contains("project \u{2502} New chat") && s.contains("total ")
     })
     .await;
 

@@ -394,6 +394,66 @@ pub fn completed_step(text: &str) -> EngineStep {
     }
 }
 
+/// A `TurnEngine` whose `run_turn` pauses right after starting, until `resume` is notified,
+/// then sends whatever `set_committed` last set. Lets a test hold a turn open (so a later send
+/// genuinely queues, or a sub-agent genuinely stays "running") without a sleep.
+#[derive(Default)]
+pub struct PausingEngine {
+    pub calls: std::sync::atomic::AtomicUsize,
+    pub entered: Notify,
+    pub resume: Notify,
+    committed: Mutex<Vec<TurnEvent>>,
+}
+
+impl PausingEngine {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_committed(&self, events: Vec<TurnEvent>) {
+        *self.committed.lock().unwrap() = events;
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnEngine for PausingEngine {
+    async fn run_turn(
+        &self,
+        _input: TurnInput,
+        _gateway: Arc<dyn ToolGateway>,
+        events: mpsc::Sender<TurnEvent>,
+        cancel: CancellationToken,
+    ) -> TurnOutcome {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_one();
+        tokio::select! {
+            _ = self.resume.notified() => {}
+            _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+        }
+        let committed = self.committed.lock().unwrap().drain(..).collect::<Vec<_>>();
+        for event in committed {
+            let _ = events.send(event).await;
+        }
+        TurnOutcome::Completed
+    }
+
+    async fn compact(
+        &self,
+        _input: TurnInput,
+        cancel: CancellationToken,
+    ) -> Result<String, ModelError> {
+        self.entered.notify_one();
+        tokio::select! {
+            _ = self.resume.notified() => Ok("summary".into()),
+            _ = cancel.cancelled() => Err(ModelError {
+                kind: ModelErrorKind::Cancelled,
+                status: None,
+                message: "cancelled".into(),
+            }),
+        }
+    }
+}
+
 pub async fn wait_for_turn_finished(rx: &mut tokio::sync::broadcast::Receiver<ChatPush>) {
     loop {
         match rx.recv().await {

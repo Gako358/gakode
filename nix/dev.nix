@@ -6,6 +6,7 @@
       lib,
       imageHelperPath,
       wlPastePath,
+      lazygitPath,
       ...
     }:
     let
@@ -100,6 +101,7 @@
             export PATH="${cargoToolsPath}:$PATH"
             export GAKODE_IMAGE_HELPER="${imageHelperPath}"
             export GAKODE_WL_PASTE="${wlPastePath}"
+            export GAKODE_LAZYGIT="${lazygitPath}"
             cd "$repo" || exit 1
             cargo build --locked --target-dir "$repo/target" -p gakode --bin gakode -p gakode-worker --bin gakode-worker
           )

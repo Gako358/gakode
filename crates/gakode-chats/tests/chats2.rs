@@ -489,6 +489,7 @@ async fn delete_cancels_turn_and_cascades_to_subagents() {
                     chat_id: None,
                     model: None,
                     variant: None,
+                    call: None,
                 },
                 CancellationToken::new(),
             )
@@ -732,6 +733,7 @@ async fn run_subagent_limit_resume_and_failure_text() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -749,6 +751,7 @@ async fn run_subagent_limit_resume_and_failure_text() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -775,6 +778,7 @@ async fn run_subagent_limit_resume_and_failure_text() {
                     model: "model-b".into(),
                 }),
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -805,6 +809,7 @@ async fn run_subagent_limit_resume_and_failure_text() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -887,6 +892,7 @@ async fn run_subagent_limit_counts_children_not_running_primary() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -952,6 +958,7 @@ async fn resumed_subagent_rejects_profile_mismatch() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -979,6 +986,7 @@ async fn resumed_subagent_rejects_profile_mismatch() {
                 chat_id: Some(first.chat),
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -1080,6 +1088,7 @@ async fn resumed_subagent_cancelled_report_does_not_reuse_previous_turn_text() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -1102,6 +1111,7 @@ async fn resumed_subagent_cancelled_report_does_not_reuse_previous_turn_text() {
                 chat_id: Some(chat_id),
                 model: None,
                 variant: None,
+                call: None,
             },
             token2,
         )
@@ -1183,6 +1193,7 @@ async fn run_subagent_busy_preserves_existing_child_and_avoids_new_records() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -1218,6 +1229,7 @@ async fn run_subagent_busy_preserves_existing_child_and_avoids_new_records() {
                     model: "model-b".into(),
                 }),
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -1243,6 +1255,7 @@ async fn run_subagent_busy_preserves_existing_child_and_avoids_new_records() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -1345,6 +1358,7 @@ async fn subagent_capacity_is_released_when_waiter_drops_after_child_completion(
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -1387,6 +1401,7 @@ async fn subagent_capacity_is_released_when_waiter_drops_after_child_completion(
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         ),
@@ -2028,6 +2043,7 @@ async fn delete_cascade_claims_one_stop_for_project_a_and_leaves_project_b_untou
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )

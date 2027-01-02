@@ -226,9 +226,15 @@ pub(crate) async fn dispatch(
         ClientRequest::ChatCancel { chat } => shared
             .parts
             .chats
-            .cancel(&chat)
+            .stop(&chat)
             .await
             .map(|_| ClientResponse::Done),
+        ClientRequest::ChatTakeQueued { chat, id } => shared
+            .parts
+            .chats
+            .take_queued(&chat, id)
+            .await
+            .map(|parts| ClientResponse::Parts { parts }),
         ClientRequest::ChatUpdate { chat, change } => shared
             .parts
             .chats

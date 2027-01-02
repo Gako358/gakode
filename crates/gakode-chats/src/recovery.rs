@@ -188,13 +188,17 @@ fn rebuild(
                         .models
                         .get(&d.model.to_string())
                         .and_then(|m| m.context_tokens);
-                    if let (Some(tokens), Some(cap)) = (context_tokens, cap)
-                        && cap > 0
-                    {
-                        let pct = ((*tokens as f64 / cap as f64) * 100.0)
-                            .round()
-                            .clamp(0.0, 100.0) as u8;
-                        d.context_percent = Some(pct);
+                    if let Some(tokens) = context_tokens {
+                        d.context_tokens = Some(*tokens);
+                        d.context_limit = cap.map(|cap| cap as u64);
+                        if let Some(cap) = cap
+                            && cap > 0
+                        {
+                            let pct = ((*tokens as f64 / cap as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8;
+                            d.context_percent = Some(pct);
+                        }
                     }
                 }
             }
@@ -418,5 +422,3 @@ fn apply_turn_model_or_default_or_empty(
         Err(_) => apply_default_model_or_empty(data),
     }
 }
-
-

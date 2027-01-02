@@ -10,7 +10,7 @@ use crate::{
     OpenMode, Overview, Part, Row, ServiceError, TermFrame, TermOpen, ToolResult,
 };
 
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -118,6 +118,10 @@ pub enum ClientRequest {
     ChatCancel {
         chat: ChatId,
     },
+    ChatTakeQueued {
+        chat: ChatId,
+        id: u64,
+    },
     ChatUpdate {
         chat: ChatId,
         change: ChatChange,
@@ -200,6 +204,9 @@ pub enum ClientResponse {
     },
     Decided {
         outcome: DecideOutcome,
+    },
+    Parts {
+        parts: Vec<Part>,
     },
     Status {
         build: String,

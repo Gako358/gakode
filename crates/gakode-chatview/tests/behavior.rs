@@ -172,13 +172,13 @@ fn tool_calls_fold_and_unfold_with_tab() {
     });
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("▶"));
-    assert!(!screen.contains("args:"));
+    assert!(screen.contains("⏵"));
+    assert!(!screen.contains("Arguments:"));
 
     harness.key("TAB");
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("▼"));
-    assert!(screen.contains("args:"));
+    assert!(screen.contains("⏷"));
+    assert!(screen.contains("Arguments:"));
 }
 
 #[test]
@@ -192,18 +192,31 @@ fn prompts_have_a_header_and_long_actions_take_one_row() {
             text: "please look".into(),
         }],
     }));
-    let path = format!("{}.rs", "long/".repeat(30));
-    snapshot.records.push(record(tool_call_message(&path)));
+    // shell_command's label is the full command verbatim (unlike read_file, which shortens
+    // to the last path component when closed), so a long one still exercises the cut.
+    let call = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "shell_command".into(),
+        args: serde_json::json!({"command": "x".repeat(200)}),
+    };
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall { call }],
+    }));
     harness.push(Push::Chat {
         chat,
         item: ChatPush::Reset { snapshot },
     });
 
     let screen = harness.screen();
+    // The user's message has no "You" header and no "> " prefix.
+    assert!(!screen.iter().any(|l| l.contains("You")));
     let row = |text: &str| screen.iter().position(|l| l.contains(text)).unwrap();
-    assert_eq!(row("> please look"), row("You") + 1);
-    assert_eq!(screen.iter().filter(|l| l.contains("long/")).count(), 1);
-    assert!(screen[row("long/")].trim_end().ends_with('…'));
+    assert!(!screen[row("please look")].contains('>'));
+    assert_eq!(screen.iter().filter(|l| l.contains("xxxx")).count(), 1);
+    // Cut label: "…" comes before the trailing note (the pending call's mark).
+    assert!(screen[row("xxxx")].contains('…'));
 }
 
 #[test]
@@ -223,8 +236,8 @@ fn gx_then_j_moves_the_cursor_down_exactly_one_line() {
     harness.key("g x j TAB");
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("▶ read_file a.rs"));
-    assert!(screen.contains("▼ read_file b.rs"));
+    assert!(screen.contains("⏵ Reading a.rs"));
+    assert!(screen.contains("⏷ Reading b.rs"));
 }
 
 #[test]
@@ -243,9 +256,9 @@ fn bracket_navigation_jumps_between_messages() {
     harness.key("] ] ] ] [ [ TAB");
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("▶ read_file a.rs"));
-    assert!(screen.contains("▼ read_file b.rs"));
-    assert!(screen.contains("▶ read_file c.rs"));
+    assert!(screen.contains("⏵ Reading a.rs"));
+    assert!(screen.contains("⏷ Reading b.rs"));
+    assert!(screen.contains("⏵ Reading c.rs"));
 }
 
 #[test]
@@ -269,7 +282,7 @@ fn diff_preview_renders_in_an_approval() {
         ..Default::default()
     });
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("diff: a.rs"));
+    assert!(screen.contains("Editing file a.rs +1 -1"));
     assert!(screen.contains("+added"));
     assert!(screen.contains("-removed"));
 }
@@ -463,6 +476,107 @@ fn control_characters_are_not_drawn_in_the_transcript() {
 }
 
 #[test]
+fn no_cell_holds_a_raw_tab_when_a_reply_a_tool_body_a_diff_and_the_draft_all_have_one() {
+    let chat = ChatId::from("c-tabs");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let mut snapshot = empty_snapshot(chat_summary("c-tabs", ChatState::Idle));
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::Text {
+            text: "a reply\twith a tab".into(),
+        }],
+    }));
+    let body_call = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "shell_command".into(),
+        args: serde_json::json!({"command": "echo\thi"}),
+    };
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall {
+            call: body_call.clone(),
+        }],
+    }));
+    snapshot.records.push(record(Message {
+        role: Role::User,
+        parts: vec![Part::ToolOutput {
+            call_id: body_call.id,
+            provider_id: "1".into(),
+            result: ToolResult::text("out\tput\twith tabs"),
+        }],
+    }));
+    let diff_call = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "edit_file".into(),
+        args: serde_json::json!({"path": "a.rs"}),
+    };
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall {
+            call: diff_call.clone(),
+        }],
+    }));
+    snapshot.records.push(record(Message {
+        role: Role::User,
+        parts: vec![Part::ToolOutput {
+            call_id: diff_call.id,
+            provider_id: "1".into(),
+            result: ToolResult {
+                status: ToolStatus::Ok,
+                content: Vec::new(),
+                display: Some(ToolDisplay::Diff {
+                    path: "a.rs".into(),
+                    unified: "+added\twith a tab\n-removed\n".into(),
+                }),
+            },
+        }],
+    }));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+    // Jumps from the reply to the shell_command fold, opens it, jumps to the edit_file fold
+    // (also opening it), so both tool bodies (one plain, one a diff) are drawn.
+    harness.key("[ [ TAB ] ] TAB");
+    paste(&mut harness, "a draft\twith a tab");
+
+    let screen = harness.screen();
+    assert!(
+        screen
+            .iter()
+            .any(|l| l.contains("reply") && l.contains("with a tab")),
+        "reply not shown: {screen:?}"
+    );
+    assert!(
+        screen
+            .iter()
+            .any(|l| l.contains("out") && l.contains("put")),
+        "tool body not shown: {screen:?}"
+    );
+    assert!(
+        screen
+            .iter()
+            .any(|l| l.contains("added") && l.contains("with a tab")),
+        "diff not shown: {screen:?}"
+    );
+    assert!(
+        screen
+            .iter()
+            .any(|l| l.contains("draft") && l.contains("with a tab")),
+        "draft not shown: {screen:?}"
+    );
+    assert!(
+        !screen
+            .iter()
+            .flat_map(|line| line.chars())
+            .any(|c| c.is_control() && c != '\n'),
+        "a control character reached the screen: {screen:?}"
+    );
+}
+
+#[test]
 fn reset_push_replaces_the_whole_transcript() {
     let chat = ChatId::from("c-reset-replace");
     let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
@@ -588,18 +702,25 @@ fn chat_watch_failure_shows_an_error_notice_instead_of_opening_blank() {
 }
 
 #[test]
-fn failed_history_page_on_a_single_line_chat_retries_on_the_next_k_but_not_before() {
+fn failed_history_page_on_a_chat_at_line_0_retries_on_the_next_k_but_not_before() {
     let chat = ChatId::from("c-history-failure");
     let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
 
-    // A single line: the cursor is always at line 0 and can never move away from it, so a
-    // retry can only come from an explicit "k" or "g g", never from the cursor moving.
+    // Two lines, so line 0 is not also the bottom (dropping the "You" header means a
+    // genuinely single-line chat has only one row and can never be scrolled off its own
+    // bottom; any later live push would then keep following the cursor there too).
     let mut snapshot = empty_snapshot(chat_summary("c-history-failure", ChatState::Idle));
     snapshot.more_before = Some(100);
     snapshot.records.push(record(Message {
         role: Role::User,
         parts: vec![Part::Text {
-            text: "only line".into(),
+            text: "first line".into(),
+        }],
+    }));
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::Text {
+            text: "second line".into(),
         }],
     }));
     harness.push(Push::Chat {
@@ -607,7 +728,7 @@ fn failed_history_page_on_a_single_line_chat_retries_on_the_next_k_but_not_befor
         item: ChatPush::Reset { snapshot },
     });
 
-    harness.key("k");
+    harness.key("g g");
     let (tag, _) = harness
         .requests()
         .into_iter()
@@ -1426,9 +1547,9 @@ fn transcript_follows_new_content_when_already_at_the_end() {
     harness.key("TAB");
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("▶ read_file a.rs"));
-    assert!(screen.contains("▶ read_file b.rs"));
-    assert!(screen.contains("▼ read_file c.rs"));
+    assert!(screen.contains("⏵ Reading a.rs"));
+    assert!(screen.contains("⏵ Reading b.rs"));
+    assert!(screen.contains("⏷ Reading c.rs"));
 }
 
 #[test]
@@ -1453,9 +1574,9 @@ fn transcript_does_not_jump_when_scrolled_away_from_the_end() {
     harness.key("TAB");
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("▼ read_file a.rs"));
-    assert!(screen.contains("▶ read_file b.rs"));
-    assert!(screen.contains("▶ read_file c.rs"));
+    assert!(screen.contains("⏷ Reading a.rs"));
+    assert!(screen.contains("⏵ Reading b.rs"));
+    assert!(screen.contains("⏵ Reading c.rs"));
 }
 
 // --- 5. remaining gaps ---
@@ -1533,8 +1654,8 @@ fn running_tools_and_progress_are_visible_until_the_result_arrives() {
             },
         },
     });
+    // The running label carries the formatted command, not the raw tool name.
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("shell_command"));
     assert!(screen.contains("npm test"));
 
     harness.push(Push::Chat {
@@ -1568,7 +1689,7 @@ fn running_tools_and_progress_are_visible_until_the_result_arrives() {
 }
 
 #[test]
-fn live_reasoning_is_shown_while_streaming() {
+fn live_reasoning_is_shown_while_streaming_after_tab() {
     let chat = ChatId::from("c-reasoning");
     let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
     harness.push(Push::Chat {
@@ -1585,12 +1706,18 @@ fn live_reasoning_is_shown_while_streaming() {
             },
         },
     });
+    // While it streams the fold is closed ("Thinking..."); its text only shows once opened.
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("Thinking..."));
+    assert!(!screen.contains("thinking about it"));
+
+    harness.key("TAB");
     let screen = harness.screen().join("\n");
     assert!(screen.contains("thinking about it"));
 }
 
 #[test]
-fn header_shows_rate_limit_queue_tokens_context_and_cost() {
+fn progress_shows_rate_limited_and_the_header_drops_tokens_context_and_cost() {
     let chat = ChatId::from("c-header");
     let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
     let mut summary = chat_summary("c-header", ChatState::RateLimited { until: Some(123) });
@@ -1611,16 +1738,18 @@ fn header_shows_rate_limit_queue_tokens_context_and_cost() {
         },
     });
 
+    // The rate-limited text is now the progress line, not the header; tokens, context and
+    // cost left the header for the bottom bar.
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("rate limited until 123"));
-    assert!(screen.contains("queued 2"));
-    assert!(screen.contains("150tok"));
-    assert!(screen.contains("ctx42%"));
-    assert!(screen.contains("~$0.5000"));
+    assert!(screen.contains("Rate limited until 123"));
+    assert!(!screen.contains("queued 2"));
+    assert!(!screen.contains("150tok"));
+    assert!(!screen.contains("ctx42%"));
+    assert!(!screen.contains("~$0.5000"));
 }
 
 #[test]
-fn a_failed_turn_shows_its_error_in_the_transcript_and_header() {
+fn a_failed_turn_shows_its_error_in_the_transcript() {
     let chat = ChatId::from("c-failed");
     let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
     let summary = ChatSummary {
@@ -1646,8 +1775,7 @@ fn a_failed_turn_shows_its_error_in_the_transcript_and_header() {
     });
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("failed: boom"));
-    assert!(screen.contains("turn Failed failed: boom"));
+    assert!(screen.contains("Turn failed: boom"));
 }
 
 #[test]
@@ -1671,8 +1799,7 @@ fn an_interrupted_turn_without_an_error_still_shows_a_notice() {
     });
 
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("turn interrupted"));
-    assert!(screen.contains("interrupted"));
+    assert!(screen.contains("Turn interrupted"));
 }
 
 #[test]
@@ -1733,6 +1860,67 @@ fn several_pending_approvals_show_a_count() {
 }
 
 #[test]
+fn ret_toggles_blocks_and_opens_sub_agents() {
+    let chat = ChatId::from("c-ret-fold");
+    let sub_chat = ChatId::from("c-ret-fold-sub");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let spawn = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "spawn_agent".into(),
+        args: serde_json::json!({}),
+    };
+    let spawn_id = spawn.id.clone();
+    let mut snapshot = empty_snapshot(chat_summary("c-ret-fold", ChatState::Idle));
+    snapshot.records.push(record(tool_call_message("a.rs")));
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall { call: spawn }],
+    }));
+    snapshot.records.push(record(Message {
+        role: Role::User,
+        parts: vec![Part::ToolOutput {
+            call_id: spawn_id,
+            provider_id: "1".into(),
+            result: ToolResult {
+                status: ToolStatus::Ok,
+                content: Vec::new(),
+                display: Some(ToolDisplay::Agent {
+                    chat: sub_chat.clone(),
+                }),
+            },
+        }],
+    }));
+    harness.push(Push::Chat {
+        chat,
+        item: ChatPush::Reset { snapshot },
+    });
+
+    // RET on the first (non-agent) fold toggles it open, then closed again.
+    harness.key("g g");
+    let screen = harness.screen().join("\n");
+    assert!(!screen.contains("Arguments:"));
+    harness.key("RET");
+    let screen = harness.screen().join("\n");
+    assert!(screen.contains("Arguments:"), "RET must fold a block open");
+    harness.key("RET");
+    let screen = harness.screen().join("\n");
+    assert!(
+        !screen.contains("Arguments:"),
+        "RET must fold it back closed"
+    );
+
+    // RET on the sub-agent's line opens its chat instead of folding it.
+    harness.key("j RET");
+    let opened = harness.actions().iter().any(|a| {
+        matches!(a, Action::Open { spec, place: Place::Split }
+            if spec.kind == "chat"
+                && spec.arg.get("chat").and_then(|v| v.as_str()) == Some(sub_chat.as_str()))
+    });
+    assert!(opened, "RET on a sub-agent line must open its chat");
+}
+
+#[test]
 fn pressing_enter_on_a_sub_agent_tool_call_opens_its_chat() {
     let chat = ChatId::from("c-subagent-open");
     let sub_chat = ChatId::from("c-sub");
@@ -1779,6 +1967,117 @@ fn pressing_enter_on_a_sub_agent_tool_call_opens_its_chat() {
                 && spec.arg.get("chat").and_then(|v| v.as_str()) == Some(sub_chat.as_str()))
     });
     assert!(opened, "expected the sub-agent's chat to be opened");
+}
+
+#[test]
+fn agent_started_after_reset_primes_an_already_committed_line_for_ret_and_tab() {
+    let chat = ChatId::from("c-agent-started");
+    let sub_chat = ChatId::from("c-agent-started-sub");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let call = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "spawn_agent".into(),
+        args: serde_json::json!({}),
+    };
+    let call_id = call.id.clone();
+    // Only the call itself is committed (via Reset, same as a fresh turn mid-conversation
+    // would commit it): no `ToolOutput` yet, so `agent_chat` can only come from the live
+    // `AgentStarted` mapping below, never from the call's own result.
+    let mut snapshot = empty_snapshot(chat_summary("c-agent-started", ChatState::Tool));
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall { call }],
+    }));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+
+    // TAB opens the fold while the call is still running, with no mapping known yet: there
+    // is nothing for sync_agents to watch.
+    harness.key("g g");
+    harness.key("TAB");
+    harness.requests();
+
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Live {
+            event: LiveEvent::AgentStarted {
+                call: call_id,
+                chat: sub_chat.clone(),
+            },
+        },
+    });
+    let watched = harness
+        .requests()
+        .iter()
+        .any(|(_, req)| matches!(req, ClientRequest::ChatWatch { chat } if chat == &sub_chat));
+    assert!(
+        watched,
+        "the already-open fold must be primed and watched as soon as its mapping arrives"
+    );
+
+    // RET on the (still open) sub-agent line now opens its chat instead of folding it;
+    // opening the fold followed the cursor to its new bottom, so return to its own label
+    // line first.
+    harness.key("g g");
+    harness.key("RET");
+    let opened = harness.actions().iter().any(|a| {
+        matches!(a, Action::Open { spec, place: Place::Split }
+            if spec.kind == "chat"
+                && spec.arg.get("chat").and_then(|v| v.as_str()) == Some(sub_chat.as_str()))
+    });
+    assert!(
+        opened,
+        "RET must open the now-primed sub-agent's chat, not fold it"
+    );
+}
+
+#[test]
+fn ret_opens_a_closed_agent_line_once_agent_started_arrives_with_no_reopen() {
+    let chat = ChatId::from("c-agent-started-closed");
+    let sub_chat = ChatId::from("c-agent-started-closed-sub");
+    let mut harness = Harness::new(Box::new(ChatView::new(chat.clone())), 80, 24);
+    let call = ToolCall {
+        id: CallId::new(),
+        provider_id: "1".into(),
+        name: "spawn_agent".into(),
+        args: serde_json::json!({}),
+    };
+    let call_id = call.id.clone();
+    let mut snapshot = empty_snapshot(chat_summary("c-agent-started-closed", ChatState::Tool));
+    snapshot.records.push(record(Message {
+        role: Role::Assistant,
+        parts: vec![Part::ToolCall { call }],
+    }));
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Reset { snapshot },
+    });
+
+    // The fold is never opened: agent_chat can only be patched in place, not picked up by
+    // a rebuild of its (never-built) body.
+    harness.push(Push::Chat {
+        chat: chat.clone(),
+        item: ChatPush::Live {
+            event: LiveEvent::AgentStarted {
+                call: call_id,
+                chat: sub_chat.clone(),
+            },
+        },
+    });
+
+    harness.key("RET");
+    let opened = harness.actions().iter().any(|a| {
+        matches!(a, Action::Open { spec, place: Place::Split }
+            if spec.kind == "chat"
+                && spec.arg.get("chat").and_then(|v| v.as_str()) == Some(sub_chat.as_str()))
+    });
+    assert!(
+        opened,
+        "RET on a closed, already-committed agent line must open its chat once primed"
+    );
 }
 
 #[test]
@@ -1859,7 +2158,7 @@ fn an_approval_for_a_sub_agent_chat_is_shown_and_decided_from_the_root_chat() {
         ..Default::default()
     });
     let screen = harness.screen().join("\n");
-    assert!(screen.contains("approval: edit_file"));
+    assert!(screen.contains("Editing file"));
 
     harness.key("A");
     let decides = decide_requests(harness.requests());
@@ -2740,7 +3039,8 @@ fn a_wrapped_message_taller_than_the_screen_can_be_read_row_by_row() {
 fn keys_copy_from_the_transcript_even_while_text_streams_in() {
     let chat = ChatId::from("c-yank");
     let mut harness = chat_with(&chat, &["alpha beta".into(), "gamma".into()], 80, 24);
-    harness.key("g g j V");
+    // No "You" header line any more, so "g g" already lands on the first message.
+    harness.key("g g V");
     live(&mut harness, &chat, "streamed");
     assert!(harness.screen().join("\n").contains("VISUAL"));
     harness.key("y");
@@ -2823,7 +3123,8 @@ fn a_multiline_paste_opens_the_prompt_and_grows_it_until_it_is_sent() {
     let mut harness = chat_with(&chat, &numbered(40), 80, 24);
     paste(&mut harness, "p1\rp2\r\np3\np4\rp5\rp6");
     let screen = harness.screen();
-    for row in ["p1", "p2", "p3", "p4", "p5", "p6"] {
+    assert!(screen.iter().any(|l| l.trim() == "> p1"), "p1: {screen:?}");
+    for row in ["p2", "p3", "p4", "p5", "p6"] {
         assert!(screen.iter().any(|l| l.trim() == row), "{row}: {screen:?}");
     }
     assert!(screen.join("\n").contains("line-39"), "still at the bottom");
@@ -2841,7 +3142,10 @@ fn a_multiline_paste_opens_the_prompt_and_grows_it_until_it_is_sent() {
     let long: Vec<String> = (0..50).map(|i| format!("row-{i:02}")).collect();
     paste(&mut harness, &long.join("\r"));
     let (title_row, _) = find(&mut harness, "NORMAL");
-    assert_eq!(title_row, 12, "at most half of the pane");
+    assert_eq!(
+        title_row, 11,
+        "at most half of the pane, minus the footer's rule row"
+    );
     assert!(harness.screen().join("\n").contains("row-49"));
 }
 
@@ -2855,7 +3159,11 @@ fn a_multiline_paste_into_a_free_text_answer_shows_every_line_and_is_sent() {
     });
     paste(&mut harness, "a1\ra2\ra3\ra4\ra5\ra6\ra7\ra8");
     let screen = harness.screen();
-    for row in ["> a1", "a2", "a8"] {
+    assert!(
+        screen.iter().any(|l| l.trim() == "Answer> a1"),
+        "a1: {screen:?}"
+    );
+    for row in ["a2", "a8"] {
         assert!(screen.iter().any(|l| l.trim() == row), "{row}: {screen:?}");
     }
     harness.key("RET");

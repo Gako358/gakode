@@ -66,7 +66,9 @@ fn main() -> anyhow::Result<()> {
 
 fn build_runtime(command: &Option<Command>) -> std::io::Result<tokio::runtime::Runtime> {
     match command {
-        Some(Command::Daemon) => tokio::runtime::Builder::new_multi_thread().enable_all().build(),
+        Some(Command::Daemon) => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build(),
         None | Some(Command::Login { .. }) | Some(Command::Doctor { .. }) => {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -76,9 +78,9 @@ fn build_runtime(command: &Option<Command>) -> std::io::Result<tokio::runtime::R
         Some(Command::Reload)
         | Some(Command::Stop { .. })
         | Some(Command::Status)
-        | Some(Command::McpBridge { .. }) => {
-            tokio::runtime::Builder::new_current_thread().enable_all().build()
-        }
+        | Some(Command::McpBridge { .. }) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
     }
 }
 

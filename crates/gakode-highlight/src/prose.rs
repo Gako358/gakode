@@ -16,6 +16,7 @@ pub enum ProseRole {
     Path,
     Number,
     Command,
+    Dim,
 }
 
 impl ProseRole {
@@ -32,18 +33,21 @@ impl ProseRole {
             ProseRole::Path => theme.path,
             ProseRole::Number => theme.prose_number,
             ProseRole::Command => theme.command,
+            ProseRole::Dim => theme.muted,
         }
     }
 
-    /// Precedence, low to high.
+    /// Precedence, low to high. Quote outranks the roles below it so a quoted line keeps one
+    /// colour, but not the roles above it (a quoted heading, link or code span keeps its own).
     fn rank(self) -> u8 {
         match self {
-            ProseRole::Quote => 0,
             ProseRole::Strong | ProseRole::Emphasis => 1,
             ProseRole::QuotedString | ProseRole::Path | ProseRole::Number | ProseRole::Command => 2,
-            ProseRole::Heading => 3,
-            ProseRole::Link => 4,
-            ProseRole::InlineCode | ProseRole::ListMarker => 5,
+            ProseRole::Quote => 3,
+            ProseRole::Heading => 4,
+            ProseRole::Link => 5,
+            ProseRole::InlineCode | ProseRole::ListMarker => 6,
+            ProseRole::Dim => 7,
         }
     }
 }
@@ -628,7 +632,7 @@ mod tests {
 
         let number_in_quote =
             Mark::new(ProseRole::Number).inside(Some(Mark::new(ProseRole::Quote)));
-        assert_eq!(number_in_quote.role, ProseRole::Number);
+        assert_eq!(number_in_quote.role, ProseRole::Quote);
 
         let number_in_heading =
             Mark::new(ProseRole::Number).inside(Some(Mark::new(ProseRole::Heading)));

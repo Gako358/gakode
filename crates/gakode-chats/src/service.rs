@@ -261,12 +261,17 @@ impl ChatService {
             } else {
                 data.queue.push_back(queued);
             }
-            if !data.running {
+            let should_spawn = if !data.running {
                 data.running = true;
                 true
             } else {
                 false
+            };
+            // The prompt that starts an idle chat is not announced: it never sits waiting.
+            if !should_spawn {
+                crate::chat::send_queue_if_changed(cell, &mut data);
             }
+            should_spawn
         };
         self.refresh_summaries();
         if should_spawn {
@@ -388,11 +393,13 @@ impl Chats for ChatService {
             &cell,
             chat,
             Queued {
+                id: crate::chat::next_queue_id(),
                 parts: input,
                 follow_up: false,
                 command,
                 parent_cancel: None,
                 done: None,
+                run: None,
             },
         );
         Ok(())
@@ -410,9 +417,45 @@ impl Chats for ChatService {
             if let Some(token) = &data.cancel {
                 token.cancel();
             }
+            crate::chat::send_queue_if_changed(&cell, &mut data);
         }
         self.refresh_summaries();
         Ok(())
+    }
+
+    async fn stop(&self, chat: &ChatId) -> Result<(), ServiceError> {
+        let cell = self.cell(chat).ok_or(ServiceError::NotFound)?;
+        // Stop rule: only the current turn ends. A pending follow-up (the engine's own
+        // continuation) and a reserved sub-agent slot (its `done` sender dropped here reports
+        // back as cancelled) are dropped, but every visible waiting prompt is kept and the
+        // next one starts once this turn's bookkeeping finishes.
+        {
+            let mut data = cell.data.lock().unwrap();
+            data.queue.retain(|q| !q.follow_up && q.done.is_none());
+            if let Some(token) = &data.cancel {
+                token.cancel();
+            }
+            crate::chat::send_queue_if_changed(&cell, &mut data);
+        }
+        self.refresh_summaries();
+        Ok(())
+    }
+
+    async fn take_queued(&self, chat: &ChatId, id: u64) -> Result<Vec<Part>, ServiceError> {
+        let cell = self.cell(chat).ok_or(ServiceError::NotFound)?;
+        let parts = {
+            let mut data = cell.data.lock().unwrap();
+            let pos = data
+                .queue
+                .iter()
+                .position(|q| q.id == id && !q.follow_up && q.done.is_none())
+                .ok_or(ServiceError::NotFound)?;
+            let removed = data.queue.remove(pos).expect("position() just found it");
+            crate::chat::send_queue_if_changed(&cell, &mut data);
+            removed.parts
+        };
+        self.refresh_summaries();
+        Ok(parts)
     }
 
     async fn update(&self, chat: &ChatId, change: ChatChange) -> Result<(), ServiceError> {
@@ -645,13 +688,40 @@ impl Chats for ChatService {
         // the read below) or is only ever delivered through `rx`, subscribed to here while
         // still holding the lock. Never both, never neither.
         let (mut summary, live_text, live_reasoning, cached_seq, rx) = {
-            let data = cell.data.lock().unwrap();
+            let mut data = cell.data.lock().unwrap();
+            let rx = cell.push.subscribe();
+            // Primed into the broadcast itself, not the snapshot, so every other current
+            // subscriber's view stays consistent too; the session loop writes the snapshot
+            // before it starts forwarding `rx`, so this always arrives after it.
+            let visible = crate::chat::visible_queue(&data);
+            if !visible.is_empty() {
+                data.last_queue_ids = visible.iter().map(|p| p.id).collect();
+                let _ = cell.push.send(ChatPush::Live {
+                    event: LiveEvent::Queue { items: visible },
+                });
+            }
+            for entry in data.agents.clone() {
+                let _ = cell.push.send(ChatPush::Live {
+                    event: LiveEvent::AgentStarted {
+                        call: entry.call.clone(),
+                        chat: entry.chat,
+                    },
+                });
+                let _ = cell.push.send(ChatPush::Live {
+                    event: LiveEvent::AgentProgress {
+                        call: entry.call,
+                        steps: entry.steps,
+                        context_used: entry.context_used,
+                        context_limit: entry.context_limit,
+                    },
+                });
+            }
             (
                 data.summary(ae, allow_all),
                 data.live_text.clone(),
                 data.live_reasoning.clone(),
                 data.cached_seq,
-                cell.push.subscribe(),
+                rx,
             )
         };
 
@@ -754,7 +824,12 @@ impl Chats for ChatService {
         let limit = settings.config.limits.max_parallel_agents;
         let slot = self.reserve_subagent_slot(&sub_id, limit)?;
         let (done_tx, done_rx) = oneshot::channel();
+        let run = spawn
+            .call
+            .as_ref()
+            .map(|call| (parent.chat.clone(), call.clone()));
         let first = Queued {
+            id: crate::chat::next_queue_id(),
             parts: vec![Part::Text {
                 text: spawn.task.clone(),
             }],
@@ -762,6 +837,7 @@ impl Chats for ChatService {
             command: None,
             parent_cancel: Some(cancel),
             done: Some(done_tx),
+            run: run.clone(),
         };
 
         if spawn.chat_id.is_some() {
@@ -833,6 +909,15 @@ impl Chats for ChatService {
                 .insert(sub_id.clone(), new_cell(data));
         }
 
+        if let Some((parent_chat, call)) = run {
+            self.publish(
+                &parent_chat,
+                LiveEvent::AgentStarted {
+                    call,
+                    chat: sub_id.clone(),
+                },
+            );
+        }
         tokio::spawn(crate::turn::drive(self.arc(), sub_id.clone(), Some(slot)));
         self.refresh_summaries();
 
@@ -958,6 +1043,42 @@ impl Chats for ChatService {
                 };
             }
             touched = true;
+        }
+        if let LiveEvent::AgentStarted {
+            ref call,
+            chat: ref agent_chat,
+        } = event
+        {
+            let mut data = cell.data.lock().unwrap();
+            data.agents.retain(|a| &a.call != call);
+            data.agents.push(crate::chat::AgentEntry {
+                call: call.clone(),
+                chat: agent_chat.clone(),
+                steps: 0,
+                context_used: None,
+                context_limit: None,
+            });
+            // Newest 100 calls: the oldest beyond that limit is dropped.
+            let len = data.agents.len();
+            if len > 100 {
+                data.agents.drain(0..len - 100);
+            }
+        }
+        if let LiveEvent::AgentProgress {
+            ref call,
+            steps,
+            context_used,
+            context_limit,
+        } = event
+        {
+            let mut data = cell.data.lock().unwrap();
+            // Progress for a call that is not in the list (already evicted, or never
+            // announced) is dropped.
+            if let Some(entry) = data.agents.iter_mut().find(|a| &a.call == call) {
+                entry.steps = steps;
+                entry.context_used = context_used;
+                entry.context_limit = context_limit;
+            }
         }
         let _ = cell.push.send(ChatPush::Live { event });
         if touched {
@@ -1274,6 +1395,7 @@ mod tests {
             chat_id,
             model: None,
             variant: None,
+            call: None,
         }
     }
 
@@ -1336,6 +1458,167 @@ mod tests {
             }
             assert!(cell.data.lock().unwrap().queue.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn stop_drops_a_pending_follow_up() {
+        let (svc, ctx, _) = fixture().await;
+        let cell = svc.cell(&ctx.chat).unwrap();
+        {
+            let mut data = cell.data.lock().unwrap();
+            data.cancel = Some(CancellationToken::new());
+            ChatService::retire_turn(&mut data, Some("follow-up".into()));
+            assert_eq!(
+                data.queue.len(),
+                1,
+                "retire_turn must have queued the follow-up"
+            );
+        }
+        svc.stop(&ctx.chat).await.unwrap();
+        assert!(
+            cell.data.lock().unwrap().queue.is_empty(),
+            "stop must drop a pending follow-up, not run it"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_during_compaction_starts_the_next_prompt() {
+        let (svc, ctx, engine) = fixture().await;
+        let mut compact = svc.compact(&ctx.chat);
+        tokio::select! {
+            result = &mut compact => panic!("unexpected result: {result:?}"),
+            result = timeout(LIMIT, engine.entered.notified()) => result.unwrap(),
+        }
+        svc.send(
+            &ctx.chat,
+            vec![Part::Text {
+                text: "next".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        svc.stop(&ctx.chat).await.unwrap();
+        assert!(
+            timeout(LIMIT, compact).await.unwrap().is_err(),
+            "stop must cancel the running compaction"
+        );
+        // The queued send must now run as the chat's next turn.
+        timeout(LIMIT, engine.entered.notified()).await.unwrap();
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+        engine.resume.notify_one();
+    }
+
+    #[tokio::test]
+    async fn stop_on_a_reserved_subagent_reports_cancelled() {
+        let (svc, ctx, _) = fixture().await;
+        let sub_id = ChatId::new();
+        let (done_tx, done_rx) = oneshot::channel();
+        let mut data = ChatData::new(
+            sub_id.clone(),
+            ctx.project.clone(),
+            ctx.root.clone(),
+            false,
+            Some(ctx.chat.clone()),
+            ctx.root_chat.clone(),
+            "sub".into(),
+            ctx.profile.clone(),
+            EngineKind::Native,
+            "sub".into(),
+            0,
+            0,
+            ctx.settings.clone(),
+            crate::chat::empty_model_ref(),
+            None,
+        );
+        data.running = true;
+        data.queue.push_back(Queued {
+            id: crate::chat::next_queue_id(),
+            parts: vec![Part::Text {
+                text: "work".into(),
+            }],
+            follow_up: false,
+            command: None,
+            parent_cancel: None,
+            done: Some(done_tx),
+            run: None,
+        });
+        svc.chats
+            .write()
+            .unwrap()
+            .insert(sub_id.clone(), new_cell(data));
+
+        svc.stop(&sub_id).await.unwrap();
+
+        // `run_subagent` maps a dropped `done` sender to `TurnOutcome::Cancelled`; dropping it
+        // here is exactly what reports the reservation as cancelled.
+        assert!(
+            done_rx.await.is_err(),
+            "stop must drop the reserved slot's done sender"
+        );
+    }
+
+    #[tokio::test]
+    async fn take_queued_refuses_a_follow_up_or_reserved_entry() {
+        let (svc, ctx, _) = fixture().await;
+        let cell = svc.cell(&ctx.chat).unwrap();
+        let follow_up_id = {
+            let mut data = cell.data.lock().unwrap();
+            data.cancel = Some(CancellationToken::new());
+            ChatService::retire_turn(&mut data, Some("follow-up".into()));
+            data.queue.front().unwrap().id
+        };
+        assert!(
+            matches!(
+                svc.take_queued(&ctx.chat, follow_up_id).await,
+                Err(ServiceError::NotFound)
+            ),
+            "a pending follow-up is not a visible prompt and must not be takeable"
+        );
+
+        let sub_id = ChatId::new();
+        let (done_tx, _done_rx) = oneshot::channel();
+        let reserved_id = crate::chat::next_queue_id();
+        let mut data = ChatData::new(
+            sub_id.clone(),
+            ctx.project.clone(),
+            ctx.root.clone(),
+            false,
+            Some(ctx.chat.clone()),
+            ctx.root_chat.clone(),
+            "sub".into(),
+            ctx.profile.clone(),
+            EngineKind::Native,
+            "sub".into(),
+            0,
+            0,
+            ctx.settings.clone(),
+            crate::chat::empty_model_ref(),
+            None,
+        );
+        data.running = true;
+        data.queue.push_back(Queued {
+            id: reserved_id,
+            parts: vec![Part::Text {
+                text: "work".into(),
+            }],
+            follow_up: false,
+            command: None,
+            parent_cancel: None,
+            done: Some(done_tx),
+            run: None,
+        });
+        svc.chats
+            .write()
+            .unwrap()
+            .insert(sub_id.clone(), new_cell(data));
+
+        assert!(
+            matches!(
+                svc.take_queued(&sub_id, reserved_id).await,
+                Err(ServiceError::NotFound)
+            ),
+            "a reserved sub-agent slot is not a visible prompt and must not be takeable"
+        );
     }
 
     #[tokio::test]

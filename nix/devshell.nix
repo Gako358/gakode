@@ -6,12 +6,14 @@ _: {
       testPrograms,
       imageHelperPath,
       wlPastePath,
+      lazygitPath,
       ...
     }:
     {
       devShells.default = pkgs.mkShell {
         GAKODE_IMAGE_HELPER = imageHelperPath;
         GAKODE_WL_PASTE = wlPastePath;
+        GAKODE_LAZYGIT = lazygitPath;
         shellHook = ''
           ${config.checks.pre-commit.shellHook}
           if [ -t 2 ] || [ -n "''${DIRENV_IN_ENVRC:-}" ]; then

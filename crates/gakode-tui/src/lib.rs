@@ -12,6 +12,7 @@ mod windows;
 mod harness;
 
 pub use app::{App, Exit, TuiError, run, run_loop};
+pub use bars::{format_duration, format_tokens};
 pub use client::{Client, ClientError};
 pub use completion::{CompletionItem, CompletionList, is_valid_name};
 pub use theme::Theme;

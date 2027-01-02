@@ -359,6 +359,7 @@ async fn initiator_is_agent_for_subagent_and_follow_up() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )

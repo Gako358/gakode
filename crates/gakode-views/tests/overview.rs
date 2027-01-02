@@ -25,6 +25,8 @@ fn chat(id: &str, project: &ProjectId, title: &str, state: ChatState, updated: u
         tasks_total: 0,
         usage: Usage::default(),
         context_percent: None,
+        context_tokens: None,
+        context_limit: None,
         cost_usd: None,
         cost_estimated: false,
         auto_edit: false,

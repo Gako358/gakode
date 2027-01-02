@@ -220,7 +220,9 @@ async fn interrupted_tool_call_history_survives_a_restart() {
         args: serde_json::json!({}),
     };
     let store = MemoryStore::new();
-    store.create(&chat_id, chat_created(&project, "lead")).unwrap();
+    store
+        .create(&chat_id, chat_created(&project, "lead"))
+        .unwrap();
     store
         .append(
             &chat_id,
@@ -285,11 +287,13 @@ async fn interrupted_tool_call_history_survives_a_restart() {
 
     let input = &native.inputs()[0];
     let has_interrupted_output = input.history.iter().any(|m| {
-        m.parts.iter().any(|p| matches!(
-            p,
-            Part::ToolOutput { call_id, result, .. }
-                if call_id == &call.id && matches!(result.status, ToolStatus::Interrupted)
-        ))
+        m.parts.iter().any(|p| {
+            matches!(
+                p,
+                Part::ToolOutput { call_id, result, .. }
+                    if call_id == &call.id && matches!(result.status, ToolStatus::Interrupted)
+            )
+        })
     });
     assert!(
         has_interrupted_output,
@@ -366,7 +370,8 @@ async fn failed_history_load_then_a_successful_retry() {
     let project = common::make_project("lazy-history-retry");
     let chat_id = ChatId::new();
     let raw = MemoryStore::new();
-    raw.create(&chat_id, chat_created(&project, "lead")).unwrap();
+    raw.create(&chat_id, chat_created(&project, "lead"))
+        .unwrap();
     let toggled = ToggledReadStore::new(raw);
 
     let native = FakeEngine::new(vec![common::completed_step("reply")]);
@@ -475,7 +480,8 @@ async fn missing_log_file_is_not_treated_as_an_empty_chat() {
     let project = common::make_project("lazy-history-missing-log");
     let chat_id = ChatId::new();
     let raw = MemoryStore::new();
-    raw.create(&chat_id, chat_created(&project, "lead")).unwrap();
+    raw.create(&chat_id, chat_created(&project, "lead"))
+        .unwrap();
     raw.append(
         &chat_id,
         LogBody::Message {
@@ -518,9 +524,14 @@ async fn missing_log_file_is_not_treated_as_an_empty_chat() {
     );
 
     store.set_empty(false);
-    svc.send(&chat_id, vec![Part::Text { text: "three".into() }])
-        .await
-        .unwrap();
+    svc.send(
+        &chat_id,
+        vec![Part::Text {
+            text: "three".into(),
+        }],
+    )
+    .await
+    .unwrap();
     wait_for_state(&svc, &chat_id, |s| matches!(s, ChatState::Idle)).await;
 
     let input = &native.inputs()[0];

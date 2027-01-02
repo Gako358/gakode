@@ -984,10 +984,11 @@ pub async fn open_project_unjailed(service: &TermService, term: &TermId, root: &
 
     // The confirmed open shows the project's pane again in whichever pane has focus when its
     // response arrives. Confirming from another view makes that visible, so a late response
-    // cannot replace a view the caller opens next.
-    send_keys(service, term, &["SPC", "/"]).await;
+    // cannot replace a view the caller opens next. A new chat needs no MCP server and still
+    // carries the project in its own view spec, so "e E" resolves a project from it.
+    send_keys(service, term, &["SPC", "e", "n"]).await;
     wait_for_screen(service, term, Duration::from_secs(5), |s| {
-        s.contains("Git status")
+        s.contains("i: write a message")
     })
     .await;
 

@@ -3,7 +3,6 @@ pub fn registry() -> gakode_tui::Registry {
     gakode_views::register(&mut registry);
     gakode_chatview::register(&mut registry);
     gakode_views_git::register(&mut registry);
-    gakode_views_log::register(&mut registry);
     gakode_views_pr::register(&mut registry);
     gakode_views_review::register(&mut registry);
     gakode_views_notes::register(&mut registry);
@@ -74,75 +73,6 @@ mod tests {
     }
 
     #[test]
-    fn git_push_force_with_lease_chain_from_git_status_queues_the_expected_project_tool_call() {
-        let project = ready_project("p-1", false);
-        let mut app = App::new(
-            super::registry(),
-            ViewSpec::project(&project.id),
-            100,
-            30,
-            leader(),
-        )
-        .expect("view registered");
-        app.overview(Overview {
-            projects: vec![project.clone()],
-            ..Overview::default()
-        });
-        app.take_outbox();
-
-        press(&mut app, "SPC /");
-        app.take_outbox();
-
-        press(&mut app, "SPC g p");
-        type_text(&mut app, "feature/lease");
-        app.handle_input(InputEvent::Key {
-            key: Key {
-                code: KeyCode::Enter,
-                mods: Mods::default(),
-            },
-        });
-        app.handle_input(InputEvent::Key {
-            key: Key {
-                code: KeyCode::Down,
-                mods: Mods::default(),
-            },
-        });
-        app.handle_input(InputEvent::Key {
-            key: Key {
-                code: KeyCode::Enter,
-                mods: Mods::default(),
-            },
-        });
-        app.handle_input(InputEvent::Key {
-            key: Key {
-                code: KeyCode::Enter,
-                mods: Mods::default(),
-            },
-        });
-
-        assert!(!app.has_float(), "prompt/pick/confirm chain should close");
-
-        let outbox = app.take_outbox();
-        assert!(
-            outbox.iter().any(|(_, req)| {
-                matches!(
-                    req,
-                    ClientRequest::ProjectTool { project: req_project, tool, args }
-                        if req_project == &project.id
-                            && tool == "git__push"
-                            && args.get("branch").and_then(serde_json::Value::as_str)
-                                == Some("feature/lease")
-                            && args.get("setUpstream").and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                            && args.get("forceWithLease").and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                )
-            }),
-            "force-with-lease path should queue git__push with lease in ProjectTool"
-        );
-    }
-
-    #[test]
     fn pr_prompt_enter_opens_pr_view_in_current_pane_and_kicks_off_loading_requests() {
         let project = ready_project("p-1", true);
         let mut app = App::new(
@@ -194,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn close_others_in_project_closes_sibling_git_status_panes() {
+    fn close_others_in_project_closes_sibling_project_panes() {
         let project = ready_project("p-1", false);
         let mut app = App::new(
             super::registry(),
@@ -209,71 +139,16 @@ mod tests {
             ..Overview::default()
         });
 
-        press(&mut app, "SPC /");
-        app.take_outbox();
         press(&mut app, "C-w v");
-        assert_eq!(
-            app.pane_count(),
-            2,
-            "split should create two git-status panes"
-        );
+        assert_eq!(app.pane_count(), 2, "split should create two project panes");
 
         press(&mut app, "SPC k p");
 
         assert_eq!(
             app.pane_count(),
             1,
-            "close others in project should keep only the focused git-status pane"
+            "close others in project should keep only the focused project pane"
         );
-    }
-
-    fn press_git_q_from_chat(chat_survives: bool) -> App {
-        let project = ready_project("p-1", false);
-        let mut chat = running_chat(&project.id, "c-1");
-        chat.title = "my chat title".into();
-        let mut overview = Overview {
-            projects: vec![project],
-            chats: vec![chat.clone()],
-            ..Overview::default()
-        };
-        let mut app = App::new(
-            super::registry(),
-            ViewSpec::chat(&chat.id),
-            100,
-            30,
-            leader(),
-        )
-        .expect("view registered");
-        app.overview(overview.clone());
-        // Opening git status twice must not make `q` return to git status itself.
-        press(&mut app, "SPC g g");
-        press(&mut app, "SPC g g");
-        assert!(app.screen(100, 30).join("\n").contains("q back"));
-        if !chat_survives {
-            overview.chats.clear();
-            app.overview(overview);
-        }
-        app.take_outbox();
-        press(&mut app, "q");
-        app
-    }
-
-    #[test]
-    fn q_in_git_status_returns_to_the_chat_it_replaced() {
-        let mut app = press_git_q_from_chat(true);
-        assert!(
-            app.take_outbox().iter().any(
-                |(_, req)| matches!(req, ClientRequest::ChatWatch { chat } if chat.as_str() == "c-1")
-            ),
-            "the chat must be opened again"
-        );
-        assert!(!app.screen(100, 30).join("\n").contains("q back"));
-    }
-
-    #[test]
-    fn q_in_git_status_returns_to_the_overview_when_the_chat_is_gone() {
-        let mut app = press_git_q_from_chat(false);
-        assert!(app.screen(100, 30).join("\n").contains("Overview"));
     }
 
     fn running_chat(project: &ProjectId, id: &str) -> ChatSummary {

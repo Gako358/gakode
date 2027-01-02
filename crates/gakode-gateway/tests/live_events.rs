@@ -121,7 +121,7 @@ async fn tool_running_is_published_for_a_worker_tool() {
     match next_live_event(&mut rx).await {
         LiveEvent::ToolRunning { name, detail, .. } => {
             assert_eq!(name, "gakode__read_file");
-            assert!(detail.contains("read_file"));
+            assert!(detail.contains("Reading lib.rs"));
         }
         other => panic!("expected ToolRunning, got {other:?}"),
     }

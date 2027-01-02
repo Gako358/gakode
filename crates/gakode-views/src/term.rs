@@ -19,6 +19,9 @@ struct ScrollState {
 
 pub struct TermView {
     id: TermId,
+    /// Opened via `ViewSpec::popup`: a large float that closes itself on a clean exit
+    /// and, once closed, always closes the underlying terminal rather than unwatching.
+    popup: bool,
     cols: u16,
     rows: u16,
     area_cols: u16,
@@ -41,9 +44,11 @@ pub fn create(arg: &Value) -> Box<dyn View> {
         .and_then(Value::as_str)
         .map(TermId::from)
         .unwrap_or_default();
+    let popup = arg.get("popup").and_then(Value::as_bool).unwrap_or(false);
     let title = id.as_str().to_string();
     Box::new(TermView {
         id,
+        popup,
         cols: 80,
         rows: 24,
         area_cols: 80,
@@ -199,6 +204,13 @@ impl View for TermView {
                 term: self.id.clone(),
             });
         }
+        // A popup is a one-off foreground session (e.g. lazygit): dismissing it ends the
+        // terminal too, not just this view's watch of it.
+        if self.popup {
+            cx.request(ClientRequest::TermClose {
+                term: self.id.clone(),
+            });
+        }
     }
 
     fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
@@ -206,7 +218,9 @@ impl View for TermView {
             if let InputEvent::Key { key } = ev
                 && matches!(key.code, KeyCode::Enter)
             {
-                if self.exited.is_some() {
+                // A popup's `close()` sends `TermClose` itself; sending it here too would
+                // send it twice.
+                if self.exited.is_some() && !self.popup {
                     cx.request(ClientRequest::TermClose {
                         term: self.id.clone(),
                     });
@@ -357,15 +371,21 @@ impl View for TermView {
         }
     }
 
-    fn push(&mut self, push: &Push, _cx: &mut Cx) {
+    fn push(&mut self, push: &Push, cx: &mut Cx) {
         match push {
             Push::Term { term, frame } if term == &self.id => self.apply(frame),
             Push::TermExited { term, code } if term == &self.id => {
-                self.exited = Some(code.unwrap_or(0))
+                self.exited = Some(code.unwrap_or(0));
+                if self.popup && *code == Some(0) {
+                    cx.act(Action::CloseWindow);
+                }
             }
             Push::Overview { overview } => {
                 if let Some(t) = overview.terminals.iter().find(|t| t.id == self.id) {
                     self.exited = t.exited;
+                    if self.popup && t.exited == Some(0) {
+                        cx.act(Action::CloseWindow);
+                    }
                 } else if !self.lost && self.sent_size.is_some() && self.watch_tag.is_none() {
                     // The terminal disappeared from the overview entirely, after a watch
                     // already succeeded (closed elsewhere or lost across a daemon restart);
@@ -505,6 +525,10 @@ impl View for TermView {
             return Some((area.x + col, area.y + row));
         }
         None
+    }
+
+    fn float_size(&self) -> (u16, u16) {
+        if self.popup { (95, 90) } else { (60, 50) }
     }
 }
 

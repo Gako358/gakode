@@ -150,16 +150,16 @@ impl Theme {
         let annotation = config.annotation.map(color).unwrap_or(coral);
 
         let heading = config.heading.map(color).unwrap_or(blue);
-        let strong = config.strong.map(color).unwrap_or(white);
-        let emphasis = config.emphasis.map(color).unwrap_or(white);
+        let strong = config.strong.map(color).unwrap_or(fg);
+        let emphasis = config.emphasis.map(color).unwrap_or(fg);
         let link = config.link.map(color).unwrap_or(blue);
         let inline_code = config.inline_code.map(color).unwrap_or(cyan);
         let quote = config.quote.map(color).unwrap_or(comment);
         let list_marker = config.list_marker.map(color).unwrap_or(light_blue);
-        let quoted_string = config.quoted_string.map(color).unwrap_or(string);
-        let path = config.path.map(color).unwrap_or(coral);
-        let prose_number = config.prose_number.map(color).unwrap_or(number);
-        let command = config.command.map(color).unwrap_or(function);
+        let quoted_string = config.quoted_string.map(color).unwrap_or(fg);
+        let path = config.path.map(color).unwrap_or(fg);
+        let prose_number = config.prose_number.map(color).unwrap_or(fg);
+        let command = config.command.map(color).unwrap_or(fg);
 
         Theme {
             bg,
@@ -214,6 +214,24 @@ impl Default for Theme {
     }
 }
 
+impl Theme {
+    /// Background of an open block: level 1 is `bg` x 1.05, level 2 is `bg` x 1.20, rounded,
+    /// matching how Emacs 30 lightens a face's background for a nested `eca-chat-expandable`
+    /// block.
+    pub fn raised(&self, level: u8) -> Color {
+        let factor = match level {
+            1 => 1.05,
+            2 => 1.20,
+            _ => 1.0,
+        };
+        let Color::Rgb(r, g, b) = self.bg else {
+            return self.bg;
+        };
+        let scale = |channel: u8| (f32::from(channel) * factor).round().min(255.0) as u8;
+        Color::Rgb(scale(r), scale(g), scale(b))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,8 +244,12 @@ mod tests {
         assert_eq!(theme.red, Color::Rgb(0xff, 0x7a, 0x70));
         assert_eq!(theme.keyword, theme.red);
         assert_eq!(theme.quote, theme.comment);
-        assert_eq!(theme.quoted_string, theme.string);
-        assert_eq!(theme.command, theme.function);
+        assert_eq!(theme.quoted_string, theme.fg);
+        assert_eq!(theme.path, theme.fg);
+        assert_eq!(theme.prose_number, theme.fg);
+        assert_eq!(theme.command, theme.fg);
+        assert_eq!(theme.strong, theme.fg);
+        assert_eq!(theme.emphasis, theme.fg);
         assert!(!theme.paint_background);
     }
 
@@ -260,5 +282,13 @@ mod tests {
             ..ThemeConfig::default()
         };
         assert!(Theme::from_config(&config).paint_background);
+    }
+
+    #[test]
+    fn raised_backgrounds_match_eca() {
+        let theme = Theme::default();
+        assert_eq!(theme.raised(1), Color::Rgb(0x0e, 0x12, 0x18));
+        assert_eq!(theme.raised(2), Color::Rgb(0x10, 0x14, 0x1c));
+        assert_eq!(theme.raised(0), theme.bg);
     }
 }

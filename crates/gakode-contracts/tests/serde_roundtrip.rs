@@ -505,7 +505,34 @@ fn chat_log_enums_roundtrip() {
                 resets_at: None,
             },
         },
+        LiveEvent::Queue {
+            items: vec![QueuedPrompt {
+                id: 1,
+                text: "do it".into(),
+                images: 0,
+            }],
+        },
+        LiveEvent::AgentStarted {
+            call: CallId::new(),
+            chat: ChatId::new(),
+        },
+        LiveEvent::AgentProgress {
+            call: CallId::new(),
+            steps: 2,
+            context_used: Some(10),
+            context_limit: Some(100),
+        },
+        LiveEvent::ToolDone {
+            call: CallId::new(),
+            status: ToolStatus::Ok,
+            duration_ms: 42,
+        },
     ]);
+    roundtrip(QueuedPrompt {
+        id: 1,
+        text: "do it".into(),
+        images: 0,
+    });
     let record = LogRecord {
         v: 1,
         seq: 0,
@@ -683,6 +710,10 @@ fn protocol_enums_roundtrip() {
             input: vec![Part::Text { text: "hi".into() }],
         },
         ClientRequest::ChatCancel { chat: chat.clone() },
+        ClientRequest::ChatTakeQueued {
+            chat: chat.clone(),
+            id: 1,
+        },
         ClientRequest::ChatUpdate {
             chat: chat.clone(),
             change: ChatChange::AutoEdit { on: true },
@@ -769,6 +800,9 @@ fn protocol_enums_roundtrip() {
         },
         ClientResponse::Decided {
             outcome: DecideOutcome::Applied,
+        },
+        ClientResponse::Parts {
+            parts: vec![Part::Text { text: "hi".into() }],
         },
         ClientResponse::Status {
             build: "1.0".into(),

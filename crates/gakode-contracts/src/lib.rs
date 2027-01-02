@@ -1,6 +1,7 @@
 mod chat_log;
 mod gateway;
 mod hooks;
+mod labels;
 mod messages;
 mod overview;
 mod protocol;
@@ -11,6 +12,7 @@ mod worker;
 pub use chat_log::*;
 pub use gateway::*;
 pub use hooks::*;
+pub use labels::*;
 pub use messages::*;
 pub use overview::*;
 pub use protocol::*;

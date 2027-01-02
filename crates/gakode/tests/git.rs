@@ -116,6 +116,20 @@ fn init_git_repo(path: &Path) {
     run(&["add", "pty-status.txt"]);
     run(&["commit", "-m", "seed"]);
     std::fs::write(file, "changed\n").expect("modify tracked file");
+
+    // An unpatched lazygit loads this on its own and would fail to start on it; the
+    // bundled binary is patched to skip repository-local config entirely.
+    std::fs::write(path.join(".git/lazygit.yml"), "gui: [not valid yaml\n")
+        .expect("seed malformed per-repo lazygit config");
+}
+
+/// `disableStartupPopups` keeps lazygit's first-start popup out of the way; written under
+/// the env's own `XDG_CONFIG_HOME` since `start_daemon` sets `XDG_*`, not `HOME`.
+fn write_lazygit_config(xdg_config_home: &Path) {
+    let dir = xdg_config_home.join("lazygit");
+    std::fs::create_dir_all(&dir).expect("create lazygit config dir");
+    std::fs::write(dir.join("config.yml"), "disableStartupPopups: true\n")
+        .expect("write lazygit config.yml");
 }
 
 #[tokio::test]
@@ -123,6 +137,7 @@ async fn git_and_pr_views_are_registered_and_pr_inbox_uses_the_gh_mcp_server() {
     let (addr, _log) = support::spawn_fake_model_server().await;
     let mut env = support::Env::new_for_screen_test(addr).await;
     init_git_repo(&env.project_root());
+    write_lazygit_config(&env.root.join("config"));
 
     let fake_gh = env.root.join("fake-gh-mcp.sh");
     let gh_calls = env.root.join("fake-gh-calls.log");
@@ -142,9 +157,14 @@ async fn git_and_pr_views_are_registered_and_pr_inbox_uses_the_gh_mcp_server() {
 
     support::send_keys(&service, &term, &["SPC", "/"]).await;
     support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
-        s.contains("branch main")
-            && s.lines()
-                .any(|line| line.contains("modified") && line.contains("pty-status.txt"))
+        s.contains("pty-status.txt")
+    })
+    .await;
+
+    let root_text = env.project_root().display().to_string();
+    support::send_keys(&service, &term, &["q"]).await;
+    support::wait_for_screen(&service, &term, Duration::from_secs(10), |s| {
+        s.contains(&root_text) && !s.contains("pty-status.txt")
     })
     .await;
 

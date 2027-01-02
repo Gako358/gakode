@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use gakode_contracts::{
-    ChatChange, ChatKind, ChatPush, ChatState, EngineKind, FinishKind, HookInput, Initiator,
+    ChatChange, ChatKind, ChatPush, ChatState, Chats, EngineKind, FinishKind, HookInput, Initiator,
     LiveEvent, LogBody, Message, Part, Role, ServiceError, ToolCtx, TurnEvent, TurnInput,
     TurnOutcome,
 };
 use gakode_core::config::{HookKind, ModelChoice, Price};
-use gakode_core::{ChatId, TurnId};
+use gakode_core::{CallId, ChatId, TurnId};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +21,9 @@ pub(crate) struct TurnMeta {
     pub(crate) context_cap: Option<u32>,
 }
 
+/// `(parent chat and call, steps, context_used, context_limit)` for one `AgentProgress` push.
+type AgentProgressUpdate = ((ChatId, CallId), u32, Option<u64>, Option<u64>);
+
 pub(crate) async fn drive(
     svc: Arc<ChatService>,
     id: ChatId,
@@ -32,6 +35,7 @@ pub(crate) async fn drive(
         let next = {
             let mut data = cell.data.lock().unwrap();
             let next = data.queue.pop_front();
+            crate::chat::send_queue_if_changed(&cell, &mut data);
             // Only the first, reserved request has a waiter. Cancel can clear it before
             // we start, leaving an ordinary send at the front instead.
             if next.as_ref().is_none_or(|q| q.done.is_none()) {
@@ -49,6 +53,14 @@ pub(crate) async fn drive(
                     .map(CancellationToken::child_token)
                     .unwrap_or_default();
                 data.cancel = Some(token.clone());
+                data.agent_run = q.run.clone();
+                data.steps = 0;
+                // Only a sub-agent run's own context is reset here; an ordinary prompt keeps
+                // showing its chat's last known context bar until the next Usage event.
+                if data.agent_run.is_some() {
+                    data.context_tokens = None;
+                    data.context_limit = None;
+                }
                 Some((q, token))
             } else {
                 data.cancel = None;
@@ -371,11 +383,13 @@ impl ChatService {
             && let Some(text) = follow_up
         {
             data.queue.push_front(Queued {
+                id: crate::chat::next_queue_id(),
                 parts: vec![Part::Text { text }],
                 follow_up: true,
                 command: None,
                 parent_cancel: None,
                 done: None,
+                run: None,
             });
         }
     }
@@ -549,6 +563,22 @@ impl ChatService {
         outcome
     }
 
+    /// Sends `AgentProgress` to the parent chat named by a sub-agent's `agent_run`, with no
+    /// child lock held (the caller has already released it by the time this runs).
+    fn publish_agent_progress(&self, progress: Option<AgentProgressUpdate>) {
+        if let Some(((parent_chat, call), steps, context_used, context_limit)) = progress {
+            self.publish(
+                &parent_chat,
+                LiveEvent::AgentProgress {
+                    call,
+                    steps,
+                    context_used,
+                    context_limit,
+                },
+            );
+        }
+    }
+
     /// Returns `(store_ok, needs_refresh)`. `needs_refresh` is false for the high-frequency
     /// delta events unless they change something `ChatSummary` actually exposes (a cleared
     /// stale rate limit, or the first delta that moves the state into Responding), so many
@@ -623,7 +653,7 @@ impl ChatService {
                 (true, had_rate_limit)
             }
             TurnEvent::Committed { message } => {
-                {
+                let agent_progress = {
                     let mut d = cell.data.lock().unwrap();
                     d.history.push_if_loaded(message.clone());
                     d.live_text.clear();
@@ -664,7 +694,21 @@ impl ChatService {
                             }
                         }
                     }
-                }
+                    // A step is one committed model message that contains a tool call.
+                    if matches!(message.role, Role::Assistant)
+                        && message
+                            .parts
+                            .iter()
+                            .any(|p| matches!(p, Part::ToolCall { .. }))
+                    {
+                        d.steps += 1;
+                        d.agent_run
+                            .clone()
+                            .map(|run| (run, d.steps, d.context_tokens, d.context_limit))
+                    } else {
+                        None
+                    }
+                };
                 let store_ok = self
                     .append_or_fail(
                         cell,
@@ -675,6 +719,7 @@ impl ChatService {
                         },
                     )
                     .is_some();
+                self.publish_agent_progress(agent_progress);
                 (store_ok, true)
             }
             TurnEvent::Usage {
@@ -687,7 +732,7 @@ impl ChatService {
                         .as_ref()
                         .map(|p| gakode_contracts::cost(&usage, p))
                 });
-                {
+                let agent_progress = {
                     let mut d = cell.data.lock().unwrap();
                     d.usage.input += usage.input;
                     d.usage.output += usage.output;
@@ -699,16 +744,24 @@ impl ChatService {
                         // we computed from a configured price is not.
                         d.cost_estimated = cost_usd.is_some();
                     }
-                    if let (Some(tokens), Some(cap)) = (context_tokens, meta.context_cap)
-                        && cap > 0
-                    {
-                        let pct = ((tokens as f64 / cap as f64) * 100.0)
-                            .round()
-                            .clamp(0.0, 100.0) as u8;
-                        d.context_percent = Some(pct);
+                    if let Some(tokens) = context_tokens {
+                        d.context_tokens = Some(tokens);
+                        d.context_limit = meta.context_cap.map(|cap| cap as u64);
+                        if let Some(cap) = meta.context_cap
+                            && cap > 0
+                        {
+                            let pct = ((tokens as f64 / cap as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8;
+                            d.context_percent = Some(pct);
+                        }
                     }
                     d.updated = now_ms();
-                }
+                    d.agent_run
+                        .clone()
+                        .map(|run| (run, d.steps, d.context_tokens, d.context_limit))
+                };
+                self.publish_agent_progress(agent_progress);
                 // The log must hold the cost we actually used, not the engine's raw (often
                 // None) field, or the cost is lost after a restart.
                 let _ = self.append(

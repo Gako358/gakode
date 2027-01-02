@@ -70,6 +70,8 @@ pub struct ChatSummary {
     pub tasks_total: u32,
     pub usage: Usage,
     pub context_percent: Option<u8>,
+    pub context_tokens: Option<u64>,
+    pub context_limit: Option<u64>,
     pub cost_usd: Option<f64>,
     pub cost_estimated: bool,
     pub auto_edit: bool,

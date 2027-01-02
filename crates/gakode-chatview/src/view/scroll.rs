@@ -127,8 +127,11 @@ impl ChatView {
         }
     }
 
-    /// The grapheme at cell `x` of a row, or the row's last one.
+    /// The grapheme at cell `x` of a row, or the row's last one. `x` is clicked/placed
+    /// against the screen, where the line's own text starts after its `indent`.
     fn position_at(&self, at: RowPos, x: usize) -> Pos {
+        let indent = self.tlines.get(at.line).map_or(0, |l| l.indent as usize);
+        let x = x.saturating_sub(indent);
         let starts = self.row_starts(at.line);
         let start = starts[at.row];
         let end = starts.get(at.row + 1).copied().unwrap_or(usize::MAX);
@@ -152,15 +155,18 @@ impl ChatView {
         self.transcript.set_cursor(self.position_at(at, x));
     }
 
+    /// The cursor's screen column within its row, including its line's `indent`.
     fn cursor_x(&self) -> usize {
         let Pos { line, col } = self.transcript.cursor();
+        let indent = self.tlines.get(line).map_or(0, |l| l.indent as usize);
         let starts = self.row_starts(line);
         let start = starts[starts.partition_point(|start| *start <= col) - 1];
-        graphemes(self.line_text(line))
-            .take(col)
-            .skip(start)
-            .map(wrap::cell_width)
-            .sum()
+        indent
+            + graphemes(self.line_text(line))
+                .take(col)
+                .skip(start)
+                .map(wrap::cell_width)
+                .sum::<usize>()
     }
 
     /// The keys that move by screen rows: their direction (`true` is down) and distance.

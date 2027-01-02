@@ -796,7 +796,6 @@ dependencies = [
  "gakode-engine",
  "gakode-exec",
  "gakode-gateway",
- "gakode-git",
  "gakode-notes",
  "gakode-openai",
  "gakode-policy",
@@ -807,7 +806,6 @@ dependencies = [
  "gakode-tui",
  "gakode-views",
  "gakode-views-git",
- "gakode-views-log",
  "gakode-views-notes",
  "gakode-views-pr",
  "gakode-views-review",
@@ -1168,29 +1166,9 @@ version = "0.1.0"
 dependencies = [
  "gakode-contracts",
  "gakode-core",
- "gakode-git",
- "gakode-highlight",
- "gakode-tui",
- "gakode-vim",
- "ratatui",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "gakode-views-log"
-version = "0.1.0"
-dependencies = [
- "gakode-contracts",
- "gakode-core",
- "gakode-git",
- "gakode-highlight",
  "gakode-tui",
  "ratatui",
- "serde",
  "serde_json",
- "tracing",
 ]
 
 [[package]]

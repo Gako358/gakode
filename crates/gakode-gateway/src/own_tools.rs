@@ -188,6 +188,7 @@ pub(crate) async fn spawn_agent(
         chat_id,
         model,
         variant,
+        call: Some(call.id.clone()),
     };
     match chats.run_subagent(ctx, spawn, cancel).await {
         Ok(report) => ToolResult {

@@ -92,6 +92,7 @@ async fn cancel_reaches_subagent_turn() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             cancel2,
         )

@@ -30,9 +30,7 @@ gakode-daemon = { workspace = true }
 gakode-tui = { workspace = true }
 gakode-views = { workspace = true }
 gakode-chatview = { workspace = true }
-gakode-git = { workspace = true }
 gakode-views-git = { workspace = true }
-gakode-views-log = { workspace = true }
 gakode-views-pr = { workspace = true }
 gakode-views-review = { workspace = true }
 gakode-notes = { workspace = true }

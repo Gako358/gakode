@@ -9,16 +9,16 @@ use attention::{AttentionState, Resolution};
 use decision::Decided;
 use gakode_contracts::{
     AgentDef, Attention, AttentionBody, AttentionItem, ChatKind, Chats, DecideOutcome, Decision,
-    HookOutcome, LiveEvent, Projects, QuestionOption, ServiceError, Settings, ToolCall, ToolCtx,
-    ToolDisplay, ToolGateway, ToolProgress, ToolResult, ToolSpec, WorkerError, WorkerRequest,
-    WorkerResponse, describe,
+    HookOutcome, LiveEvent, Phase, Projects, QuestionOption, ServiceError, Settings, ToolCall,
+    ToolCtx, ToolDisplay, ToolGateway, ToolProgress, ToolResult, ToolSpec, WorkerError,
+    WorkerRequest, WorkerResponse, tool_label,
 };
 use gakode_core::config::{ApprovalMode, HookKind};
 use gakode_core::{AttentionId, ChatId, ProjectId};
 use remember::RememberedStore;
 use serde_json::Value;
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -417,7 +417,26 @@ impl Gateway {
                 LiveEvent::ToolRunning {
                     call: call.id.clone(),
                     name: call.name.clone(),
-                    detail: describe(call),
+                    detail: tool_label(call, Phase::Calling),
+                },
+            );
+        }
+    }
+
+    fn publish_tool_done(
+        &self,
+        ctx: &ToolCtx,
+        call: &ToolCall,
+        result: &ToolResult,
+        duration_ms: u64,
+    ) {
+        if let Some(chats) = self.chats() {
+            chats.publish(
+                &ctx.chat,
+                LiveEvent::ToolDone {
+                    call: call.id.clone(),
+                    status: result.status,
+                    duration_ms,
                 },
             );
         }
@@ -456,8 +475,11 @@ impl ToolGateway for Gateway {
             }
         };
         self.publish_tool_running(ctx, &call);
+        let started = Instant::now();
         let result = self.execute(ctx, &call, confine, &cancel).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
         self.run_post_hook(ctx, &call, &result, &cancel).await;
+        self.publish_tool_done(ctx, &call, &result, duration_ms);
         result
     }
 

@@ -283,6 +283,8 @@ pub enum ChatsCall {
     Create(NewChat),
     Send { chat: ChatId, input: Vec<Part> },
     Cancel(ChatId),
+    Stop(ChatId),
+    TakeQueued { chat: ChatId, id: u64 },
     Update { chat: ChatId, change: ChatChange },
     Compact(ChatId),
     RequestCompaction { chat: ChatId, summary: String },
@@ -366,6 +368,24 @@ impl Chats for FakeChats {
             .unwrap()
             .push(ChatsCall::Cancel(chat.clone()));
         Ok(())
+    }
+
+    async fn stop(&self, chat: &ChatId) -> Result<(), ServiceError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(ChatsCall::Stop(chat.clone()));
+        Ok(())
+    }
+
+    async fn take_queued(&self, chat: &ChatId, id: u64) -> Result<Vec<Part>, ServiceError> {
+        self.calls.lock().unwrap().push(ChatsCall::TakeQueued {
+            chat: chat.clone(),
+            id,
+        });
+        Ok(vec![Part::Text {
+            text: "queued".into(),
+        }])
     }
 
     async fn update(&self, chat: &ChatId, change: ChatChange) -> Result<(), ServiceError> {
@@ -818,6 +838,8 @@ pub fn chat_summary(id: &str, state: ChatState) -> ChatSummary {
         tasks_total: 0,
         usage: crate::Usage::default(),
         context_percent: None,
+        context_tokens: None,
+        context_limit: None,
         cost_usd: None,
         cost_estimated: false,
         auto_edit: false,

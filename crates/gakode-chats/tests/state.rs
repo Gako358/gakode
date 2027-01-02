@@ -413,6 +413,157 @@ async fn usage_record_holds_cost_and_context_percent_survives_restart() {
     );
 }
 
+// context_tokens/context_limit are recomputed alongside context_percent, from the same known
+// model size, after a restart.
+#[tokio::test]
+async fn recovery_restores_context_tokens() {
+    let config = json!({
+        "defaultAgent": "lead",
+        "defaultProfile": "test",
+        "agentsFile": "/dev/null",
+        "agentsFileJailed": "/dev/null",
+        "agentsFileUnjailed": "/dev/null",
+        "providers": { "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null } },
+        "models": { "fake/model-a": { "contextTokens": 1000, "maxOutputTokens": null, "price": null, "variants": {} } },
+        "profiles": { "test": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": [] } },
+    });
+    let settings = test_settings(config, vec![common::lead_agent()]);
+    let project = common::make_project("state-restart-context-tokens");
+
+    let step = EngineStep {
+        calls: Vec::new(),
+        events: vec![
+            TurnEvent::Usage {
+                usage: empty_usage(),
+                cost_usd: None,
+                context_tokens: Some(800),
+            },
+            common::committed_assistant("ok"),
+        ],
+        outcome: TurnOutcome::Completed,
+    };
+    let native = FakeEngine::new(vec![step]) as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let store = base.store.clone();
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+
+    let svc = ChatService::new(deps).expect("constructs");
+    let new = NewChat {
+        project: project.id.clone(),
+        agent: Some("lead".into()),
+        profile: Some("test".into()),
+        title: None,
+    };
+    let chat = svc.create(new).await.expect("create");
+    let (_, mut rx) = svc.subscribe(&chat, 10).await.expect("subscribe");
+    svc.send(&chat, vec![Part::Text { text: "go".into() }])
+        .await
+        .expect("send");
+    common::wait_for_turn_finished(&mut rx).await;
+
+    // "Restart": a fresh ChatService replaying the same store.
+    let (base2, _fakes2) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps2 = ChatDeps {
+        store: store.clone(),
+        ..base2
+    };
+    let svc2 = ChatService::new(deps2).expect("recovers");
+    let summaries = svc2.watch().borrow().clone();
+    let summary = summaries
+        .iter()
+        .find(|s| s.id == chat)
+        .expect("chat present after restart");
+    assert_eq!(
+        summary.context_tokens,
+        Some(800),
+        "context_tokens must survive a restart"
+    );
+    assert_eq!(
+        summary.context_limit,
+        Some(1000),
+        "context_limit must be recomputed from the known model size"
+    );
+}
+
+// Context numbers without a configured model size: the limit stays unknown, but the reported
+// tokens must still survive a restart.
+#[tokio::test]
+async fn recovery_sets_context_tokens_even_when_the_limit_is_unknown() {
+    let config = json!({
+        "defaultAgent": "lead",
+        "defaultProfile": "test",
+        "agentsFile": "/dev/null",
+        "agentsFileJailed": "/dev/null",
+        "agentsFileUnjailed": "/dev/null",
+        "providers": { "fake": { "kind": "anthropic", "baseUrl": "https://example.invalid", "apiKeyFile": null } },
+        "profiles": { "test": { "default": { "model": "fake/model-a", "variant": null }, "agents": {}, "extraModels": [] } },
+    });
+    let settings = test_settings(config, vec![common::lead_agent()]);
+    let project = common::make_project("state-restart-context-no-cap");
+
+    let step = EngineStep {
+        calls: Vec::new(),
+        events: vec![
+            TurnEvent::Usage {
+                usage: empty_usage(),
+                cost_usd: None,
+                context_tokens: Some(300),
+            },
+            common::committed_assistant("ok"),
+        ],
+        outcome: TurnOutcome::Completed,
+    };
+    let native = FakeEngine::new(vec![step]) as Arc<dyn TurnEngine>;
+    let claude = FakeEngine::new(Vec::new()) as Arc<dyn TurnEngine>;
+    let (base, _fakes) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let store = base.store.clone();
+    let deps = ChatDeps {
+        engines: Engines { native, claude },
+        ..base
+    };
+
+    let svc = ChatService::new(deps).expect("constructs");
+    let new = NewChat {
+        project: project.id.clone(),
+        agent: Some("lead".into()),
+        profile: Some("test".into()),
+        title: None,
+    };
+    let chat = svc.create(new).await.expect("create");
+    let (_, mut rx) = svc.subscribe(&chat, 10).await.expect("subscribe");
+    svc.send(&chat, vec![Part::Text { text: "go".into() }])
+        .await
+        .expect("send");
+    common::wait_for_turn_finished(&mut rx).await;
+
+    let (base2, _fakes2) =
+        common::make_deps_with_fakes(settings.clone(), &project, Vec::new(), Vec::new());
+    let deps2 = ChatDeps {
+        store: store.clone(),
+        ..base2
+    };
+    let svc2 = ChatService::new(deps2).expect("recovers");
+    let summaries = svc2.watch().borrow().clone();
+    let summary = summaries
+        .iter()
+        .find(|s| s.id == chat)
+        .expect("chat present after restart");
+    assert_eq!(
+        summary.context_tokens,
+        Some(300),
+        "context_tokens must survive a restart even without a configured model size"
+    );
+    assert_eq!(summary.context_limit, None);
+    assert_eq!(summary.context_percent, None);
+}
+
 fn empty_usage() -> Usage {
     Usage {
         input: 1,

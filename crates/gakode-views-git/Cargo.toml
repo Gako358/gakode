@@ -10,18 +10,10 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-gakode-git = { workspace = true }
 gakode-core = { workspace = true }
 gakode-contracts = { workspace = true }
 gakode-tui = { workspace = true }
-gakode-vim = { workspace = true }
-gakode-highlight = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-tracing = { workspace = true }
-ratatui = { workspace = true }
 
 [dev-dependencies]
-gakode-contracts = { workspace = true, features = ["testing"] }
-gakode-tui = { workspace = true, features = ["testing"] }
-gakode-highlight = { workspace = true, features = ["testing"] }
+serde_json = { workspace = true }
+ratatui = { workspace = true }

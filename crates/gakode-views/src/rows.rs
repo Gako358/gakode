@@ -22,6 +22,7 @@ pub(crate) fn single_line(s: &str) -> Cow<'_, str> {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum OverviewRow {
     Project(ProjectSummary),
     Chat { chat: ChatSummary, depth: u8 },
@@ -336,6 +337,8 @@ mod tests {
             tasks_total: 0,
             usage: gakode_contracts::Usage::default(),
             context_percent: None,
+            context_tokens: None,
+            context_limit: None,
             cost_usd: None,
             cost_estimated: false,
             auto_edit: false,

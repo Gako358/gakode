@@ -123,6 +123,10 @@ impl NativeEngine {
             let mut context_tokens = None;
             let mut stop: Option<StopReason> = None;
             let mut failure = None;
+            // An OpenAI-compatible server may repeat a tool call's name on every delta for
+            // its index; only the first one for an index is forwarded, so the preparing line
+            // is shown once per call rather than once per chunk.
+            let mut named_tool_indices = std::collections::HashSet::new();
 
             loop {
                 let item = tokio::select! {
@@ -139,15 +143,14 @@ impl NativeEngine {
                         streamed_text = true;
                         send_event(events, TurnEvent::ReasoningDelta { text }).await;
                     }
-                    Ok(ModelEvent::ToolCallDelta { name, json, .. }) => {
-                        send_event(
-                            events,
-                            TurnEvent::ToolCallDelta {
-                                name: name.unwrap_or_default(),
-                                json,
-                            },
-                        )
-                        .await;
+                    Ok(ModelEvent::ToolCallDelta { index, name, json }) => {
+                        streamed_text = true;
+                        let name = if named_tool_indices.insert(index) {
+                            name.unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        send_event(events, TurnEvent::ToolCallDelta { name, json }).await;
                     }
                     Ok(ModelEvent::PartDone { part, .. }) => parts.push(part),
                     Ok(ModelEvent::Usage { usage }) => {

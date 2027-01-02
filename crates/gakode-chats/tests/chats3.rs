@@ -54,6 +54,7 @@ async fn cancel_ends_subagent_wait_for_project_start() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             cancel2,
         )
@@ -203,6 +204,7 @@ async fn run_subagent_fails_cleanly_when_project_forgotten_mid_chat() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )

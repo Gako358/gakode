@@ -160,6 +160,12 @@ pub trait Chats: Send + Sync {
     async fn create(&self, new: NewChat) -> Result<ChatId, ServiceError>;
     async fn send(&self, chat: &ChatId, input: Vec<Part>) -> Result<(), ServiceError>;
     async fn cancel(&self, chat: &ChatId) -> Result<(), ServiceError>;
+    async fn stop(&self, chat: &ChatId) -> Result<(), ServiceError> {
+        self.cancel(chat).await
+    }
+    async fn take_queued(&self, _chat: &ChatId, _id: u64) -> Result<Vec<Part>, ServiceError> {
+        Err(ServiceError::NotFound)
+    }
     async fn update(&self, chat: &ChatId, change: ChatChange) -> Result<(), ServiceError>;
     async fn compact(&self, chat: &ChatId) -> Result<(), ServiceError>;
     async fn request_compaction(&self, chat: &ChatId, summary: String) -> Result<(), ServiceError>;
@@ -243,6 +249,7 @@ pub struct SpawnAgent {
     pub chat_id: Option<ChatId>,
     pub model: Option<ModelRef>,
     pub variant: Option<String>,
+    pub call: Option<CallId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

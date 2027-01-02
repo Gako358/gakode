@@ -1,7 +1,10 @@
 use std::str::FromStr;
 
-use gakode_contracts::{ClientRequest, ClientResponse, ClientResult, NoticeLevel, Push};
-use gakode_core::{ChatId, InputEvent, Key, KeyCode, Mods};
+use gakode_contracts::testing::project_summary;
+use gakode_contracts::{
+    ClientRequest, ClientResponse, ClientResult, NoticeLevel, Overview, ProjectState, Push,
+};
+use gakode_core::{ChatId, InputEvent, Key, KeyCode, Mods, MouseButton, MouseKind};
 use gakode_tui::{
     Action, App, Binding, Capture, Cx, Handled, PickItem, Place, Registry, RenderCx, Then, View,
     ViewSpec,
@@ -1989,4 +1992,437 @@ fn a_tiny_terminal_with_wide_characters_does_not_panic() {
     let _ = app.screen(0, 0);
     app.resize(2, 2);
     let _ = app.screen(2, 2);
+}
+
+// -- a popup float overrides `float_size`, other floats keep the (60, 50) default --
+
+struct FloatSizeOpenerFixture;
+
+impl View for FloatSizeOpenerFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "float-size-opener".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "float-size-opener".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        let InputEvent::Key { key } = ev else {
+            return Handled::No;
+        };
+        let kind = match key.code {
+            KeyCode::Char('o') => "plain-float",
+            KeyCode::Char('p') => "big-float",
+            _ => return Handled::No,
+        };
+        cx.act(Action::Open {
+            spec: ViewSpec {
+                kind: kind.to_string(),
+                arg: Value::Null,
+            },
+            place: Place::Float,
+        });
+        Handled::Yes
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+/// Records the last `{"area":...}` message and the last mouse event's (already
+/// translated) coordinates, renders both, and reports `big`'s (95, 90) as its
+/// `float_size` or otherwise the (60, 50) trait default.
+struct FloatSizeFixture {
+    name: &'static str,
+    big: bool,
+    last_area: Option<(u64, u64)>,
+    last_mouse: Option<(u16, u16)>,
+}
+
+impl View for FloatSizeFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: self.name.to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        self.name.to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, _cx: &mut Cx) -> Handled {
+        if let InputEvent::Mouse { row, col, .. } = ev {
+            self.last_mouse = Some((*row, *col));
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, value: Value, _cx: &mut Cx) {
+        if let Some(area) = value.get("area") {
+            let cols = area.get("cols").and_then(|v| v.as_u64()).unwrap_or(0);
+            let rows = area.get("rows").and_then(|v| v.as_u64()).unwrap_or(0);
+            self.last_area = Some((cols, rows));
+        }
+    }
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        let text = match (self.last_area, self.last_mouse) {
+            (Some((c, r)), Some((mr, mc))) => format!("{}:{c}x{r}:m{mr},{mc}", self.name),
+            (Some((c, r)), None) => format!("{}:{c}x{r}", self.name),
+            (None, _) => format!("{}:none", self.name),
+        };
+        buf.set_string(area.x, area.y, text, ratatui::style::Style::default());
+        None
+    }
+    fn float_size(&self) -> (u16, u16) {
+        if self.big { (95, 90) } else { (60, 50) }
+    }
+}
+
+#[test]
+fn a_popup_uses_95_by_90_and_other_floats_60_by_50() {
+    let mut r = Registry::new();
+    r.view("float-size-opener", |_| Box::new(FloatSizeOpenerFixture));
+    r.view("plain-float", |_| {
+        Box::new(FloatSizeFixture {
+            name: "plain-float",
+            big: false,
+            last_area: None,
+            last_mouse: None,
+        })
+    });
+    r.view("big-float", |_| {
+        Box::new(FloatSizeFixture {
+            name: "big-float",
+            big: true,
+            last_area: None,
+            last_mouse: None,
+        })
+    });
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "float-size-opener".to_string(),
+            arg: Value::Null,
+        },
+        40,
+        20,
+        leader(),
+    )
+    .expect("views registered");
+
+    press(&mut app, "o");
+    assert!(app.has_float());
+    let screen = app.screen(40, 20);
+    assert!(
+        screen.iter().any(|l| l.contains("plain-float:24x10")),
+        "a float without its own float_size is 60% by 50% of 40x20: {screen:?}"
+    );
+    app.handle_input(key_event(KeyCode::Esc));
+    assert!(!app.has_float());
+
+    press(&mut app, "p");
+    assert!(app.has_float());
+    // centered_rect(40x20, 95, 90) is 38x18 at (1, 1).
+    app.handle_input(InputEvent::Mouse {
+        kind: MouseKind::Down,
+        button: MouseButton::Left,
+        row: 5,
+        col: 10,
+        mods: Mods::default(),
+    });
+    let screen = app.screen(40, 20);
+    assert!(
+        screen.iter().any(|l| l.contains("big-float:38x18:m4,9")),
+        "a popup is 95% by 90% of 40x20, and mouse coordinates are relative to its own area: {screen:?}"
+    );
+}
+
+// -- a float that closes itself leaves a float stacked above it open --
+
+struct FloatAOpenerFixture;
+
+impl View for FloatAOpenerFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "float-a-opener".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "float-a-opener".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('a')
+        {
+            cx.act(Action::Open {
+                spec: ViewSpec {
+                    kind: "float-a".to_string(),
+                    arg: Value::Null,
+                },
+                place: Place::Float,
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+/// A float that opens `opens` (stacked above it, while still the one underneath) on `b`,
+/// and closes itself (`Action::CloseWindow`) once a pushed `Overview` names a project
+/// matching `close_marker` - standing in for a popup closing itself on a clean exit.
+struct SelfClosingFloatFixture {
+    kind: &'static str,
+    close_marker: &'static str,
+    opens: Option<&'static str>,
+}
+
+impl View for SelfClosingFloatFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: self.kind.to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        self.kind.to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    /// Marks that this view's `close()` ran, via a request tagged with its own `kind`,
+    /// so a test can tell which of two stacked floats actually closed.
+    fn close(&mut self, cx: &mut Cx) {
+        cx.request(ClientRequest::ChatUnwatch {
+            chat: ChatId::from(self.kind),
+        });
+    }
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        if let InputEvent::Key { key } = ev
+            && key.code == KeyCode::Char('b')
+            && let Some(target) = self.opens
+        {
+            cx.act(Action::Open {
+                spec: ViewSpec {
+                    kind: target.to_string(),
+                    arg: Value::Null,
+                },
+                place: Place::Float,
+            });
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, push: &Push, cx: &mut Cx) {
+        if let Push::Overview { overview } = push
+            && overview
+                .projects
+                .iter()
+                .any(|p| p.name == self.close_marker)
+        {
+            cx.act(Action::CloseWindow);
+        }
+    }
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, area: Rect, buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        buf.set_string(area.x, area.y, self.kind, ratatui::style::Style::default());
+        None
+    }
+}
+
+#[test]
+fn a_float_closing_itself_leaves_the_one_above_open() {
+    let mut r = Registry::new();
+    r.view("float-a-opener", |_| Box::new(FloatAOpenerFixture));
+    r.view("float-a", |_| {
+        Box::new(SelfClosingFloatFixture {
+            kind: "float-a",
+            close_marker: "CLOSE-A",
+            opens: Some("float-b"),
+        })
+    });
+    r.view("float-b", |_| {
+        Box::new(SelfClosingFloatFixture {
+            kind: "float-b",
+            close_marker: "CLOSE-B",
+            opens: None,
+        })
+    });
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "float-a-opener".to_string(),
+            arg: Value::Null,
+        },
+        40,
+        10,
+        leader(),
+    )
+    .expect("views registered");
+
+    press(&mut app, "a");
+    press(&mut app, "b");
+    assert!(app.has_float());
+    app.take_outbox();
+
+    // This reaches both floats; only `float-a` matches its own marker and closes itself.
+    app.push(Push::Overview {
+        overview: Overview {
+            projects: vec![project_summary("CLOSE-A", ProjectState::Ready)],
+            ..Overview::default()
+        },
+    });
+
+    let closed: Vec<String> = app
+        .take_outbox()
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            ClientRequest::ChatUnwatch { chat } => Some(chat.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, vec!["float-a"], "only float-a's close() ran");
+
+    assert!(app.has_float(), "float-b stays open");
+    let screen = app.screen(40, 10);
+    assert!(
+        screen.iter().any(|l| l.contains("float-b")),
+        "the float stacked above the one that closed is still the one shown: {screen:?}"
+    );
+}
+
+// -- `App::enqueue` counts `ChatWatch`/`ChatUnwatch` and drops a non-final unwatch --
+
+struct WatchFixture;
+
+impl View for WatchFixture {
+    fn spec(&self) -> ViewSpec {
+        ViewSpec {
+            kind: "watch-src".to_string(),
+            arg: Value::Null,
+        }
+    }
+    fn title(&self) -> String {
+        "watch-src".to_string()
+    }
+    fn capture(&self) -> Capture {
+        Capture::Normal
+    }
+    fn open(&mut self, _cx: &mut Cx) {}
+    fn close(&mut self, _cx: &mut Cx) {}
+    fn input(&mut self, ev: &InputEvent, cx: &mut Cx) -> Handled {
+        let InputEvent::Key { key } = ev else {
+            return Handled::No;
+        };
+        match key.code {
+            KeyCode::Char('w') => {
+                cx.request(ClientRequest::ChatWatch {
+                    chat: ChatId::from("c-1"),
+                });
+                Handled::Yes
+            }
+            KeyCode::Char('u') => {
+                cx.request(ClientRequest::ChatUnwatch {
+                    chat: ChatId::from("c-1"),
+                });
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+    fn command(&mut self, _id: &str, _cx: &mut Cx) -> Handled {
+        Handled::No
+    }
+    fn message(&mut self, _value: Value, _cx: &mut Cx) {}
+    fn push(&mut self, _push: &Push, _cx: &mut Cx) {}
+    fn response(&mut self, _tag: u64, _result: &ClientResult, _cx: &mut Cx) {}
+    fn render(&mut self, _area: Rect, _buf: &mut Buffer, _cx: &RenderCx) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+#[test]
+fn unwatch_is_sent_only_for_the_last_watcher() {
+    let mut r = Registry::new();
+    r.view("watch-src", |_| Box::new(WatchFixture));
+    let mut app = App::new(
+        r,
+        ViewSpec {
+            kind: "watch-src".to_string(),
+            arg: Value::Null,
+        },
+        20,
+        6,
+        leader(),
+    )
+    .expect("view registered");
+    app.take_outbox();
+
+    press(&mut app, "w");
+    press(&mut app, "w");
+    let sent = app.take_outbox();
+    let watches = sent
+        .iter()
+        .filter(|(_, r)| matches!(r, ClientRequest::ChatWatch { chat } if chat.as_str() == "c-1"))
+        .count();
+    assert_eq!(watches, 2, "every ChatWatch is forwarded");
+
+    press(&mut app, "u");
+    let sent = app.take_outbox();
+    assert!(
+        !sent
+            .iter()
+            .any(|(_, r)| matches!(r, ClientRequest::ChatUnwatch { .. })),
+        "the first unwatch is dropped while another watcher remains"
+    );
+
+    press(&mut app, "u");
+    let sent = app.take_outbox();
+    assert!(
+        sent.iter().any(
+            |(_, r)| matches!(r, ClientRequest::ChatUnwatch { chat } if chat.as_str() == "c-1")
+        ),
+        "the last unwatch is forwarded"
+    );
 }

@@ -200,6 +200,22 @@ _: {
       imageHelperPath = "${imageHelper}";
       wlPastePath = "${pkgs.wl-clipboard}/bin/wl-paste";
 
+      # Lazygit loads `<gitdir>/lazygit.yml` on its own, and the jail leaves that path
+      # writable by a jailed agent while lazygit itself runs on the host, so the bundled
+      # binary is patched at its one call site to never load it.
+      lazygit = pkgs.lazygit.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
+        postPatch = (old.postPatch or "") + ''
+          substituteInPlace pkg/gui/gui.go --replace-fail \
+            'gui.Config.ReloadUserConfigForRepo(gui.getPerRepoConfigFiles())' \
+            'gui.Config.ReloadUserConfigForRepo(nil)'
+        '';
+        postFixup = (old.postFixup or "") + ''
+          wrapProgram $out/bin/lazygit --suffix PATH : ${lib.makeBinPath [ pkgs.git ]}
+        '';
+      });
+      lazygitPath = "${lazygit}/bin/lazygit";
+
       cargoCheck =
         {
           name,
@@ -223,6 +239,7 @@ _: {
             ++ extraInputs;
           GAKODE_IMAGE_HELPER = imageHelperPath;
           GAKODE_WL_PASTE = wlPastePath;
+          GAKODE_LAZYGIT = lazygitPath;
           buildPhase = ''
             export HOME=$TMPDIR
             ${command}
@@ -238,6 +255,7 @@ _: {
           testPrograms
           imageHelperPath
           wlPastePath
+          lazygitPath
           ;
       };
 

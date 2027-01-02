@@ -86,7 +86,9 @@ async fn cut_frame_is_truncated() {
 #[tokio::test]
 async fn write_frame_writes_once() {
     let mut writer = CountingWriter::default();
-    write_frame(&mut writer, &Sample { value: 7 }).await.unwrap();
+    write_frame(&mut writer, &Sample { value: 7 })
+        .await
+        .unwrap();
     assert_eq!(writer.write_calls, 1);
 
     let mut cursor = Cursor::new(writer.written);

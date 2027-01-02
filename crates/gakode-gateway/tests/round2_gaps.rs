@@ -1,10 +1,11 @@
 mod common;
 
 use common::*;
-use gakode_contracts::testing::FakeProjects;
+use gakode_contracts::testing::{FakeChats, FakeProjects};
 use gakode_contracts::{
-    AgentMode, Attention, AttentionBody, Chats, Decision, HookOutcome, ServiceError, ToolCall,
-    ToolDisplay, ToolGateway, ToolResult, ToolStatus, WorkerRequest, WorkerResponse,
+    AgentMode, Attention, AttentionBody, ChatPush, Chats, Decision, HookOutcome, LiveEvent,
+    ServiceError, ToolCall, ToolDisplay, ToolGateway, ToolResult, ToolStatus, WorkerRequest,
+    WorkerResponse,
 };
 use gakode_core::{CallId, ChatId};
 use gakode_gateway::Gateway;
@@ -19,6 +20,164 @@ fn call(name: &str, args: serde_json::Value) -> ToolCall {
         provider_id: "p".into(),
         name: name.into(),
         args,
+    }
+}
+
+#[tokio::test]
+async fn tool_done_follows_tool_running_with_status_and_duration() {
+    let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+    let settings = settings(json!({"approval": {"byDefault": "allow"}}), agents);
+    let projects = FakeProjects::new(ready_empty(), echo_handler());
+    let gateway = Gateway::new(projects);
+    let chats = FakeChats::new();
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let ctx = ctx(&settings, "lead");
+
+    let (_, mut rx) = chats.subscribe(&ctx.chat, 10).await.unwrap();
+    let r = gateway
+        .call(
+            &ctx,
+            call("other__tool", json!({})),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(r.status, ToolStatus::Ok));
+
+    let running_call = match rx.recv().await.unwrap() {
+        ChatPush::Live {
+            event: LiveEvent::ToolRunning { call, .. },
+        } => call,
+        other => panic!("expected ToolRunning first, got {other:?}"),
+    };
+    match rx.recv().await.unwrap() {
+        ChatPush::Live {
+            event: LiveEvent::ToolDone { call, status, .. },
+        } => {
+            assert_eq!(call, running_call);
+            assert_eq!(status, ToolStatus::Ok);
+        }
+        other => panic!("expected ToolDone after ToolRunning, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_post_hook_delay_is_not_counted_in_the_published_duration() {
+    let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+    let settings = settings(json!({"approval": {"byDefault": "allow"}}), agents);
+    let projects = FakeProjects::new(ready_empty(), |req| match req {
+        WorkerRequest::Hooks {
+            kind: gakode_core::config::HookKind::PostToolCall,
+            ..
+        } => {
+            // The duration runs from publish_tool_running to just after execute, so a slow
+            // post hook must never inflate it.
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(WorkerResponse::Hooks {
+                outcome: empty_outcome(),
+            })
+        }
+        WorkerRequest::Hooks { .. } => Ok(WorkerResponse::Hooks {
+            outcome: empty_outcome(),
+        }),
+        WorkerRequest::Tool { call, .. } => Ok(WorkerResponse::Tool {
+            result: ToolResult::text(call.name.clone()),
+        }),
+        _ => panic!("unexpected request"),
+    });
+    let gateway = Gateway::new(projects);
+    let chats = FakeChats::new();
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let ctx = ctx(&settings, "lead");
+
+    let (_, mut rx) = chats.subscribe(&ctx.chat, 10).await.unwrap();
+    let r = gateway
+        .call(
+            &ctx,
+            call("other__tool", json!({})),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(r.status, ToolStatus::Ok));
+
+    let _ = rx.recv().await.unwrap(); // ToolRunning
+    match rx.recv().await.unwrap() {
+        ChatPush::Live {
+            event: LiveEvent::ToolDone { duration_ms, .. },
+        } => {
+            assert!(
+                duration_ms < 50,
+                "the post hook's delay must not be counted, got {duration_ms}ms"
+            );
+        }
+        other => panic!("expected ToolDone, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_denied_call_publishes_no_tool_done() {
+    let agents = vec![agent("lead", AgentMode::Primary, &["shell_command"], &[])];
+    let settings = settings(json!({}), agents);
+    let projects = FakeProjects::new(ready_empty(), |_| {
+        panic!("a denied call must never reach the worker")
+    });
+    let gateway = Gateway::new(projects);
+    let chats = FakeChats::new();
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let ctx = ctx(&settings, "lead");
+
+    let (_, mut rx) = chats.subscribe(&ctx.chat, 10).await.unwrap();
+    let r = gateway
+        .call(
+            &ctx,
+            call("gakode__shell_command", json!({"command": "ls"})),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(r.status, ToolStatus::Denied));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_call_reports_its_status() {
+    let agents = vec![agent("lead", AgentMode::Primary, &[], &[])];
+    let settings = settings(json!({"approval": {"byDefault": "allow"}}), agents);
+    let projects = FakeProjects::new(ready_empty(), |req| match req {
+        WorkerRequest::Hooks { .. } => Ok(WorkerResponse::Hooks {
+            outcome: empty_outcome(),
+        }),
+        WorkerRequest::Tool { .. } => Ok(WorkerResponse::Tool {
+            result: ToolResult::error("boom"),
+        }),
+        _ => panic!("unexpected request"),
+    });
+    let gateway = Gateway::new(projects);
+    let chats = FakeChats::new();
+    let chats_dyn: Arc<dyn Chats> = chats.clone();
+    gateway.set_chats(Arc::downgrade(&chats_dyn));
+    let ctx = ctx(&settings, "lead");
+
+    let (_, mut rx) = chats.subscribe(&ctx.chat, 10).await.unwrap();
+    let r = gateway
+        .call(
+            &ctx,
+            call("other__broken", json!({})),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(r.status, ToolStatus::Error));
+
+    let _ = rx.recv().await.unwrap();
+    match rx.recv().await.unwrap() {
+        ChatPush::Live {
+            event: LiveEvent::ToolDone { status, .. },
+        } => assert_eq!(status, ToolStatus::Error),
+        other => panic!("expected ToolDone after ToolRunning, got {other:?}"),
     }
 }
 

@@ -63,6 +63,7 @@ async fn two_parallel_subagents_both_complete() {
                     chat_id: None,
                     model: None,
                     variant: None,
+                    call: None,
                 },
                 CancellationToken::new(),
             )
@@ -81,6 +82,7 @@ async fn two_parallel_subagents_both_complete() {
                     chat_id: None,
                     model: None,
                     variant: None,
+                    call: None,
                 },
                 CancellationToken::new(),
             )
@@ -134,6 +136,7 @@ async fn resumed_subagent_continues_same_chat() {
                 chat_id: None,
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )
@@ -151,6 +154,7 @@ async fn resumed_subagent_continues_same_chat() {
                 chat_id: Some(first.chat.clone()),
                 model: None,
                 variant: None,
+                call: None,
             },
             CancellationToken::new(),
         )

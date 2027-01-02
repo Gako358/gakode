@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gakode_highlight::{code_spans, unified_line};
 use gakode_tui::Theme;
 use ratatui::style::{Modifier, Style};
@@ -6,19 +8,109 @@ use ratatui::text::{Line, Span};
 use crate::markdown::Paint;
 use crate::transcript::{LineKind, TLine};
 
-pub(crate) fn styled_line(line: &TLine, theme: &Theme) -> Line<'static> {
-    let color = match line.kind {
-        LineKind::UserHeader => theme.light_blue,
-        LineKind::User => theme.white,
-        LineKind::Assistant => theme.fg,
-        LineKind::ToolFold | LineKind::ToolBody => theme.muted,
-        LineKind::Notice => theme.yellow,
-        LineKind::Divider => theme.blue,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Tone {
+    Key,
+    Value,
+    File,
+    Added,
+    Removed,
+    Command,
+    Approved,
+    Question,
+    Option,
+    Accept,
+    Reject,
+    Hint,
+}
+
+impl Tone {
+    pub(crate) fn style(self, theme: &Theme) -> Style {
+        match self {
+            Tone::Key | Tone::Hint => Style::default().fg(theme.comment),
+            Tone::Value => Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            Tone::File => Style::default().fg(theme.blue).add_modifier(Modifier::BOLD),
+            Tone::Added => Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+            Tone::Removed => Style::default().fg(theme.red).add_modifier(Modifier::BOLD),
+            Tone::Command => Style::default()
+                .fg(theme.yellow)
+                .add_modifier(Modifier::BOLD),
+            Tone::Approved => Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+            Tone::Question => Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+            Tone::Option => Style::default()
+                .fg(theme.function)
+                .add_modifier(Modifier::UNDERLINED),
+            Tone::Accept => Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            Tone::Reject => Style::default()
+                .fg(theme.red)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        }
+    }
+}
+
+fn line_color(kind: LineKind, theme: &Theme) -> Style {
+    let color = match kind {
+        LineKind::User | LineKind::Assistant | LineKind::ToolBody => theme.fg,
+        LineKind::ToolFold => theme.function,
+        LineKind::AgentFold => theme.light_blue,
+        LineKind::ThoughtFold => theme.comment,
+        LineKind::Notice | LineKind::Divider => theme.light_blue,
     };
     let mut base = Style::default().fg(color);
-    if line.kind == LineKind::UserHeader {
+    if kind == LineKind::User {
         base = base.add_modifier(Modifier::BOLD);
     }
+    base
+}
+
+pub(crate) fn toned(
+    text: &str,
+    tones: &[(Range<usize>, Tone)],
+    base: Style,
+    theme: &Theme,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    let mut valid = true;
+    for (range, tone) in tones {
+        let (Some(gap), Some(piece)) = (text.get(pos..range.start), text.get(range.clone())) else {
+            valid = false;
+            break;
+        };
+        if !gap.is_empty() {
+            spans.push(Span::styled(gap.to_string(), base));
+        }
+        if !piece.is_empty() {
+            spans.push(Span::styled(piece.to_string(), tone.style(theme)));
+        }
+        pos = range.end;
+    }
+    match (valid, text.get(pos..)) {
+        (true, Some(rest)) => {
+            if !rest.is_empty() {
+                spans.push(Span::styled(rest.to_string(), base));
+            }
+            Line::from(spans)
+        }
+        _ => Line::from(Span::styled(text.to_string(), base)),
+    }
+}
+
+pub(crate) fn styled_line(line: &TLine, theme: &Theme) -> Line<'static> {
+    let base = line_color(line.kind, theme);
+
+    if !line.tones.is_empty() {
+        return toned(&line.text, &line.tones, base, theme);
+    }
+
     match &line.paint {
         Paint::Plain => Line::from(Span::styled(line.text.clone(), base)),
         Paint::Code { start, line: code } => match line.text.get(*start..) {
@@ -60,10 +152,7 @@ pub(crate) fn styled_line(line: &TLine, theme: &Theme) -> Line<'static> {
                 _ => Line::from(Span::styled(line.text.clone(), base)),
             }
         }
-        Paint::Diff(row) => {
-            let raw = line.text.strip_prefix("  ").unwrap_or(&line.text);
-            unified_line("  ", raw, row, theme)
-        }
+        Paint::Diff(row) => unified_line("", &line.text, row, theme),
     }
 }
 
@@ -83,6 +172,10 @@ mod tests {
             kind: LineKind::Assistant,
             image: None,
             paint,
+            status: None,
+            level: 0,
+            indent: 0,
+            tones: Vec::new(),
         }
     }
 
@@ -99,13 +192,15 @@ mod tests {
     }
 
     #[test]
-    fn highlight_chat_a_quoted_string_a_path_and_inline_code_get_different_colours() {
+    fn highlight_chat_a_heading_a_link_and_inline_code_get_different_colours() {
+        // quoted_string, path, prose_number, command, strong and emphasis fall back to `fg`,
+        // so this picks the roles that still carry their own colour by default.
         let theme = Theme::default();
-        let text = "see \"quoted\" and src/main.rs and `code` now";
+        let text = "see Title and http://a and `code` now";
         let marks = vec![
-            (4..12, Mark::new(ProseRole::QuotedString)),
-            (17..28, Mark::new(ProseRole::Path)),
-            (33..39, Mark::new(ProseRole::InlineCode)),
+            (4..9, Mark::new(ProseRole::Heading)),
+            (14..22, Mark::new(ProseRole::Link)),
+            (28..32, Mark::new(ProseRole::InlineCode)),
         ];
         let line = plain_tline(text, Paint::Marks(marks));
         let styled = styled_line(&line, &theme);
@@ -114,8 +209,82 @@ mod tests {
             colors.insert(span.style.fg);
         }
         assert!(
-            colors.len() >= 4,
-            "expected at least 4 distinct colours (plain + 3 marks), got {colors:?}"
+            colors.len() >= 3,
+            "expected at least 3 distinct colours (plain + heading/link + inline code), got {colors:?}"
+        );
+    }
+
+    #[test]
+    fn a_nested_diff_is_tinted_to_the_edge() {
+        let theme = Theme::default();
+        let mut line = plain_tline(
+            "+added",
+            Paint::Diff(gakode_highlight::unified_rows("a.rs", &["+added".to_string()])[0].clone()),
+        );
+        line.indent = 6;
+        line.level = 2;
+        let styled = styled_line(&line, &theme);
+        // `extend_tint` (gakode-highlight) only carries a row's background to the pane edge
+        // when its own last column already has the diff tint; a span that stops short of it
+        // would leave the rest of the row unpainted.
+        let last = styled.spans.last().expect("at least one span");
+        assert_eq!(last.style.bg, Some(theme.diff_added_bg));
+    }
+
+    #[test]
+    fn each_element_has_its_colour() {
+        let theme = Theme::default();
+        assert_eq!(Tone::Key.style(&theme).fg, Some(theme.comment));
+        assert_eq!(Tone::Value.style(&theme).fg, Some(theme.fg));
+        assert!(
+            Tone::Value
+                .style(&theme)
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(Tone::File.style(&theme).fg, Some(theme.blue));
+        assert_eq!(Tone::Added.style(&theme).fg, Some(theme.green));
+        assert_eq!(Tone::Removed.style(&theme).fg, Some(theme.red));
+        assert_eq!(Tone::Command.style(&theme).fg, Some(theme.yellow));
+        assert_eq!(Tone::Approved.style(&theme).fg, Some(theme.green));
+        assert_eq!(Tone::Question.style(&theme).fg, Some(theme.green));
+        assert_eq!(Tone::Option.style(&theme).fg, Some(theme.function));
+        assert_eq!(Tone::Accept.style(&theme).fg, Some(theme.green));
+        assert_eq!(Tone::Reject.style(&theme).fg, Some(theme.red));
+        assert_eq!(Tone::Hint.style(&theme).fg, Some(theme.comment));
+
+        let mut line = plain_tline("fix it", Paint::Plain);
+        line.kind = LineKind::User;
+        let styled = styled_line(&line, &theme);
+        assert_eq!(styled.spans[0].style.fg, Some(theme.fg));
+        assert!(styled.spans[0].style.add_modifier.contains(Modifier::BOLD));
+
+        let mut tool = plain_tline("⏵ Reading a.rs", Paint::Plain);
+        tool.kind = LineKind::ToolFold;
+        assert_eq!(
+            styled_line(&tool, &theme).spans[0].style.fg,
+            Some(theme.function)
+        );
+
+        let mut agent = plain_tline("⏵ explorer", Paint::Plain);
+        agent.kind = LineKind::AgentFold;
+        assert_eq!(
+            styled_line(&agent, &theme).spans[0].style.fg,
+            Some(theme.light_blue)
+        );
+
+        // System lines (stop, errors, notices, compaction) share one colour.
+        let mut notice = plain_tline("Turn interrupted", Paint::Plain);
+        notice.kind = LineKind::Notice;
+        assert_eq!(
+            styled_line(&notice, &theme).spans[0].style.fg,
+            Some(theme.light_blue)
+        );
+        let mut divider = plain_tline("--- compacted: summary ---", Paint::Plain);
+        divider.kind = LineKind::Divider;
+        assert_eq!(
+            styled_line(&divider, &theme).spans[0].style.fg,
+            Some(theme.light_blue)
         );
     }
 }

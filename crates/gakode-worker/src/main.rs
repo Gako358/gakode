@@ -16,5 +16,9 @@ fn main() -> std::io::Result<()> {
         .worker_threads(worker_threads)
         .enable_all()
         .build()?;
-    runtime.block_on(gakode_worker::serve(tokio::io::stdin(), tokio::io::stdout(), args))
+    runtime.block_on(gakode_worker::serve(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        args,
+    ))
 }

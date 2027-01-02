@@ -163,7 +163,8 @@ gakode uses the Bivrost colours by default. Change single colours with `programs
 Most roles use a base colour until you set them. For example, `keyword` uses `red`, so a new `red` also changes keywords. The exceptions are:
 
 - `comment`, `function` and `operator` have their own default colours.
-- `quote` uses `comment`, `quotedString` uses `string`, `proseNumber` uses `number`, and `command` uses `function`. A new `string` therefore also changes quoted strings in chat text.
+- `quote` uses `comment`.
+- `strong`, `emphasis`, `quotedString`, `path`, `proseNumber` and `command` use `foreground` until you set them.
 
 While `background` is unset, gakode does not paint the main background, so your terminal's own background and transparency show through. When you set it, gakode paints that colour everywhere that has no background of its own, also in terminal panes, floating windows and the enlarged image. Text without a colour of its own then uses `foreground`.
 
@@ -239,18 +240,20 @@ Known limits: the first build may be slow depending on what is already in `targe
 | Keys | Action |
 | --- | --- |
 | `SPC e e`, `e n`, `e g`, `e p` | Last/new chat; new chat; new `lead` (`github`); pick agent (`private`) |
-| `SPC e f`, `e w`, `e r`, `e c`, `e q` | Find chat; toggle chat window; rename; compact; stop turn |
+| `SPC e f`, `e w`, `e r`, `e c`, `e q` | Find chat; toggle chat window; rename; compact; stop the current turn only (waiting prompts are kept and the next one is sent) |
 | `SPC e k`, `e K` | Delete chat; delete and start new |
 | `SPC e m`, `e a`, `e A`, `e t`, `e T`, `e @` | Switch profile; switch/next agent; toggle auto-edits; toggle allow all; add file |
+| `SPC e u`, `e d`, `e l` | Edit a waiting prompt (direct with one waiting, a picker with several; an edited prompt is sent again from the end of the queue); remove a waiting prompt; toggle the task list |
 | Question: `j`/`k`, `TAB`, `RET`, `/` | Move; select several (when the question accepts more than one); answer; free text, sent together with the selected options. Several questions are shown one after another |
 | `SPC e y`, `e Y`, `e j` | Approve all; approve and remember; reject next |
+| Approval: `y`, `Y`, `n`, `N`, `A` | Accept; accept and remember (what is remembered depends on the tool, see Safe use); reject; reject and tell the agent what to do differently; accept all waiting. These work from anywhere in the chat while something waits, also on a sub-agent's call |
 | `SPC e i`, `e v`, `e x` | Attach image by path; paste clipboard image (Wayland PNG); remove staged image |
 | Prompt: `i`, `RET` (Normal), `C-RET`, `C-c C-c`, `C-x C-e`, `TAB` | Write; send; send; stop; edit prompt in Neovim; complete the `/command`, agent, profile or file path before the cursor |
 | Completion list: `TAB`/`RET`, `C-n`/`Down`, `C-p`/`Up`, typing/`Backspace`, `ESC` | Accept; next item; previous item; narrow the list; close the list only, keeping Insert mode |
 | Chat scrolling: mouse wheel, `j`/`k`, `Down`/`Up`, `C-d`/`C-u`, `PageDown`/`PageUp`, `gg`/`G` | Scroll by screen rows; the wheel and page keys also work while writing. At the bottom the chat follows new text |
 | Chat copy: mouse drag, or `v`/`V` and `y` | Copy to the system clipboard (the terminal must support OSC 52) |
 | Chat paste: your terminal's paste key | Paste into the prompt, which opens if needed and grows with its text up to half the pane |
-| Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Open or close a tool call or thought; next/prev message; open file; enlarge image (`q`/`Esc` restores). Your prompts are tinted under a `You` header; each action is one line (`✕` if it did not succeed) until opened. While the model works, moving dots follow each running tool and the status line above the prompt |
+| Transcript: `TAB`, `]]`, `[[`, `gx`, `RET` on image | Open or close a tool call, thought or sub-agent (`RET` on a sub-agent line opens its own chat instead, also while it runs); next/prev message; open file; enlarge image (`q`/`Esc` restores). Your messages are shown in bold, without a `You` header or a `>` prefix. Each tool call is one foldable line with a mark after it: `⏳` while it runs, `🚧` while it waits for your approval, `✅` when done, `❌` when failed or rejected; a sub-agent's line also shows its step count and context use next to the mark |
 | `SPC t t`, `t n`, `t o`, `t p`, `t v` | Terminal: toggle, new, split, floating, Neovim |
 | `SPC t l`, `t f`, `t b`, `t r`, `t k` | Terminal: list, next, previous, rename, send interrupt (`C-c`) |
 
@@ -258,16 +261,22 @@ Known limits: the first build may be slow depending on what is already in `targe
 
 | Keys | Action |
 | --- | --- |
-| `SPC /`, `SPC g g` | Git status (`s` stage, `u` unstage, `x` discard, `c` commit, `v` visual, `TAB`/`RET` unfold, `q` back to the previous view) |
-| `SPC g l`, `g b`, `g f`, `g p`, `g w` | Log; branches (`c` create); fetch; push; worktrees (`a` add, `d` remove); `q`/`Esc` closes |
+| `SPC /`, `SPC g g`, `SPC g w` | Open the bundled lazygit in a large floating window, on the Files panel (`]` reaches Worktrees from there); `q` closes it and returns to the previous view |
+| `SPC g l`, `g b` | Open lazygit on Commits; Branches |
 | `SPC g i`, `SPC g r` | PR inbox; open PR by number or URL |
 | PR review: `c`, `C`, `a`, `r`, `]h`, `[h` | Draft inline comment; drafts; approve; request changes; next/prev hunk |
 | `SPC n n`, `n t`, `n p`, `n P`, `n w` | Notes: capture; `tasks.org`; today; tomorrow; this week |
 | `SPC t m` | Open Mugge |
 
+Fetch and push now happen inside lazygit itself; gakode no longer has separate keys for them. Lazygit keeps its own default keybindings inside its window; gakode only chooses which panel it opens on, and the bundled build never loads a repository's own `lazygit.yml` (see Safe use).
+
 ### Status bars
 
-A top bar spans the full width and shows `PROJECT │ AGENT │ PROVIDER/MODEL` (with `(VARIANT)` appended when one is set) for the focused chat, or the project's most recently updated chat from other panes of that project; without a project it shows only `gakode`. A bottom bar shows `total TIME` and, once the chat has a prompt, `working TIME` while it runs or `last TIME` once it finishes. Both times in the bottom bar tick once per second while the shown chat is working. The right end of the bottom bar shows a red `❄ ALLOW ALL` while allow all is on for that chat, `❄ UNJAILED` while the project runs unjailed, or `❄ ALLOW ALL │ UNJAILED` for both; on a narrow terminal the times are cut first. Durations are written as `14s`, `2m 04s`, or `1h 02m 03s`.
+A top bar spans the full width; for the focused chat pane it shows `PROJECT │ title`, with a `🚧` mark while an approval or question waits. Other panes keep `PROJECT │ AGENT │ PROVIDER/MODEL` (with `(VARIANT)` appended when one is set) for the focused chat, or the project's most recently updated chat from other panes of that project; without a project it shows only `gakode`.
+
+Inside the chat itself, a header above the transcript shows `model:NAME agent:NAME variant:NAME mcps:N` (`variant` is `-` when unset; `mcps` shows whichever of failed or running MCP servers is nonzero, so all running is just that count in green, all failed is just that count in red, a mix is `F/R` with `F` red and `R` green, and it is `mcps:0` with no servers at all), and on the right `EDITS` while automatic edits are on, `ALLOW ALL` while allow all is on, and a red `failed` while the chat is in a failed state.
+
+The bottom bar shows the project path on the left (`~` for your home directory), then on the right: `total TIME` (every turn's worked time, including the one still running), the current turn's time (`⏱ TIME…` while it runs, `⏱ TIME` once it finishes, or `🚧` instead of `⏱` while something waits for you), a 16-cell context bar (used cells green, free cells muted), the context tokens as e.g. `510.1K / 1M`, the cost as e.g. `($1.23)` (`~$` when estimated), a trust mark (`●` in bold red when every tool call of that chat is allowed without asking, `○` in muted otherwise), and finally today's warning in red: `❄ ALLOW ALL` while allow all is on for that chat, `❄ UNJAILED` while the project runs unjailed, or `❄ ALLOW ALL │ UNJAILED` for both. Anything before the warning is left out when its data is unknown, and on a narrow terminal the path, the context bar, the total, the tokens and the turn time are dropped in that order; the warning is never dropped. Durations are written as `14s`, `2m 4s`, or `72m 5s` (no hours).
 
 ### Built-in slash commands
 
@@ -298,5 +307,7 @@ An argument that spans more than one line warns `/NAME takes one line` instead a
 - **Unjailed projects**: Opening a project unjailed (`SPC e E` or `U` on a failed project) requires explicit confirmation and gives agents your full filesystem, credentials, and daemon socket access. Use unjailed mode only for trusted projects.
 - **Chat images**: `SPC e i` enters an image path, `SPC e v` pastes a clipboard PNG (Wayland), and `SPC e x` removes the staged image; `RET` on an inline image enlarges it in place (`q`/`Esc` restores). Staged and decoded images are capped at 5 MiB, 8192 px per side, and 16,777,216 pixels total; oversized or malformed images are rejected before sending. Original (not thumbnail) image bytes are sent in provider requests and kept in stored chat history like any other message.
 - **Approvals and automatic edits**: Tools default to `ask` unless allowed by policy (`DEFAULT_ALLOW` read-only tools are confined to the project root). Automatic edits (`SPC e t`) are off for every new chat, apply only to file writes inside the project root, and prompt for confirmation in unjailed projects. Allow all (`SPC e T`) runs every tool call of the chat and its sub-agents without asking, approves what is already waiting, and shows `ALLOW ALL` in the chat header until you turn it off, also across daemon restarts. It overrides `ask` rules and hooks that ask; `deny` rules, rejecting hooks and disabled tools still block, and questions from the agent still wait for you. It is off for every new chat and prompts for confirmation in unjailed projects.
+- **Accept and remember**: In the approval panel, accepting and remembering a `shell_command` or `git` call remembers that exact command; for every other tool it then allows every call of that tool for the rest of the chat. It lasts until the daemon stops, not across a restart.
 - **Secrets**: Never put API keys in Nix expressions or `config.json` directly (Nix-managed configs are world-readable in `/nix/store`). Use `gakode login` (writes to `~/.local/state/gakode/credentials.json` under `0700` state dirs) or `apiKeyFile` pointing to a secret path outside `/nix/store`.
-- **Git and PR confirmations**: Committing directly on `main`/`master`/`trunk`, discarding changes, force-pushing with `--force-with-lease`, removing worktrees, and submitting PR approvals or change requests all require explicit confirmation before executing.
+- **Lazygit runs on the host**: `SPC /`, `SPC g g`, `SPC g w`, `SPC g l` and `SPC g b` open a bundled lazygit that runs as you, on the host and outside the jail, also for jailed projects — needed for fetch, push and commit signing to use your real host credentials. A jailed agent can still write a nested repository, a `.git/commondir`, or hook scripts kept in the tree, and lazygit refreshes and fetches on its own; git config, hooks and scripts that it or you then run have your full host access. The bundled lazygit never loads a repository's own `lazygit.yml`, but that closes only one path into this exposure. Use it only on projects you would also open in a host shell. Lazygit keeps its own confirmations for committing, discarding, force-pushing and removing worktrees.
+- **PR confirmations**: Submitting PR approvals or change requests requires explicit confirmation before executing.

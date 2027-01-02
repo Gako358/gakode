@@ -6,6 +6,7 @@ _: {
       rustSource,
       imageHelperPath,
       wlPastePath,
+      lazygitPath,
       ...
     }:
     let
@@ -40,6 +41,7 @@ _: {
             stripAllList = [ "bin" ];
             GAKODE_IMAGE_HELPER = imageHelperPath;
             GAKODE_WL_PASTE = wlPastePath;
+            GAKODE_LAZYGIT = lazygitPath;
             meta = {
               description = "Terminal client, daemon and worker for agentic coding sessions";
               license = lib.licenses.mit;

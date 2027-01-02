@@ -751,6 +751,8 @@ fn push_overview_updates_cx_overview_rendercx_and_project() {
             tasks_total: 0,
             usage: Default::default(),
             context_percent: None,
+            context_tokens: None,
+            context_limit: None,
             cost_usd: None,
             cost_estimated: false,
             auto_edit: false,

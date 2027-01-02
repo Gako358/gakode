@@ -39,6 +39,9 @@ pub const BINDINGS: &[(&str, &str, &str)] = &[
     ("e y", "Approve all", "chat.approve-all"),
     ("e Y", "Approve and remember", "chat.approve-and-remember"),
     ("e j", "Reject next", "chat.reject-next"),
+    ("e u", "Edit queued prompt", "chat.edit-queued"),
+    ("e d", "Remove queued prompt", "chat.remove-queued"),
+    ("e l", "Toggle task list", "chat.toggle-tasks"),
 ];
 
 // ViewFactory is a plain fn pointer; a malformed or missing "chat" argument falls back to a

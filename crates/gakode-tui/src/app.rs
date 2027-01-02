@@ -24,7 +24,7 @@ use crate::floats::{ConfirmView, PickerView, PromptView};
 use crate::screen::buffer_to_lines;
 use crate::theme::Theme;
 use crate::view::{Action, Cx, Handled, Match, Place, Registry, RenderCx, View, ViewSpec};
-use crate::windows::{FocusDir, PaneId, Windows, pane_project, still_exists};
+use crate::windows::{FocusDir, PaneId, Windows, pane_project};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -120,6 +120,8 @@ pub struct App {
     window_pending: bool,
     outbox: Vec<(u64, ClientRequest)>,
     pending_requests: HashMap<u64, ReqTarget>,
+    /// How many live watchers each chat has, so only the last `ChatUnwatch` is forwarded.
+    chat_watch_counts: HashMap<ChatId, u32>,
     notice: Option<(NoticeLevel, String, u64)>,
     notice_duration_ms: u64,
     clipboard: Vec<String>,
@@ -162,6 +164,7 @@ impl App {
             window_pending: false,
             outbox: Vec::new(),
             pending_requests: HashMap::new(),
+            chat_watch_counts: HashMap::new(),
             notice: None,
             notice_duration_ms: NOTICE_DURATION_MS,
             clipboard: Vec::new(),
@@ -201,9 +204,10 @@ impl App {
         }
         self.pane_sizes.retain(|pid, _| seen.contains(pid));
 
-        let float_area = centered_rect(self.area, 60, 50);
-        let float_size = (float_area.width, float_area.height);
         for idx in 0..self.floats.len() {
+            let (percent_x, percent_y) = self.floats[idx].float_size();
+            let float_area = centered_rect(self.area, percent_x, percent_y);
+            let float_size = (float_area.width, float_area.height);
             if self.float_sizes.get(idx).copied() != Some(float_size) {
                 if idx < self.float_sizes.len() {
                     self.float_sizes[idx] = float_size;
@@ -356,15 +360,11 @@ impl App {
     fn send_focus_request(&mut self, snapshot: FocusSnapshot) {
         let tag = self.next_tag;
         self.next_tag += 1;
-        self.outbox.push((
-            tag,
-            ClientRequest::Focus {
-                chat: snapshot.chat.clone(),
-                active: snapshot.active,
-            },
-        ));
-        self.pending_requests
-            .insert(tag, ReqTarget::Focus(snapshot));
+        let req = ClientRequest::Focus {
+            chat: snapshot.chat.clone(),
+            active: snapshot.active,
+        };
+        self.enqueue(tag, req, ReqTarget::Focus(snapshot));
         self.focus_request_in_flight = true;
     }
 
@@ -446,11 +446,23 @@ impl App {
     }
 
     fn pop_float(&mut self) {
-        let Some(mut view) = self.floats.pop() else {
+        if !self.floats.is_empty() {
+            self.close_float_action(self.floats.len() - 1);
+        }
+    }
+
+    /// Closes the float at `idx` regardless of whether it is the topmost one, so a float
+    /// that closes itself from underneath another (e.g. a popup that exits) leaves the
+    /// one above it open.
+    fn close_float_action(&mut self, idx: usize) {
+        if idx >= self.floats.len() {
             return;
-        };
-        let _ = self.float_ids.pop();
-        self.float_sizes.truncate(self.floats.len());
+        }
+        let mut view = self.floats.remove(idx);
+        self.float_ids.remove(idx);
+        if idx < self.float_sizes.len() {
+            self.float_sizes.remove(idx);
+        }
         let (_, actions, requests) = Self::run_in_cx(
             &self.overview,
             &self.catalog,
@@ -467,6 +479,27 @@ impl App {
         );
     }
 
+    /// The single path every outgoing request takes. Counts each `ChatWatch` and always
+    /// forwards it; drops a `ChatUnwatch` while another watch of that chat remains, so one
+    /// pane's `TAB` away from a sub-agent does not cut off another pane still showing it.
+    fn enqueue(&mut self, tag: u64, req: ClientRequest, target: ReqTarget) {
+        match &req {
+            ClientRequest::ChatWatch { chat } => {
+                *self.chat_watch_counts.entry(chat.clone()).or_insert(0) += 1;
+            }
+            ClientRequest::ChatUnwatch { chat } => {
+                let count = self.chat_watch_counts.entry(chat.clone()).or_insert(0);
+                *count = count.saturating_sub(1);
+                if *count > 0 {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.outbox.push((tag, req));
+        self.pending_requests.insert(tag, target);
+    }
+
     fn drain(
         &mut self,
         source: ActionSource,
@@ -475,8 +508,7 @@ impl App {
         target: ReqTarget,
     ) {
         for (tag, req) in requests {
-            self.outbox.push((tag, req));
-            self.pending_requests.insert(tag, target.clone());
+            self.enqueue(tag, req, target.clone());
         }
         let mut source = source;
         for action in actions {
@@ -536,7 +568,8 @@ impl App {
     ) {
         if !self.floats.is_empty() {
             self.mouse_grab = None;
-            let float_area = centered_rect(self.area, 60, 50);
+            let (percent_x, percent_y) = self.floats.last().expect("non-empty floats").float_size();
+            let float_area = centered_rect(self.area, percent_x, percent_y);
             let ev = InputEvent::Mouse {
                 kind,
                 button,
@@ -869,8 +902,10 @@ impl App {
     fn apply_action(&mut self, source: ActionSource, action: Action) {
         match action {
             Action::Open { spec, place } => self.open_action(source, spec, place),
-            Action::CloseWindow => self.close_window_action(),
-            Action::Back => self.back_action(source),
+            Action::CloseWindow => match source {
+                ActionSource::Float(idx) => self.close_float_action(idx),
+                ActionSource::Pane(_) => self.close_window_action(),
+            },
             Action::Notice { level, text } => self.show_notice(level, text),
             Action::Pick { title, items } => {
                 self.push_float(Box::new(PickerView::new(title, items)))
@@ -887,8 +922,7 @@ impl App {
             Action::Request { req, then } => {
                 let tag = self.next_tag;
                 self.next_tag += 1;
-                self.outbox.push((tag, req));
-                self.pending_requests.insert(tag, ReqTarget::Then(then));
+                self.enqueue(tag, req, ReqTarget::Then(then));
             }
             Action::Message { value } => self.message_action(value),
             Action::Clipboard { text } => self.clipboard.push(text),
@@ -908,11 +942,6 @@ impl App {
                 ActionSource::Pane(pid) => {
                     if let Some(pane) = self.windows.pane_mut(pid) {
                         let old = std::mem::replace(&mut pane.view, view);
-                        // Reopening the same view keeps the way back to what came before it.
-                        let old_spec = old.spec();
-                        if old_spec != pane.view.spec() {
-                            pane.previous = Some(old_spec);
-                        }
                         self.close_views(vec![old]);
                     }
                     self.windows.set_focus(pid);
@@ -946,17 +975,6 @@ impl App {
             Place::Float => self.push_float(view),
         }
         self.sync_sizes();
-    }
-
-    fn back_action(&mut self, source: ActionSource) {
-        let spec = self
-            .windows
-            .focused_pane_mut()
-            .previous
-            .take()
-            .filter(|spec| still_exists(spec, &self.overview))
-            .unwrap_or_else(ViewSpec::overview);
-        self.open_action(source, spec, Place::Current);
     }
 
     fn close_window_action(&mut self) {
@@ -1034,10 +1052,14 @@ impl App {
                 ReqTarget::Pane(pid),
             );
         }
-        for idx in 0..self.floats.len() {
-            let Some(target) = self.float_target(idx) else {
+        // A copy of `float_ids`, not a range over the current length: a float pushed
+        // earlier in this loop may close itself (e.g. a popup on a clean exit), shifting
+        // every later index, so each iteration re-locates its float by id.
+        for id in self.float_ids.clone() {
+            let Some(idx) = self.find_float_idx(id) else {
                 continue;
             };
+            let target = ReqTarget::Float(id);
             let (_, actions, requests) = {
                 let view = &mut self.floats[idx];
                 Self::run_in_cx(
@@ -1120,6 +1142,17 @@ impl App {
                         self.open_action(ActionSource::Pane(pid), spec, place);
                     }
                 }
+                (
+                    ClientResult::Ok {
+                        value: ClientResponse::Term { id },
+                    },
+                    crate::view::Then::Popup,
+                ) => {
+                    let spec = ViewSpec::popup(id);
+                    if let Some(view) = self.registry.create(&spec) {
+                        self.push_float(view);
+                    }
+                }
                 (ClientResult::Err { error }, _) => {
                     self.show_notice(NoticeLevel::Error, format!("{error}"));
                 }
@@ -1184,7 +1217,8 @@ impl App {
         }
         let mut float_cursor = None;
         for float in &mut self.floats {
-            let float_area = centered_rect(area, 60, 50);
+            let (percent_x, percent_y) = float.float_size();
+            let float_area = centered_rect(area, percent_x, percent_y);
             Clear.render(float_area, buf);
             let rendercx = RenderCx {
                 theme: &theme,
@@ -1260,13 +1294,13 @@ impl App {
         let spec = pane.view.spec();
         let style = Style::default().fg(self.theme.fg).bg(self.theme.bg_alt);
         let top = bars::top_bar_text(&spec, &self.overview);
-        let bottom = bars::bottom_bar_text(&spec, &self.overview, now);
         let warning = Line::raw(bars::bottom_bar_warning(&spec, &self.overview));
         let warning_width = (warning.width() as u16).min(area.width);
         let text_width = match warning_width {
             0 => area.width,
             width => area.width.saturating_sub(width + 1),
         };
+        let bottom = bars::bottom_line(&spec, &self.overview, now, text_width, &self.theme);
         Paragraph::new(top).style(style).render(
             Rect {
                 x: area.x,
@@ -1282,10 +1316,26 @@ impl App {
             width: area.width,
             height: 1,
         };
-        buf.set_style(bottom_row, style);
-        Paragraph::new(bottom).render(
+        let bottom_bg = if bottom.approval_waiting {
+            bars::WAITING_BG
+        } else {
+            self.theme.bg_alt
+        };
+        buf.set_style(bottom_row, Style::default().fg(self.theme.fg).bg(bottom_bg));
+        Paragraph::new(bottom.path)
+            .style(Style::default().fg(self.theme.blue))
+            .render(
+                Rect {
+                    width: text_width,
+                    ..bottom_row
+                },
+                buf,
+            );
+        let right_width = (bottom.right.width() as u16).min(text_width);
+        Paragraph::new(bottom.right).render(
             Rect {
-                width: text_width,
+                x: area.x + text_width - right_width,
+                width: right_width,
                 ..bottom_row
             },
             buf,
@@ -1651,29 +1701,33 @@ fn merge_push(last: &mut Push, next: Push) -> Option<Push> {
         (
             Push::Chat {
                 chat: c1,
-                item: ChatPush::Live {
-                    event: LiveEvent::TextDelta { .. },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::TextDelta { .. },
+                    },
             },
             Push::Chat {
                 chat: c2,
-                item: ChatPush::Live {
-                    event: LiveEvent::TextDelta { .. },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::TextDelta { .. },
+                    },
             },
         ) => c1 == c2,
         (
             Push::Chat {
                 chat: c1,
-                item: ChatPush::Live {
-                    event: LiveEvent::ReasoningDelta { .. },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::ReasoningDelta { .. },
+                    },
             },
             Push::Chat {
                 chat: c2,
-                item: ChatPush::Live {
-                    event: LiveEvent::ReasoningDelta { .. },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::ReasoningDelta { .. },
+                    },
             },
         ) => c1 == c2,
         _ => false,
@@ -1684,29 +1738,33 @@ fn merge_push(last: &mut Push, next: Push) -> Option<Push> {
     match (last, next) {
         (
             Push::Chat {
-                item: ChatPush::Live {
-                    event: LiveEvent::TextDelta { text: last_text },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::TextDelta { text: last_text },
+                    },
                 ..
             },
             Push::Chat {
-                item: ChatPush::Live {
-                    event: LiveEvent::TextDelta { text: next_text },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::TextDelta { text: next_text },
+                    },
                 ..
             },
         )
         | (
             Push::Chat {
-                item: ChatPush::Live {
-                    event: LiveEvent::ReasoningDelta { text: last_text },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::ReasoningDelta { text: last_text },
+                    },
                 ..
             },
             Push::Chat {
-                item: ChatPush::Live {
-                    event: LiveEvent::ReasoningDelta { text: next_text },
-                },
+                item:
+                    ChatPush::Live {
+                        event: LiveEvent::ReasoningDelta { text: next_text },
+                    },
                 ..
             },
         ) => {
@@ -1894,6 +1952,7 @@ mod tests {
     use gakode_core::{ChatId, InputEvent, Key, KeyCode, TermId};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use ratatui::text::Line;
     use serde_json::Value;
     use std::cell::RefCell;
     use std::str::FromStr;
@@ -2503,8 +2562,8 @@ mod tests {
         let screen = app.screen(20, 6);
         assert!(screen[0].starts_with("PROJ"), "top bar missing: {screen:?}");
         assert!(
-            screen[5].starts_with("total 0s"),
-            "bottom bar missing: {screen:?}"
+            screen[5].starts_with("PROJ"),
+            "bottom bar's path missing: {screen:?}"
         );
     }
 
@@ -2522,11 +2581,24 @@ mod tests {
             ..Overview::default()
         });
 
-        assert_eq!(
-            app.screen(40, 6)[5],
-            format!("total 0s{:>32}", "❄ ALLOW ALL │ UNJAILED")
+        let warning = "❄ ALLOW ALL │ UNJAILED";
+        let wide = app.screen(40, 6)[5].clone();
+        assert!(
+            wide.contains("total 0s"),
+            "the times show when there is room: {wide:?}"
         );
-        assert_eq!(app.screen(28, 6)[5], "total ❄ ALLOW ALL │ UNJAILED");
+        assert!(
+            wide.ends_with(warning),
+            "the warning sits at the right edge: {wide:?}"
+        );
+
+        let narrower = app.screen(28, 6)[5].clone();
+        assert!(
+            !narrower.contains("total"),
+            "the times are cut before the warning is: {narrower:?}"
+        );
+        assert!(narrower.ends_with(warning));
+
         assert_eq!(app.screen(11, 6)[5], "❄ ALLOW ALL");
 
         let area = Rect::new(0, 0, 40, 6);
@@ -2534,7 +2606,7 @@ mod tests {
         app.render_into(area, &mut buf);
         assert_eq!(buf[(39, 5)].fg, app.theme.red);
         assert_eq!(buf[(39, 5)].bg, app.theme.bg_alt);
-        assert_eq!(buf[(0, 5)].fg, app.theme.fg);
+        assert_eq!(buf[(0, 5)].fg, app.theme.blue);
     }
 
     #[test]
@@ -2588,13 +2660,13 @@ mod tests {
             chats: vec![chat],
             ..Overview::default()
         });
-        assert!(app.screen(20, 6)[5].starts_with("total 0s"));
+        assert!(app.screen(20, 6)[5].starts_with("PROJ"));
 
         app.handle_input(InputEvent::Key {
             key: Key::from_str("SPC").unwrap(),
         });
         assert!(
-            !app.screen(20, 6)[5].starts_with("total 0s"),
+            !app.screen(20, 6)[5].starts_with("PROJ"),
             "the leader menu must cover the bottom bar"
         );
 
@@ -2602,7 +2674,7 @@ mod tests {
             key: Key::from_str("x").unwrap(),
         });
         assert!(
-            app.screen(20, 6)[5].starts_with("total 0s"),
+            app.screen(20, 6)[5].starts_with("PROJ"),
             "the bottom bar must return once the leader menu closes"
         );
     }
@@ -2613,6 +2685,7 @@ mod tests {
         rows: u16,
     ) -> (App, String) {
         let project = project_summary("PROJ", ProjectState::Ready);
+        let project_id = project.id.clone();
         let mut app = App::new(
             registry,
             ViewSpec {
@@ -2634,15 +2707,17 @@ mod tests {
             chats: vec![chat],
             ..Overview::default()
         });
+        // Neither `total` nor `last` depends on the clock while a turn isn't running
+        // (hence "frozen"), so `now` can be anything here and still match the render.
+        let spec = ViewSpec::project(&project_id);
+        let bl = crate::bars::bottom_line(&spec, &app.overview, 0, cols, &app.theme);
+        let right_text: String = bl.right.spans.iter().map(|s| s.content.as_ref()).collect();
+        let right_width = bl.right.width();
+        let path_width = Line::raw(bl.path.clone()).width();
+        let filler = (cols as usize).saturating_sub(path_width + right_width);
+        let expected = format!("{}{}{}", bl.path, " ".repeat(filler), right_text);
         let bar = app.screen(cols, rows)[(rows - 1) as usize].clone();
-        assert_eq!(
-            bar,
-            format!(
-                "{:<width$}",
-                "total 1h 02m 03s │ last 2m 04s",
-                width = cols as usize
-            )
-        );
+        assert_eq!(bar, expected);
         (app, bar)
     }
 

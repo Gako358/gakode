@@ -40,6 +40,13 @@ impl ViewSpec {
             arg: serde_json::json!({ "term": id.as_str() }),
         }
     }
+    /// A terminal opened as a large float, closed by `TermView` itself on a clean exit.
+    pub fn popup(id: &TermId) -> Self {
+        ViewSpec {
+            kind: "term".to_string(),
+            arg: serde_json::json!({ "term": id.as_str(), "popup": true }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +75,10 @@ pub trait View {
     fn push(&mut self, push: &gakode_contracts::Push, cx: &mut Cx);
     fn response(&mut self, tag: u64, result: &ClientResult, cx: &mut Cx);
     fn render(&mut self, area: Rect, buf: &mut Buffer, cx: &RenderCx) -> Option<(u16, u16)>;
+    /// Percent of the whole screen used when the view is opened as a float.
+    fn float_size(&self) -> (u16, u16) {
+        (60, 50)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +92,11 @@ pub enum Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
     Nothing,
-    Open { place: Place },
+    Open {
+        place: Place,
+    },
+    /// Opens a `ClientResponse::Term` as a float with `ViewSpec::popup`.
+    Popup,
 }
 
 pub struct PickItem {
@@ -96,8 +111,6 @@ pub enum Action {
         place: Place,
     },
     CloseWindow,
-    /// Returns the focused pane to the view it replaced, or to the overview when there is none.
-    Back,
     Notice {
         level: gakode_contracts::NoticeLevel,
         text: String,

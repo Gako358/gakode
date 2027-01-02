@@ -296,6 +296,81 @@ async fn retry_after_streamed_text_restarts_the_step() {
 }
 
 #[tokio::test]
+async fn a_tool_name_is_sent_once_per_call() {
+    let fake_model = FakeModel::new(vec![vec![
+        Ok(ModelEvent::ToolCallDelta {
+            index: 0,
+            name: Some("read_file".into()),
+            json: "{\"pa".into(),
+        }),
+        Ok(ModelEvent::ToolCallDelta {
+            index: 0,
+            name: Some("read_file".into()),
+            json: "th\":\"a\"}".into(),
+        }),
+        Ok(ModelEvent::Stop {
+            reason: gakode_contracts::StopReason::EndTurn,
+        }),
+    ]]);
+    let registry = FakeRegistry::new(model_info(None), fake_model.clone());
+    let engine = NativeEngine::new(registry);
+    let gateway = FakeGateway::new(vec![], |_| ToolResult::text("unused"));
+
+    let input = turn_input(resolved(model_info(None)));
+    let (_, events) = run(&engine, input, gateway, CancellationToken::new()).await;
+
+    let names: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            TurnEvent::ToolCallDelta { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["read_file".to_string(), String::new()]);
+}
+
+#[tokio::test]
+async fn retry_after_streamed_tool_call_restarts_the_step() {
+    let fake_model = FakeModel::new(vec![
+        vec![
+            Ok(ModelEvent::ToolCallDelta {
+                index: 0,
+                name: Some("read_file".into()),
+                json: "{}".into(),
+            }),
+            Err(ModelError {
+                kind: ModelErrorKind::Overloaded,
+                status: None,
+                message: "overloaded".into(),
+            }),
+        ],
+        vec![
+            Ok(ModelEvent::PartDone {
+                index: 0,
+                part: text_part("final"),
+            }),
+            Ok(ModelEvent::Stop {
+                reason: gakode_contracts::StopReason::EndTurn,
+            }),
+        ],
+    ]);
+    let registry = FakeRegistry::new(model_info(None), fake_model.clone());
+    let engine = NativeEngine::new(registry);
+    let gateway = FakeGateway::new(vec![], |_| ToolResult::text("unused"));
+
+    let input = turn_input(resolved(model_info(None)));
+    let (outcome, events) = run(&engine, input, gateway, CancellationToken::new()).await;
+
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(fake_model.requests().len(), 2);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::StepRestarted { step: 1 }))
+    );
+}
+
+#[tokio::test]
 async fn context_too_long_compacts_once_then_fails() {
     let fake_model = FakeModel::new(vec![
         vec![Err(ModelError {

@@ -6,7 +6,9 @@ use gakode_core::{AttentionId, CallId, ChatId, ProjectId, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ChatChange, ChatSummary, Decision, EngineKind, Message, RateLimit, TaskBoard, Usage};
+use crate::{
+    ChatChange, ChatSummary, Decision, EngineKind, Message, RateLimit, TaskBoard, ToolStatus, Usage,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogRecord {
@@ -96,6 +98,13 @@ pub trait ChatStore: Send + Sync {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    pub id: u64,
+    pub text: String,
+    pub images: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveEvent {
     TextDelta {
@@ -120,6 +129,24 @@ pub enum LiveEvent {
     },
     RateLimit {
         limit: RateLimit,
+    },
+    Queue {
+        items: Vec<QueuedPrompt>,
+    },
+    AgentStarted {
+        call: CallId,
+        chat: ChatId,
+    },
+    AgentProgress {
+        call: CallId,
+        steps: u32,
+        context_used: Option<u64>,
+        context_limit: Option<u64>,
+    },
+    ToolDone {
+        call: CallId,
+        status: ToolStatus,
+        duration_ms: u64,
     },
 }
 

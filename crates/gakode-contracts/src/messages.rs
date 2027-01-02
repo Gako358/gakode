@@ -382,18 +382,3 @@ pub fn cost(usage: &Usage, price: &Price) -> f64 {
         + (usage.cache_read as f64 / million) * price.cache_read
         + (usage.cache_write as f64 / million) * price.cache_write
 }
-
-pub fn describe(call: &ToolCall) -> String {
-    const KEYS: &[&str] = &[
-        "path", "command", "query", "pattern", "name", "source", "url",
-    ];
-    let name = call.name.rsplit("__").next().unwrap_or(call.name.as_str());
-    let detail = KEYS
-        .iter()
-        .find_map(|key| call.args.get(*key))
-        .and_then(Value::as_str);
-    match detail {
-        Some(detail) => format!("{name} {detail}"),
-        None => name.to_string(),
-    }
-}

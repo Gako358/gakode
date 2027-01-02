@@ -2,7 +2,10 @@
 
 /// Length of the leading run of bytes in `0x20..=0x7E`.
 pub fn printable_ascii_len(bytes: &[u8]) -> usize {
-    bytes.iter().take_while(|&&b| (0x20..=0x7E).contains(&b)).count()
+    bytes
+        .iter()
+        .take_while(|&&b| (0x20..=0x7E).contains(&b))
+        .count()
 }
 
 /// Same as [`printable_ascii_len`], also accepting `b'\n'` and `b'\t'`.
